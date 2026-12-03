@@ -113,3 +113,7 @@ __pycache__/
 *.pem
 *.cer
 *.p7b
+
+# 个人简历与实习备考材料保存在仓库外
+/deliverables/internship-plan/
+/deliverables/resume/

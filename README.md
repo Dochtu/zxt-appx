@@ -1,65 +1,55 @@
 # 智巡通 · ZXT App X
 
-智巡通是一款面向校园安全管理的移动巡检 App，围绕“发现隐患 → 派发任务 → 整改反馈 → 审核确认 → 汇总留档”组织日常工作，帮助网格员、安全员和管理人员协同完成校园安全检查。
+面向校园安全管理的移动巡检 App，连接隐患发现、任务派发、整改反馈、审核确认和检查记录汇总。
 
-本仓库提供基于 **uni-app x 蒸汽模式（Vapor）** 的 App 前端，采用 Vue 3 组合式 API、Pinia 和 UTS 原生插件。当前应用版本为 **2.0.2**（构建号 `209`），工程包含 Android、iOS 和 HarmonyOS 的配置与适配代码。
+**团队项目 · 本人主要负责 App 端页面开发、功能模块开发，以及业务流程联调与调试。**
 
-## 主要功能
+项目使用 **uni-app x 蒸汽模式、Vue 3、Pinia 和 UTS**。当前源码版本为 `2.0.2 / 209`，包含 Android、iOS、HarmonyOS 配置与适配代码；业务界面主要采用 `.uvue` 和 JavaScript 实现。
 
-- **首页与任务中心**：查看任务统计、待办事项、我发起的任务及任务详情。
-- **巡检与隐患整改**：选择检查点、发布任务、填写问题、上传现场照片、提交整改结果并审核闭环。
-- **安全检查表**：支持日检表、周巡表、月调度表，提供角色化填写、草稿恢复、签字与检查记录汇总。
-- **组织与周期巡检**：学院总览、周期巡检、下级记录汇总及待确认记录。
-- **通知与移动端能力**：集成 uni-push，包含 Android 桌面角标、图片水印、扫码、图片分析接口与表格导出等适配代码。
-- **账号与个人中心**：登录、双 Token 续期、个人资料、头像、密码管理、隐私协议与服务政策。
+## 核心业务
 
-## 技术栈
-
-| 层次 | 技术与实现 |
+| 场景 | App 端能力 |
 | --- | --- |
-| 应用框架 | uni-app x、Vapor、Vue 3 组合式 API |
-| 状态管理 | Pinia |
-| 页面与样式 | `.uvue`、SCSS、UCSS 兼容样式 |
-| 业务与接口 | JavaScript 工具模块、统一请求与会话续期 |
-| 原生扩展 | UTS、Kotlin、Swift；登录加密与桌面角标插件 |
-| 开发与检查 | HBuilderX、Python、Node.js |
+| 任务处理 | 首页统计、任务列表、任务详情、任务派发和整改反馈 |
+| 安全检查 | 日检、周巡、月调度表，角色化填写、草稿恢复、签字与汇总 |
+| 组织协同 | 学院总览、检查点选择、待确认记录和我方记录 |
+| 个人中心 | 登录、个人资料、头像、密码管理和水印设置 |
+| 移动端集成 | 图片上传、扫码、推送、桌面角标及表格导出 |
+
+```mermaid
+flowchart LR
+    A[发现隐患] --> B[派发巡检任务]
+    B --> C[填写表单与上传照片]
+    C --> D[整改反馈]
+    D --> E[审核确认]
+    E --> F[检查记录汇总]
+```
+
+## 个人职责与源码入口
+
+本人参与 App 端页面与功能模块开发，并进行业务流程联调与调试。下面列出主要代码入口，便于结合实际页面阅读业务流程。
+
+| 阅读方向 | 代码入口 |
+| --- | --- |
+| 首页与任务中心 | [首页](pages/home/index.uvue)、[任务中心](pages/index.uvue)、[首页组件](components/app-home-dashboard/app-home-dashboard.uvue) |
+| 巡检派发与任务办理 | [安全检查](pages/work/publishtask/publishtask.uvue)、[任务办理](pages/taskReply/index.uvue) |
+| 检查表与页面联动 | [表单组件](components/app-safety-role-form/app-safety-role-form.uvue)、[表格组件](components/app-safety-form-table/app-safety-form-table.uvue)、[字段草稿](utils/field-draft.js) |
+| 数据处理与接口联调 | [检查表接口](api/inspectionForm.js)、[表单序列化](utils/inspection-serialize.js)、[日检记录去重](utils/safety-daily-records.js) |
+| 已有业务回归 | [回归测试](scripts/test-review-regressions.cjs) |
+
+[移动端实现说明](docs/mobile-engineering.md)进一步说明草稿、照片上传、鉴权续期和原生扩展的实现位置。
 
 ## 本地运行
 
-1. 使用支持 uni-app x 蒸汽模式的 **HBuilderX** 打开仓库根目录。工程使用 HBuilderX 内置依赖，根目录无需执行 `npm install`；现有入口代码按 HBuilderX 5.25+ 的 Pinia 支持编写。
-2. 在 [`config.js`](config.js) 中按部署环境配置 `baseUrl`、`clientId`、登录续期接口和 `allowWebviewHosts`。后端接口、业务账号和推送服务需要单独准备，本仓库不包含服务端。
-3. 检查 [`manifest.json`](manifest.json) 的 DCloud AppID、包名、平台权限和 uni-push 配置。更换 AppID 或发布主体时，需要同步配置对应平台的推送服务。
-4. 通过 HBuilderX 运行到目标设备。涉及 `uni_modules/*/utssdk` 的原生插件时，按 HBuilderX 提示制作或重打自定义基座；修改原生插件后需要重新构建基座。
-5. 发行前配置各平台签名，并在真实设备验证登录、图片上传、任务处理、表单提交及通知。仓库中的平台适配代码不等于三端已经完成发行验收。
+1. 使用支持 uni-app x 蒸汽模式的 HBuilderX 打开根目录。入口使用 HBuilderX 内置的 Vue / Pinia，根目录无需执行 `npm install`。
+2. 在 [config.js](config.js) 配置后端地址、客户端标识、续期接口和 WebView 域名。业务后端与账号需单独准备。
+3. 在 [manifest.json](manifest.json) 检查 AppID、包名、权限和推送配置，通过 HBuilderX 运行到设备；UTS 插件需要相应的自定义基座。
 
-### 鸿蒙签名配置
-
-发布到 GitHub 的 `manifest.json` 不包含签名口令和证书路径。请通过 HBuilderX / DevEco 的证书配置界面为本机生成签名配置；`harmony-configs/build-profile.json5` 以及证书和私钥文件已被忽略。
-
-已有工作目录在本次迁移前的完整 `manifest.json` 保存在 `.git/github-import-backup/manifest.with-local-signing.json`，仅用于本机恢复，不会上传。克隆仓库后请自行配置证书，具体说明见 [`harmony-configs/README.md`](harmony-configs/README.md)。
-
-## 项目结构
-
-```text
-api/               后端接口封装
-components/        通用组件、任务卡片与安全检查表组件
-pages/             首页、任务、巡检、安全表单与个人中心
-store/             Pinia 状态管理
-utils/             请求鉴权、表单、草稿、汇总、导出等业务逻辑
-uni_modules/       UTS 原生插件与第三方模块
-native/            原生扩展源码
-nativeResources/   平台原生资源
-harmony-configs/   HarmonyOS 原生配置覆盖层
-static/            图片、图标、字体及启动资源
-styles/            全局基础样式
-scripts/           依赖、路由、样式检查和回归测试
-docs/              技术文档与迁移记录
-deliverables/      联调说明、交付文档与素材源码
-```
+详细配置见[开发与运行说明](docs/development.md)，鸿蒙签名见[平台配置说明](harmony-configs/README.md)。证书、私钥和本机签名口令不入库。
 
 ## 开发检查
 
-需安装 Python 3 和 Node.js，在项目根目录执行：
+在根目录安装好 Python 3 与 Node.js 后执行：
 
 ```sh
 python scripts/check-deps.py
@@ -69,14 +59,15 @@ python scripts/lint-appx.py
 node --experimental-vm-modules --no-warnings scripts/test-review-regressions.cjs
 ```
 
-这些脚本覆盖模块依赖、JavaScript 语法、路由、样式规则及核心业务回归；App 编译、原生插件与推送仍需通过 HBuilderX 和真机验证。
+脚本覆盖静态依赖、语法、路由、样式规则和部分业务回归。原生插件、推送和发行包需另做构建与真机验证。
 
-## 文档与仓库说明
+## 文档与目录
 
-- [`docs/migration-notes.md`](docs/migration-notes.md)：保留原 README 的完整迁移记录与排查经验。其中的阶段状态及相邻旧工程路径属于历史记录，以当前代码和本文的启动说明为准。
-- [`harmony-configs/README.md`](harmony-configs/README.md)：HarmonyOS 配置与签名说明。
-- [`deliverables/`](deliverables/)：后端联调、实施说明与交付材料。
+- [移动端实现说明](docs/mobile-engineering.md)：业务路径、关键模块和代码阅读顺序。
+- [开发与运行说明](docs/development.md)：环境配置和初次导入记录。
+- [迁移记录](docs/migration-notes.md)：旧工程迁移经验，阶段性状态以当前源码为准。
+- [后端联调说明](deliverables/智巡通App改进-后端联调总文档-20261203.md)：App 与后端联调事项。
 
-GitHub 仓库以当前工作目录的完整业务源码作为首次提交，未复制原远端的历史提交，避免把旧历史中的签名口令带入新仓库。原有本地分支和阿里云 `origin` 远端继续保留；GitHub 远端名为 `github`，默认分支为 `main`。
+`pages/` 存放业务页面，`components/` 存放通用及业务组件，`api/` 封装接口，`utils/` 承载共享逻辑，`uni_modules/` 包含原生扩展及第三方模块。
 
-仓库保留原有 [`LICENSE`](LICENSE)（MIT）及其版权声明；第三方模块同时遵循各自的许可说明。
+仓库保留原有 [MIT 许可](LICENSE)和版权声明。`uni_modules/xtf-brage` 为第三方模块，其 Java 源码不作为个人开发成果说明。
