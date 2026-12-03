@@ -1,0 +1,871 @@
+<template>
+  <!--
+    任务中心 · 迁移自 pages/index.vue（720 行）
+
+    职责：一级栏「我的任务 / 通知」+ 二级状态栏 + 列表；同时是时间筛选的**写入方**
+    （把筛选同步给共享数据层，首页「我的任务」按同一筛选取数 → 两处计数永远同口径）。
+
+    迁移点：
+    1. 选项式 → <script setup>；`this._noticeEventsBound` / `lastDirtySeq` → 局部变量
+    2. `$refs.noticeList.reloadList(...)` → 模板 ref 变量（拿到就调，拿不到静默跳过）
+    3. `$nextTick` → setTimeout(0)
+    4. confirmDialog(this, ...) → confirmDialog({...})
+    5. 子组件全部走 easycom：app-header / app-date-range-picker /
+       app-point-inspection-panel / app-published-task-list / app-notice-list
+    6. scoped + 外置 workCircle.scss → 内联平铺
+
+    保留的关键顺序（原注释标注过）：onShow 必须**先回填筛选 UI 状态**再取数，
+    顺序颠倒会用陈旧 state 回写共享筛选，把首页选的区间重置掉。
+  -->
+  <view class="wc" :class="hideHeader ? 'wc--embedded' : ''">
+    <!-- inset-status-bar：本页 navigationStyle 是 custom，页面从 y=0 开始画，必须自己让出状态栏 -->
+    <app-header v-if="!hideHeader" :inset-status-bar="true" />
+
+    <scroll-view class="wc__scroll" direction="vertical">
+      <view v-if="canViewLedgerEntry" class="wc__entry" @click="goCreatorLedger">
+        <text class="wc__entry-text">我发起的任务</text>
+        <text class="wc__entry-arrow">›</text>
+      </view>
+
+      <view class="wc__filter">
+        <app-date-range-picker :start-date="startDate" :end-date="endDate" @confirm="queryByDateRange" />
+        <view class="wc__all-time" :class="isAllTime ? 'wc__all-time--on' : ''" @click="loadAllTimeTasks">
+          <text class="wc__all-time-text" :class="isAllTime ? 'wc__all-time-text--on' : ''">全部时间</text>
+        </view>
+      </view>
+
+      <view class="wc__tabs">
+        <view class="wc__primary">
+          <view class="wc__primary-item" :class="currentTab === 'task' ? 'wc__primary-item--on' : ''" @click="switchTab('task')">
+            <text class="wc__primary-text" :class="currentTab === 'task' ? 'wc__primary-text--on' : ''">我的任务</text>
+            <text class="wc__primary-count">{{ countText(taskTotalCount) }}</text>
+          </view>
+          <view class="wc__primary-item" :class="currentTab === 'notice' ? 'wc__primary-item--on' : ''" @click="switchTab('notice')">
+            <text class="wc__primary-text" :class="currentTab === 'notice' ? 'wc__primary-text--on' : ''">通知</text>
+            <text v-if="noticeUnreadVisible" class="wc__badge" :class="noticeUnreadState === 'fail' ? 'wc__badge--fail' : ''">{{ noticeCountText }}</text>
+          </view>
+        </view>
+
+        <scroll-view v-if="currentTab !== 'notice'" class="wc__secondary" direction="horizontal">
+          <view class="wc__secondary-row">
+            <view
+              v-for="tab in statusTabs"
+              :key="tab.key"
+              class="wc__secondary-item"
+              :class="currentStatus === tab.key ? 'wc__secondary-item--on' : ''"
+              @click="switchStatus(tab.key)"
+            >
+              <text class="wc__secondary-text" :class="currentStatus === tab.key ? 'wc__secondary-text--on' : ''">{{ tab.label }}</text>
+              <text class="wc__secondary-count">{{ countText(getStatusTasks(tab.key)) }}</text>
+            </view>
+          </view>
+        </scroll-view>
+      </view>
+
+      <view class="wc__content">
+        <view v-if="currentTab === 'task'">
+          <app-point-inspection-panel
+            :stats="pointStats"
+            :loading="pointStatsLoading"
+            @open="handlePointPanelOpen"
+            @retry="loadPointStats"
+          />
+
+          <view v-if="firstPageError" class="wc__more" @click="retryFirstPage">
+            <text class="wc__more-text wc__more-text--on">任务加载失败，点此重试</text>
+          </view>
+          <view v-else-if="isListLoading && !tasks.length" class="wc__more">
+            <text class="wc__more-text">正在加载任务…</text>
+          </view>
+          <view v-else class="wc__list">
+            <app-published-task-list
+              :compact="true"
+              :tasks="filteredTasks"
+              :empty-text="emptyText"
+              :show-verify="canVerifyCard"
+              :verifying-key="verifyKey"
+              :verifying-result="verifyResult"
+              :detail-query="currentStatus === 'pending' ? 'mode=verify' : ''"
+              :show-action="canHandleCardTask"
+              action-text="去完成"
+              action-url="/pages/taskReply/index"
+              @verify="handleVerifyAction"
+            />
+          </view>
+
+          <view v-if="tasks.length" class="wc__more" @click="loadMoreCurrentTasks">
+            <text class="wc__more-text" :class="canLoadMoreCurrentTasks ? 'wc__more-text--on' : ''">{{ loadMoreText }}</text>
+          </view>
+        </view>
+
+        <view v-if="currentTab === 'notice'">
+          <app-notice-list
+            ref="noticeListRef"
+            :active="currentTab === 'notice'"
+            :begin-time="dateParams.beginTime"
+            :end-time="dateParams.endTime"
+            :embedded="true"
+          />
+        </view>
+      </view>
+    </scroll-view>
+
+    <view class="wc__fab" @click="handleUpload">
+      <text class="wc__fab-text">安全检查</text>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, onMounted, onUnmounted } from 'vue'
+  import { getInfo } from '@/api/login'
+  import { getNoticeStats, invalidateNoticeStats } from '@/utils/notice-stats'
+  import { NOTICE_READ_STATUS_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
+  import { PAGE_SIZE, TASK_STATUS_TABS, appendUniqueTasks, fetchTaskPage, resolveHasMore } from '@/utils/task-list'
+  import {
+    WORK_TASK_TAB,
+    buildTimeFilterParams,
+    createEmptyTaskStats,
+    createUnknownTaskStats,
+    formatCountText,
+    getTaskFilterUIState,
+    getTaskStats,
+    normalizeDateOnly,
+    setTaskStatsFilter
+  } from '@/utils/task-stats'
+  import { createEmptyPointStats, getPointStats, openCycleInspection } from '@/utils/point-stats'
+  import { cacheTaskDetail, canCompleteTask } from '@/utils/task-detail'
+  import { canReviewTaskCard } from '@/utils/task-form-linkage'
+  import { VERIFY_PASS, applyVerifyResult, getVerifyRemark, submitVerify } from '@/utils/task-verify'
+  import { canViewLedger } from '@/utils/role'
+  import { useUserStore } from '@/store'
+  import { confirmDialog, promptDialog } from '@/utils/app-dialog'
+
+  const props = defineProps({
+    hideHeader: { type: Boolean, default: false }
+  })
+
+  // ---- 筛选 ----
+  const startDate = ref('')
+  const endDate = ref('')
+  const isAllTime = ref(true)
+
+  // ---- 通知 Tab 未读 ----
+  const noticeUnread = ref(0)
+  /** 'idle'（还没取到）/ 'ok'（取到，0 不显示）/ 'fail'（取数失败，显示 --） */
+  const noticeUnreadState = ref('idle')
+  let noticeReadHandler = null
+  let noticeDirtyTimer = null
+  /** 最近一次处理过的脏序号，避免同一次脏标记被反复消费 */
+  let lastDirtySeq = 0
+  let noticeEventsBound = false
+
+  // ---- 部门 ----
+  const currentTeam = ref({ name: '部门信息加载中', color: '#f1c9bc' })
+  let deptLoaded = false
+
+  // ---- 任务 ----
+  const tasks = ref([])
+  const taskStats = ref(createEmptyTaskStats())
+  /** 待巡检统计：不跟随时间筛选（接口只有 level/t） */
+  const pointStats = ref(createEmptyPointStats())
+  const pointStatsLoading = ref(false)
+
+  const currentTab = ref('task')
+  const currentStatus = ref('unprocessed')
+  const currentPage = ref(1)
+  const pageSize = PAGE_SIZE
+  const hasMore = ref(true)
+  const firstPageError = ref(false)
+  const appendError = ref(false)
+  const isListLoading = ref(false)
+  const currentLoadParams = ref({})
+  let listRequestKey = 0
+
+  /** 待审核栏内联审核的在途状态（'' = 空闲）；跨行互斥 */
+  const verifyKey = ref('')
+  const verifyResult = ref('')
+
+  const noticeListRef = ref(null)
+
+  // ---- 身份 ----
+  const canViewLedgerEntry = computed(() => {
+    try {
+      const store = useUserStore()
+      const roles = (store && (store.accountRoles || store.roles)) || []
+      return canViewLedger(roles) === true
+    } catch (e) {
+      return false
+    }
+  })
+
+  const currentUser = computed(() => {
+    try {
+      const store = useUserStore()
+      return { userId: store.id, userName: store.name, accountRoleKey: store.accountRoleKey || '' }
+    } catch (e) {
+      return {}
+    }
+  })
+
+  const accountRoles = computed(() => {
+    try {
+      const store = useUserStore()
+      return store.accountRoles || store.roles || []
+    } catch (e) {
+      return []
+    }
+  })
+
+  // ---- 栏位与列表 ----
+  const statusTabs = computed(() => TASK_STATUS_TABS)
+
+  const filteredTasks = computed(() => tasks.value.filter(task => task.statusKey === currentStatus.value))
+
+  const taskTotalCount = computed(() => {
+    const mine = taskStats.value.mine || {}
+    const keys = ['unprocessed', 'pending', 'completed', 'overdue']
+    // 任一分项未知 → 总数也未知，交给 countText 显示 --，不能把 null 当 0 相加
+    if (keys.some(key => typeof mine[key] !== 'number' || !Number.isFinite(mine[key]))) return null
+    return keys.reduce((sum, key) => sum + mine[key], 0)
+  })
+
+  const emptyText = computed(() => {
+    const activeTab = statusTabs.value.find(item => item.key === currentStatus.value)
+    return '暂无' + (activeTab ? activeTab.label : '') + '任务'
+  })
+
+  const loadMoreText = computed(() => {
+    if (isListLoading.value) return '加载中...'
+    if (appendError.value) return '加载失败，点此重试本页'
+    return hasMore.value ? '点击加载更多' : '没有更多了'
+  })
+
+  const canLoadMoreCurrentTasks = computed(() => hasMore.value === true && isListLoading.value === false)
+
+  const dateParams = computed(() => buildTimeFilterParams({
+    startDate: startDate.value,
+    endDate: endDate.value,
+    isAllTime: isAllTime.value
+  }))
+
+  const noticeCountText = computed(() => {
+    if (noticeUnreadState.value === 'fail') return '--'
+    return noticeUnread.value > 99 ? '99+' : String(noticeUnread.value)
+  })
+
+  const noticeUnreadVisible = computed(() => {
+    return noticeUnreadState.value === 'fail' || noticeUnread.value > 0
+  })
+
+  function countText(value) {
+    return formatCountText(value, '--')
+  }
+
+  function getStatusTasks(status) {
+    // 与首页「我的任务」横排栏位同一份数据；保留 null（未知与 0 必须能分开）
+    const mine = taskStats.value.mine || {}
+    return mine[status]
+  }
+
+  // ---- 通知未读 ----
+  function loadNoticeTabCount() {
+    return getNoticeStats(dateParams.value).then(stats => {
+      noticeUnread.value = Number(stats.unread) || 0
+      noticeUnreadState.value = 'ok'
+    }).catch(error => {
+      noticeUnreadState.value = 'fail'
+      console.error('[WorkCircle] loadNoticeTabCount 失败:', error)
+    })
+  }
+
+  /** 具名引用注册/注销，避免匿名函数无法 off 导致监听器泄漏 */
+  function ensureNoticeEvents() {
+    if (noticeEventsBound) return
+    noticeEventsBound = true
+    noticeReadHandler = () => {
+      loadNoticeTabCount()
+    }
+    if (typeof uni.$on === 'function') {
+      uni.$on(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+    }
+    startNoticeDirtyCheck()
+  }
+
+  function unbindNoticeEvents() {
+    if (noticeReadHandler && typeof uni.$off === 'function') {
+      uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+    }
+    noticeReadHandler = null
+    stopNoticeDirtyCheck()
+    noticeEventsBound = false
+  }
+
+  function startNoticeDirtyCheck() {
+    stopNoticeDirtyCheck()
+    const check = () => {
+      // 脏序号 + 各自记账，不删 key（同 key 还有 AppHeader 在消费）
+      const seq = readNoticeDirtySeq()
+      if (seq && seq !== lastDirtySeq) {
+        lastDirtySeq = seq
+        // 脏序号只说明「未读可能变了」，统计缓存必须一起作废
+        invalidateNoticeStats()
+        loadNoticeTabCount()
+      }
+      noticeDirtyTimer = setTimeout(check, 2000)
+    }
+    check()
+  }
+
+  function stopNoticeDirtyCheck() {
+    if (noticeDirtyTimer) {
+      clearTimeout(noticeDirtyTimer)
+      noticeDirtyTimer = null
+    }
+  }
+
+  // ---- 跳转目标 ----
+  function applyPendingTarget() {
+    const target = uni.getStorageSync('work_task_target')
+    if (!target) return
+    uni.removeStorageSync('work_task_target')
+
+    // 只认 'notice' 与「我的任务」；其余（含旧值 published / record）一律归到任务栏
+    const tab = target.tab === 'notice' ? 'notice' : WORK_TASK_TAB
+    if (target.tab && target.tab !== tab) {
+      console.warn('[WorkCircle] 旧一级栏「' + target.tab + '」已废弃，已归一到「' + tab + '」')
+    }
+    currentTab.value = tab
+    if (target.status) currentStatus.value = target.status
+  }
+
+  function loadDeptName() {
+    if (deptLoaded) return Promise.resolve()
+    return getInfo().then(res => {
+      const data = res && res.data ? res.data : res
+      const user = (data && data.user) || data || {}
+      const deptName = (user.dept && user.dept.deptName) || user.deptName
+      currentTeam.value = { name: deptName || '未知部门', color: '#f1c9bc' }
+    }).catch(() => {
+      currentTeam.value = { name: '未知部门', color: '#f1c9bc' }
+    }).then(() => {
+      deptLoaded = true
+    })
+  }
+
+  // ---- 取数 ----
+  function refreshPageTasks() {
+    const params = buildTimeFilterParams({
+      startDate: startDate.value,
+      endDate: endDate.value,
+      isAllTime: isAllTime.value
+    })
+    // 任务中心是时间筛选的写入方：同步给统一数据层，首页按同一筛选取数
+    setTaskStatsFilter(params)
+    return Promise.all([
+      loadTaskStats(params),
+      reloadCurrentTabTasks(params),
+      loadNoticeTabCount()
+    ])
+  }
+
+  function loadTaskStats(params) {
+    return getTaskStats(params || {}).then(result => {
+      taskStats.value = result
+    }).catch(() => {
+      // 兜到底也必须是「未知」而不是「全 0」：0 会让用户以为今天真没有待办
+      taskStats.value = createUnknownTaskStats()
+    })
+  }
+
+  function loadPointStats() {
+    if (pointStatsLoading.value) return Promise.resolve()
+    pointStatsLoading.value = true
+    // 数据层设计上不抛（单周期失败只记 null），但这里必须用 finally 兜底：
+    // 一旦真的抛错，pointStatsLoading 会永久为 true，而重试又被上面的闸门挡住，
+    // 表现为待巡面板永久停在「加载中」且重试无效（审计 P2-11）。
+    return getPointStats()
+      .then(result => {
+        pointStats.value = result
+      })
+      .catch(error => {
+        console.warn('[index] 待巡统计加载失败:', error)
+      })
+      .finally(() => {
+        pointStatsLoading.value = false
+      })
+  }
+
+  function handlePointPanelOpen(cycleKey) {
+    openCycleInspection(cycleKey)
+  }
+
+  function updatePaginationState(total, pageNum, addedCount, append) {
+    currentPage.value = pageNum
+    hasMore.value = resolveHasMore({
+      total,
+      loadedCount: tasks.value.length,
+      addedCount,
+      append
+    })
+  }
+
+  function loadTasks(params, append) {
+    const isAppend = append === true
+    if (isAppend && isListLoading.value) return Promise.resolve()
+    const pageNum = isAppend ? currentPage.value + 1 : 1
+    const requestKey = ++listRequestKey
+    isListLoading.value = true
+    firstPageError.value = false
+    appendError.value = false
+    if (!isAppend) tasks.value = []
+
+    const baseIndex = isAppend ? tasks.value.length : 0
+    return fetchTaskPage({
+      status: currentStatus.value,
+      params: params || {},
+      pageNum,
+      pageSize: pageSize,
+      startIndex: baseIndex,
+      source: 'task-center:tasks'
+    }).then(res => {
+      if (requestKey !== listRequestKey) return
+      const merged = isAppend
+        ? appendUniqueTasks(tasks.value, res.list)
+        : { list: res.list, added: res.list.length }
+      tasks.value = merged.list
+      updatePaginationState(res.total, pageNum, merged.added, isAppend)
+    }).catch(() => {
+      if (requestKey !== listRequestKey) return
+      firstPageError.value = !isAppend
+      appendError.value = isAppend
+      hasMore.value = isAppend
+    }).then(() => {
+      if (requestKey === listRequestKey) isListLoading.value = false
+    })
+  }
+
+  function retryFirstPage() {
+    if (!isListLoading.value) loadTasks(currentLoadParams.value, false)
+  }
+
+  function reloadCurrentTabTasks(params) {
+    currentLoadParams.value = params || {}
+    currentPage.value = 1
+    hasMore.value = true
+    if (currentTab.value === 'notice') return Promise.resolve()
+    return loadTasks(params, false)
+  }
+
+  function loadMoreCurrentTasks() {
+    if (currentTab.value === 'notice') return
+    if (isListLoading.value || !hasMore.value) return
+    loadTasks(currentLoadParams.value, true)
+  }
+
+  function refreshTabAndStats() {
+    const params = buildTimeFilterParams({
+      startDate: startDate.value,
+      endDate: endDate.value,
+      isAllTime: isAllTime.value
+    })
+    setTaskStatsFilter(params)
+    return Promise.all([loadTaskStats(params), reloadCurrentTabTasks(params)])
+  }
+
+  // ---- 行级判定 ----
+  /** 是否显示「去完成」——严格返回 true（列表组件用 === true 判定函数型 showAction） */
+  function canHandleCardTask(item) {
+    // 页面级上下文条件：只有「待处理 / 超时」两栏才谈得上「去办」
+    if (currentStatus.value !== 'unprocessed' && currentStatus.value !== 'overdue') return false
+    return canCompleteTask(item, currentUser.value) === true
+  }
+
+  function canVerifyCard(item) {
+    return canReviewTaskCard(item, {
+      accountRoleKey: currentUser.value.accountRoleKey,
+      roles: accountRoles.value,
+      userId: currentUser.value.userId
+    }) === true
+  }
+
+  function goCreatorLedger() {
+    uni.navigateTo({ url: '/pages/ledger/index' })
+  }
+
+  function switchTab(tab) {
+    currentTab.value = tab
+    if (tab === 'notice') {
+      loadNoticeTabCount()
+      return
+    }
+    refreshTabAndStats()
+  }
+
+  function switchStatus(status) {
+    if (currentTab.value === 'notice') return
+    // 不判重：点已激活的子栏同样重新拉取，等价于显式刷新入口
+    currentStatus.value = status
+    refreshTabAndStats()
+  }
+
+  // ---- 内联审核 ----
+  function taskKeyOf(item) {
+    return (item && (item.issueId || item.taskId)) || ''
+  }
+
+  function confirmVerify(result) {
+    const isPass = result === VERIFY_PASS
+    if (isPass) {
+      return confirmDialog({
+        title: '确认审核通过？',
+        content: '通过后该任务转为「已完成」，将从待审核列表移出。',
+        tone: 'primary',
+        confirmText: '确认通过'
+      }).then(ok => (ok ? getVerifyRemark(result, '') : null))
+    }
+    return promptDialog({
+      title: '确认审核未通过？',
+      content: '未通过后该任务退回「未处理」，需处理人重新整改。',
+      tone: 'danger',
+      confirmText: '确认未通过',
+      placeholder: '请填写未通过原因（选填）',
+      maxlength: 200
+    }).then(res => {
+      if (!res.confirm) return null
+      return getVerifyRemark(result, res.content)
+    })
+  }
+
+  function applyVerifyLocally(issueId, result, remark) {
+    const target = tasks.value.find(task => taskKeyOf(task) === issueId)
+    if (target) {
+      // 同步详情缓存：否则随即点进详情仍会看到「待审核」
+      cacheTaskDetail(applyVerifyResult(target, result, remark))
+    }
+    // 该条已不再是待审核 → 立即移出当前列表
+    tasks.value = tasks.value.filter(task => taskKeyOf(task) !== issueId)
+  }
+
+  function handleVerifyAction(payload) {
+    const data = payload || {}
+    const item = data.item
+    const result = data.verifyResult
+    // 跨行互斥：任一审核在途时忽略其余点击
+    if (verifyKey.value) return Promise.resolve()
+
+    const issueId = taskKeyOf(item)
+    if (!issueId) {
+      uni.showToast({ title: '任务ID不存在', icon: 'none' })
+      return Promise.resolve()
+    }
+
+    return confirmVerify(result).then(remark => {
+      if (remark === null) return null
+      verifyKey.value = issueId
+      verifyResult.value = result
+      return submitVerify({ issueId, verifyResult: result, remark }).then(() => {
+        applyVerifyLocally(issueId, result, remark)
+        uni.showToast({
+          title: result === VERIFY_PASS ? '已审核通过' : '已驳回，退回未处理',
+          icon: 'success'
+        })
+        // 与首页板块同源刷新：否则会出现「列表少了一条、待审核计数没变」的错位
+        return loadTaskStats(dateParams.value)
+      }).catch(error => {
+        uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
+      }).then(() => {
+        verifyKey.value = ''
+        verifyResult.value = ''
+      })
+    })
+  }
+
+  // ---- 筛选 ----
+  function syncFilterFromShared() {
+    const ui = getTaskFilterUIState()
+    startDate.value = ui.startDate
+    endDate.value = ui.endDate
+    isAllTime.value = ui.isAllTime
+  }
+
+  function queryByDateRange(payload) {
+    const data = payload || {}
+    const start = normalizeDateOnly(data.startDate)
+    const end = normalizeDateOnly(data.endDate)
+    // 仅在收到合法日期时才切换到自定义区间；非法输入保持原状态
+    if (!start || !end) return
+
+    startDate.value = start <= end ? start : end
+    endDate.value = start <= end ? end : start
+    isAllTime.value = false
+    refreshPageTasks()
+    // 改时间筛选属于明确的用户意图，重置通知首屏是预期行为
+    setTimeout(() => {
+      const list = noticeListRef.value
+      if (list && typeof list.reloadList === 'function') list.reloadList('date-range')
+    }, 0)
+  }
+
+  function loadAllTimeTasks() {
+    // 真正重置筛选：清空区间并标记全部时间；无论是否已处于「全部时间」都必定重取
+    startDate.value = ''
+    endDate.value = ''
+    isAllTime.value = true
+    refreshPageTasks()
+    setTimeout(() => {
+      const list = noticeListRef.value
+      if (list && typeof list.reloadList === 'function') list.reloadList('all-time')
+    }, 0)
+  }
+
+  function handleUpload() {
+    uni.navigateTo({ url: '/pages/work/publishtask/publishtask' })
+  }
+
+  // 供宿主（嵌入态）调用的刷新入口
+  function refreshForHost() {
+    syncFilterFromShared()
+    applyPendingTarget()
+    loadDeptName()
+    return refreshPageTasks()
+  }
+
+  defineExpose({ refreshForHost })
+
+  onMounted(() => {
+    // 嵌入态（hideHeader）下 onShow 不触发，故 mounted 兜底；ensureNoticeEvents 内部幂等
+    ensureNoticeEvents()
+    loadPointStats()
+    if (props.hideHeader) {
+      refreshForHost()
+    }
+  })
+
+  onUnmounted(() => {
+    unbindNoticeEvents()
+  })
+
+  onShow(() => {
+    // ★ 必须先回填筛选 UI 状态，再取数：顺序颠倒会用陈旧 state 回写共享筛选
+    syncFilterFromShared()
+    ensureNoticeEvents()
+    applyPendingTarget()
+    loadDeptName()
+    refreshPageTasks()
+    loadPointStats()
+  })
+</script>
+
+<style lang="scss">
+  .wc {
+    flex: 1;
+    background-color: #f5f6fa;
+    padding-bottom: 160rpx;
+  }
+
+  .wc--embedded {
+    padding-bottom: 0;
+  }
+
+  .wc__scroll {
+    flex: 1;
+  }
+
+  .wc__entry {
+    margin: 16rpx 24rpx 0;
+    padding: 20rpx 24rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .wc__entry-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .wc__entry-arrow {
+    font-size: 28rpx;
+    color: #1d6df2;
+  }
+
+  .wc__filter {
+    margin: 16rpx 24rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .wc__all-time {
+    margin-left: 16rpx;
+    height: 64rpx;
+    padding: 0 24rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .wc__all-time--on {
+    background-color: #1d6df2;
+  }
+
+  .wc__all-time-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .wc__all-time-text--on {
+    color: #ffffff;
+  }
+
+  .wc__tabs {
+    margin-top: 16rpx;
+    padding: 0 24rpx;
+  }
+
+  .wc__primary {
+    display: flex;
+    flex-direction: row;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    padding: 8rpx;
+  }
+
+  .wc__primary-item {
+    flex: 1;
+    height: 84rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 16rpx;
+  }
+
+  .wc__primary-item--on {
+    background-color: #eaf1fe;
+  }
+
+  .wc__primary-text {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .wc__primary-text--on {
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .wc__primary-count {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .wc__badge {
+    margin-left: 8rpx;
+    min-width: 28rpx;
+    height: 28rpx;
+    padding: 0 8rpx;
+    border-radius: 999rpx;
+    background-color: #ff3b30;
+    color: #ffffff;
+    font-size: 20rpx;
+    line-height: 28rpx;
+    text-align: center;
+  }
+
+  .wc__badge--fail {
+    background-color: #8a94a6;
+  }
+
+  .wc__secondary {
+    margin-top: 12rpx;
+    width: 100%;
+  }
+
+  .wc__secondary-row {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .wc__secondary-item {
+    margin-right: 16rpx;
+    padding: 12rpx 24rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .wc__secondary-item--on {
+    background-color: #1d6df2;
+  }
+
+  .wc__secondary-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .wc__secondary-text--on {
+    color: #ffffff;
+  }
+
+  .wc__secondary-count {
+    margin-left: 8rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .wc__content {
+    margin-top: 16rpx;
+  }
+
+  .wc__list {
+    margin: 16rpx 24rpx 0;
+  }
+
+  .wc__more {
+    padding: 24rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .wc__more-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .wc__more-text--on {
+    color: #1d6df2;
+  }
+
+  .wc__fab {
+    position: fixed;
+    right: 40rpx;
+    bottom: 80rpx;
+    height: 88rpx;
+    padding: 0 40rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    box-shadow: 0 12rpx 32rpx rgba(29, 109, 242, 0.32);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wc__fab-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+</style>

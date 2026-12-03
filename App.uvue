@@ -1,0 +1,113 @@
+<script setup>
+  /**
+   * 智巡通 · 应用主组件（uni-app x 蒸汽模式）
+   *
+   * 硬约束（迁移规范第三条）：
+   * - App.uvue 不是页面，没有 <template>，不能写视图元素
+   * - 应用生命周期仅能在此监听，页面内监听无效
+   * - 蒸汽模式不支持 mixin，全局能力一律走 composable / Pinia
+   */
+  import config from '@/config'
+  import { useConfigStore } from '@/store'
+  import { installPermissionGuard } from '@/utils/permission-guard'
+  import { getToken } from '@/utils/auth'
+  import { refreshOnResume } from '@/utils/token-refresh'
+  import { bindPushClientId } from '@/utils/push'
+  import { splashSession, startLaunchTiming } from '@/utils/splash-session'
+  import { updateBadgeCount, reapplyBadge, startBadgeAutoRefresh, stopBadgeAutoRefresh } from '@/utils/badge'
+  import { hasConfirmedCurrentVersion } from '@/utils/agreement'
+  import { handleAuthFailure } from '@/utils/session'
+
+  /**
+   * 冷启动的第一次 onAppShow 标记。
+   * 不用 splashSession.running 判断：它要等启动页 setup 才置位，
+   * 而各平台「onLaunch → onAppShow → 页面 setup」的时序并不完全一致，
+   * 用独立标记才不会漏判。第一次 show 一定是启动阶段，无条件跳过副作用。
+   */
+  let pendingFirstShow = true
+
+  onLaunch((options) => {
+    if (getToken() && hasConfirmedCurrentVersion()) startLaunchTiming()
+    // 全局配置必须在任何页面读 config 之前注入（登录页取 appInfo.logo 就依赖它）
+    useConfigStore().setConfig(config)
+
+    // 路由守卫：内部已做 uni.addInterceptor 特性探测，不可用时只打 warn 不阻断启动
+    installPermissionGuard()
+
+    // ★ 启动页是 pages.json 的第一个页面（pages/splash/index）。
+    //   这里**不做任何 reLaunch、不弹任何框、不初始化会弹权限框的 SDK**：
+    //   旧的「未登录即跳登录页」会在冷启动时把首屏 reLaunch 掉，
+    //   旧的推送 SDK 初始化会让通知权限弹窗盖在启动页上。启动页负责决定去向，
+    //   推送初始化由落地页 onReady 后通过 utils/app-bootstrap.js 执行。
+
+    // TODO：隐私协议未同意时弹 dialogPage，未同意前不得采集任何设备信息
+    //   （老工程由 5+ 原生弹框承担，uni-app x 无原生弹框，必须自绘）
+    //   注意：这个弹框也必须等启动门禁打开后再弹，不能压在启动页上。
+
+    console.log('App Launch, path =', options.path)
+  })
+
+  onAppShow((options) => {
+    const firstShow = pendingFirstShow
+    pendingFirstShow = false
+
+    // 登录态不再设本地固定有效期（原「7 天」判定已移除）：
+    // 会话是否有效由服务端裁决，前端只在 401 时用 refresh token 续期。
+
+    // ★ 冷启动的第一次 onAppShow 一定发生在启动页播放期间。
+    //   bindPushClientId 会间接初始化个推 SDK 并申请通知权限，系统权限框会
+    //   盖在启动页上；角标轮询也会在启动页背后打接口。
+    //   这次 show 直接跳过，缺失的补绑 / 角标刷新由 utils/app-bootstrap.js
+    //   在启动门禁打开后统一补上（之后的前后台切换走正常逻辑）。
+    if (firstShow || splashSession.running) {
+      console.log('App Show(splash), path =', options.path)
+      return
+    }
+
+    /**
+     * 回前台主动续期一次。
+     * 双 Token 下旧设备若长期不打业务接口就收不到 401，也就无法感知「账号已在别处登录」；
+     * 主动刷新让服务端立即按会话唯一性判定。返回 KICKED_OUT / DISABLED 时走统一失效处理
+     * （清态 + 跳登录页）；单纯的网络失败静默保留登录态，绝不因断网把用户踢下线。
+     */
+    refreshOnResume().catch((error) => {
+      if (error && error.authFailReason) {
+        handleAuthFailure(error.authFailReason, { silent: true })
+      }
+    })
+
+    // 已登录 + 已确认协议才补绑 cid：bindPushClientId 会间接调用 getPushClientId，
+    // 同样会初始化个推 SDK —— 未同意隐私协议时不能走这条链路（合规，见 P0-4）。
+    if (getToken() && hasConfirmedCurrentVersion()) {
+      bindPushClientId().catch(() => {})
+      // 后台期间推送可能丢失/被系统拦截，回前台补一次未处理数（内部 10s 节流）
+      updateBadgeCount()
+      // 冷启动（已有登录态、不经过登录页）也要把定时刷新挂上；重复调用安全
+      startBadgeAutoRefresh()
+    }
+
+    console.log('App Show, path =', options.path)
+  })
+
+  onAppHide(() => {
+    // ★ 进后台必须停掉 60s 的角标轮询：否则后台一直打接口（耗电/流量/后端无效负载），
+    //   后台限制下失败还会连环触发静默 401。旧 App.vue:33 有这一步，迁移时漏了。
+    stopBadgeAutoRefresh()
+    // 部分桌面（尤其重启/桌面更新后）会重绘图标并丢掉角标，
+    // 进后台时不请求接口，只把最后一次的未处理数重新写一遍。
+    reapplyBadge()
+    console.log('App Hide')
+  })
+
+  // 本地 token 有效期校验已移除：会话有效性由服务端通过 /auth/refresh 与 401 裁决。
+  onError((err) => {
+    console.error('App Error', err)
+  })
+</script>
+
+<style lang="scss">
+  /* 用相对路径而不是 @/ 别名：这里是在 App.uvue 自身书写的 import，
+     解析基准就是 App.uvue 所在目录（工程根），路径确定。
+     base.scss 内部不再有任何 @import（见该文件头注释）。 */
+  @import './styles/base.scss';
+</style>

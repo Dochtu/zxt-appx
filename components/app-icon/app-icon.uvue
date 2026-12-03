@@ -1,0 +1,161 @@
+<template>
+  <!--
+    图标组件 · 替代老工程的 iconfont + ::before 伪元素方案
+
+    为什么不能直接沿用 .icon-xxx { }
+       App 端 ucss 不支持伪元素，:before { content: "\e7ae" } 无法编译；
+       于是把字形码点直接放进 <text>，由字体渲染色块。
+
+    用法：
+      <app-icon name="user" :size="32" color="#1f2533" />
+    可用名称见下方 GLYPHS（与老工程 iconfont.css 的 19 个 glyph 一一对应）。
+    老工程 uni-icons 的 26 个 type 名不必逐页改写 —— 见 ALIASES，组件内部已做语义映射。
+  -->
+  <text class="app-iconfont" :style="iconStyle">{{ glyph }}</text>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+
+  const GLYPHS = {
+    user: '\ue7ae',
+    password: '\ue8b2',
+    code: '\ue699',
+    setting: '\ue6cc',
+    share: '\ue739',
+    edit: '\ue60c',
+    version: '\ue63f',
+    service: '\ue6ff',
+    friendfill: '\ue726',
+    community: '\ue741',
+    people: '\ue736',
+    dianzan: '\uec7f',
+    right: '\ue7eb',
+    logout: '\ue61d',
+    help: '\ue616',
+    /* 铃铛：原字体没有，用 fontTools 后补的字形（码位 e617，与 help 相邻）。
+       补它是因为通知入口此前借用 help 渲染成问号，与「通知」语义完全不符。
+       重绘规则见 README「图标映射」：钟体半宽 240/底 300、帽檐各宽 60、圆顶顶点 740。 */
+    bell: '\ue617',
+    github: '\ue628',
+    aixin: '\ue601',
+    clean: '\ue607',
+    refresh: '\ue604'
+  }
+
+  /* 字体里没有的符号：直接用字符本身（iconfont 缺该码位时渲染层会回落到系统字体）。
+     加号与勾号出现在按钮和勾选态上，缺了最容易被当成"坏了"，所以补齐。 */
+  GLYPHS.plus = '+'
+  GLYPHS.check = '\u2713'
+
+  /**
+   * uni-icons 类型名 → 本项目字形 的别名表。
+   *
+   * 为什么要有这张表：老工程用了 26 个 uni-icons 名称，而 iconfont 只有 19 个字形。
+   * 若每个页面各自硬编码映射，同一类图标在 6 个页面里会被映射成 6 种不同结果，
+   * 且以后想统一调整必须全库搜。集中在这里，一处可改、跨页一致。
+   *
+   * g = 目标字形名（必须是上面 GLYPHS 的键）
+   * r = 附加旋转角度。字体只有一个右箭头，四个方向靠旋转覆盖 ——
+   *     这样箭头族在任何尺寸下都保持同一套笔画，比自己凑几个近似符号好看。
+   */
+  const ALIASES = {
+    // 箭头族
+    forward: { g: 'right' },
+    down: { g: 'right', r: 90 },
+    bottom: { g: 'right', r: 90 },
+    up: { g: 'right', r: -90 },
+    // 提示 / 信息 → 问号圆
+    info: { g: 'help' },
+    'info-filled': { g: 'help' },
+    // 新增 / 编辑
+    'folder-add': { g: 'edit' },
+    compose: { g: 'edit' },
+    // 日期 / 清单 / 归档 → 文档
+    calendar: { g: 'version' },
+    list: { g: 'version' },
+    // 扫码 / 检索 → 码
+    scan: { g: 'code' },
+    search: { g: 'code' },
+    // 关闭 / 删除 → 清理
+    closeempty: { g: 'clean' },
+    close: { g: 'clean' },
+    trash: { g: 'clean' },
+    // 锁族（身份未识别、权限不足都走这里）
+    'locked-filled': { g: 'password' },
+    locked: { g: 'password' },
+    'auth-filled': { g: 'password' },
+    // 相机（拍照取证入口）
+    'camera-filled': { g: 'edit' },
+    // 刷新 / 加载
+    'spinner-cycle': { g: 'refresh' },
+    loop: { g: 'refresh' },
+    // 设置
+    gear: { g: 'setting' },
+    // 勾选
+    'checkbox-filled': { g: 'check' },
+    checkmarkempty: { g: 'check' },
+    // 加号
+    plusempty: { g: 'plus' },
+    // 铃铛：通知入口专用。字体已补 bell 字形，不再退化成爱心/问号
+    'notification-filled': { g: 'bell' },
+    notification: { g: 'bell' },
+    // 人
+    person: { g: 'user' },
+    'person-filled': { g: 'user' }
+  }
+
+  const props = defineProps({
+    name: {
+      type: String,
+      default: ''
+    },
+    size: {
+      type: [Number, String],
+      default: 32
+    },
+    color: {
+      type: String,
+      default: '#1f2533'
+    }
+  })
+
+  // 先查别名、再查字形本体；都没有则视为未知
+  const resolved = computed(() => {
+    const alias = ALIASES[props.name]
+    if (alias) return alias
+    if (GLYPHS[props.name]) return { g: props.name, r: 0 }
+    return null
+  })
+
+  // 未知名称返回空串而不是原始码点，避免界面出现方块乱码
+  const glyph = computed(() => {
+    const hit = resolved.value
+    if (!hit) return ''
+    return GLYPHS[hit.g] || ''
+  })
+
+  const iconStyle = computed(() => {
+    const s = typeof props.size === 'number' ? props.size + 'rpx' : props.size
+    let style = 'font-size:' + s + ';color:' + props.color + ';'
+    const hit = resolved.value
+    if (hit && hit.r) style += 'transform: rotate(' + hit.r + 'deg);'
+    return style
+  })
+</script>
+
+<style lang="scss">
+  /* 组件作用域是 isolated：App.uvue 的全局 .app-iconfont 进不来，必须在此重复声明。
+     不要改成 @import '@/styles/_icon.scss' —— 编译期会按本文件目录解析，
+     路径对不上就报 Can't find stylesheet to import，内联最稳。 */
+  @font-face {
+    font-family: "iconfont";
+    src: url('/static/font/iconfont.ttf') format('truetype');
+  }
+
+  .app-iconfont {
+    font-family: "iconfont" !important;
+    font-style: normal;
+    line-height: 1;
+  }
+</style>

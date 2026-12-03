@@ -1,0 +1,11 @@
+export function readLoginSecret(): string {
+  return LoginSecretNative.read()
+}
+
+export function writeLoginSecret(secret: string): boolean {
+  return LoginSecretNative.write(secret)
+}
+
+export function removeLoginSecret(): boolean {
+  return LoginSecretNative.remove()
+}

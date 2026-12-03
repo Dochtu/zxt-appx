@@ -1,0 +1,623 @@
+<template>
+  <!--
+    水印设置 · 迁移自 pages/mine/watermark/index.vue（259 行 + 外置 watermark.css 355 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；data/computed/methods 全部改 reactive + computed + 函数
+    2. 外置 watermark.css 不迁移（含 ::before 伪元素与后代选择器），全部按 ucss 重写
+    3. uni-icons（checkmarkempty / up / down / trash / plus）→ 文本符号，避免引第二套字体
+    4. 定时器在 onUnload 清理的逻辑保留（秒级刷新 datetime 水印行）
+
+    ★ 2026-11-03 语义变更（重要，改页面前先读）：
+      水印合成已从客户端 canvas 迁到服务端（见 docs/后端水印叠加方案.md）。
+      服务端契约只有四行文本、无样式字段，样式走服务端配置 campus.watermark.*，
+      拼行顺序也由 WatermarkSpec.parseLines() 写死。因此本页做了三处删减：
+        · 删除「字体大小 / 背景透明度 / 文字颜色 / 水印位置」四个控件（改了不生效）
+        · 删除「水印内容排序」的 ↑↓（服务端顺序固定）
+        · 预览位置/样式改为常量，只反映服务端真实输出
+      保留：启用开关（决定上传时带不带 watermark 参数）、四行文字内容、自定义行（提交不渲染）。
+  -->
+  <view class="wm">
+    <view class="wm__notice">
+      <text class="wm__notice-title">水印由服务端合成</text>
+      <text class="wm__notice-text">照片上传后由服务端叠加水印再保存。位置固定为左下角，白字带阴影、字号随图片宽度自适应，由服务端统一配置 —— 如需调整请联系后端。此处只设置叠加的文字内容。</text>
+    </view>
+
+    <view class="wm__section">
+      <text class="wm__section-title">内容预览</text>
+
+      <view class="wm__preview">
+        <view class="wm__preview-bg">
+          <!-- 位置写死左下角：与服务端实际输出保持一致，预览不能比成片"好看" -->
+          <view class="wm__text-box wm__text-box--bottom-left" :style="PREVIEW_BOX_STYLE">
+            <view v-for="(line, index) in finalWatermarkLines" :key="index" class="wm__line" :style="PREVIEW_LINE_STYLE">
+              <text class="wm__line-text">{{ line }}</text>
+            </view>
+          </view>
+        </view>
+        <view v-if="!state.watermarkEnabled" class="wm__mask">
+          <text class="wm__mask-text">水印已关闭</text>
+        </view>
+      </view>
+
+      <text class="wm__preview-note">此处仅预览文字内容；实际位置、字号、颜色由服务端决定</text>
+    </view>
+
+    <view class="wm__section">
+      <text class="wm__section-title">水印设置</text>
+
+      <view class="wm__item">
+        <view class="wm__item-main">
+          <text class="wm__label wm__label--main">保存时叠加水印</text>
+          <text class="wm__hint">关闭后上传的照片不带水印</text>
+        </view>
+        <view class="wm__switch" :class="state.watermarkEnabled ? 'wm__switch--on' : ''" @click="toggleWatermark">
+          <view class="wm__switch-ball" :class="state.watermarkEnabled ? 'wm__switch-ball--on' : ''"></view>
+        </view>
+      </view>
+
+      <view class="wm__item">
+        <text class="wm__label">团队名称</text>
+        <textarea
+          class="wm__input"
+          :value="state.watermarkData.teamName"
+          placeholder="请输入团队名称"
+          placeholder-class="wm__placeholder"
+          @input="updateWatermarkData('teamName', $event)"
+        />
+      </view>
+
+      <view class="wm__item">
+        <text class="wm__label">用户名称</text>
+        <textarea
+          class="wm__input"
+          :value="state.watermarkData.userName"
+          placeholder="请输入用户名称"
+          placeholder-class="wm__placeholder"
+          @input="updateWatermarkData('userName', $event)"
+        />
+      </view>
+
+      <view class="wm__item">
+        <text class="wm__label">位置信息</text>
+        <textarea
+          class="wm__input"
+          :value="state.watermarkData.location"
+          placeholder="请输入位置信息"
+          placeholder-class="wm__placeholder"
+          @input="updateWatermarkData('location', $event)"
+        />
+      </view>
+
+      <!--
+        原「字体大小 / 背景透明度 / 文字颜色 / 水印位置」四个控件已移除：
+        服务端契约不含样式字段（只有 teamName/userName/datetime/location 四行文本），
+        样式走服务端配置 campus.watermark.*。保留控件 = 改了没反应。
+      -->
+      <view class="wm__item">
+        <text class="wm__label">水印样式</text>
+        <text class="wm__hint wm__hint--right">左下角 · 白字 · 字号自适应</text>
+      </view>
+
+      <!--
+        原「水印内容排序」的 ↑↓ 按钮已移除：
+        服务端 WatermarkSpec.parseLines() 按 teamName → userName → datetime → location
+        固定顺序拼行，前端再怎么排都不会生效。这里改成只读展示，说清实际顺序。
+      -->
+      <view class="wm__item wm__item--column">
+        <text class="wm__label wm__label--main">叠加顺序</text>
+        <text class="wm__hint wm__hint--block">固定为 团队名称 → 用户名称 → 时间 → 位置，自上而下逐行叠加；某行内容为空时跳过该行。顺序由服务端写死，不随设置变化。</text>
+      </view>
+    </view>
+
+    <view class="wm__section">
+      <text class="wm__section-title">自定义行</text>
+      <text class="wm__section-hint">服务端目前只渲染上面四行。自定义内容会随请求一并提交（便于后端后续支持），但暂不会出现在照片上。</text>
+
+      <view class="wm__fields">
+        <view v-for="(field, idx) in state.customFields" :key="'c' + idx" class="wm__field wm__field--custom">
+          <view class="wm__sorts">
+            <view class="wm__sort-btn" @click="moveField(state.customFields, idx, -1)">
+              <text class="wm__sort-text" :class="idx > 0 ? 'wm__sort-text--on' : ''">↑</text>
+            </view>
+            <view class="wm__sort-btn" @click="moveField(state.customFields, idx, 1)">
+              <text class="wm__sort-text" :class="idx < state.customFields.length - 1 ? 'wm__sort-text--on' : ''">↓</text>
+            </view>
+          </view>
+          <textarea
+            class="wm__custom-input"
+            :value="field.value"
+            placeholder="输入自定义内容"
+            placeholder-class="wm__placeholder"
+            @input="updateCustomField(idx, $event)"
+          />
+          <view class="wm__delete" @click="removeCustomField(idx)">
+            <text class="wm__delete-text">×</text>
+          </view>
+        </view>
+
+        <view class="wm__add" @click="addCustomField">
+          <text class="wm__add-text">＋ 添加自定义字段</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="wm__footer">
+      <view class="wm__footer-btn wm__footer-btn--reset" @click="resetSettings">
+        <text class="wm__footer-text wm__footer-text--reset">恢复默认</text>
+      </view>
+      <view class="wm__footer-btn wm__footer-btn--confirm" @click="saveAndBack">
+        <text class="wm__footer-text wm__footer-text--confirm">保存设置</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { reactive, computed } from 'vue'
+  import { getUserProfile } from '@/api/system/user'
+  import {
+    cloneWatermarkDefaults,
+    getStoredWatermarkSettings,
+    saveWatermarkSettings,
+    getWatermarkLines,
+    getNowDatetime
+  } from '@/utils/watermark-helper'
+
+  /**
+   * 叠加顺序：必须与服务端 `WatermarkSpec.parseLines()` 的拼行顺序**逐字一致**。
+   * 顺序改在服务端，这里只是把事实照抄一遍给用户看 ——
+   * 预览和成片顺序不一致，比没有预览更糟（用户会以为设置丢了）。
+   */
+  const FIXED_FIELDS = [
+    { key: 'teamName', label: '团队名称' },
+    { key: 'userName', label: '用户名称' },
+    { key: 'datetime', label: '时间' },
+    { key: 'location', label: '位置' }
+  ]
+
+  /**
+   * 预览用的样式常量（不是设置项）。
+   * 对齐服务端实际输出：左下角、白字、无背景块。
+   * ★ 不要在这里加字号 —— 字号由 `.wm__line-text` 决定，写在容器上会被覆盖，
+   *   加了只会让人误以为调得动服务端字号。
+   */
+  const PREVIEW_BOX_STYLE = 'color:#ffffff;'
+  const PREVIEW_LINE_STYLE = 'background-color: transparent; padding: 0; margin-bottom: 8rpx;'
+
+  const defaults = cloneWatermarkDefaults()
+
+  const state = reactive({
+    watermarkEnabled: defaults.watermarkEnabled,
+    watermarkData: defaults.watermarkData,
+    // style / fields 仍随设置持久化（后端将来若支持样式或排序，字段已就位），
+    // 但页面不再提供编辑入口，也不参与预览 —— 见页首说明
+    watermarkStyle: defaults.watermarkStyle,
+    watermarkFields: defaults.watermarkFields,
+    customFields: defaults.customFields
+  })
+
+  let datetimeTimer = null
+
+  const finalWatermarkLines = computed(() => {
+    // 自定义行不传：服务端不渲染它们，预览只显示真正会画上去的四行
+    return getWatermarkLines(state.watermarkData, [], null, FIXED_FIELDS)
+  })
+
+  function applySettings(settings) {
+    state.watermarkEnabled = settings.watermarkEnabled
+    state.watermarkData = settings.watermarkData
+    state.watermarkStyle = settings.watermarkStyle
+    state.watermarkFields = settings.watermarkFields
+    state.customFields = settings.customFields
+  }
+
+  function save() {
+    saveWatermarkSettings({
+      watermarkEnabled: state.watermarkEnabled,
+      watermarkData: state.watermarkData,
+      watermarkStyle: state.watermarkStyle,
+      watermarkFields: state.watermarkFields,
+      customFields: state.customFields
+    })
+  }
+
+  function toggleWatermark() {
+    state.watermarkEnabled = !state.watermarkEnabled
+    save()
+  }
+
+  function updateWatermarkData(key, e) {
+    state.watermarkData[key] = e.detail.value
+  }
+
+  function updateCustomField(index, e) {
+    if (!state.customFields[index]) return
+    state.customFields[index].value = e.detail.value
+  }
+
+  function addCustomField() {
+    state.customFields.push({ value: '' })
+    save()
+  }
+
+  function removeCustomField(index) {
+    state.customFields.splice(index, 1)
+    save()
+  }
+
+  /** 上移/下移：交换数组元素后立即保存（现仅用于自定义行之间的相对顺序） */
+  function moveField(list, index, direction) {
+    const newIndex = index + direction
+    if (newIndex < 0 || newIndex >= list.length) return
+    const tmp = list[index]
+    list[index] = list[newIndex]
+    list[newIndex] = tmp
+    save()
+  }
+
+  function saveAndBack() {
+    save()
+    uni.showToast({ title: '保存成功', icon: 'success' })
+    setTimeout(() => uni.navigateBack(), 500)
+  }
+
+  function resetSettings() {
+    applySettings(cloneWatermarkDefaults())
+    updateDatetime()
+    save()
+    uni.showToast({ title: '已恢复默认', icon: 'success' })
+  }
+
+  function updateDatetime() {
+    state.watermarkData.datetime = getNowDatetime()
+  }
+
+  function loadUserInfo() {
+    getUserProfile().then(res => {
+      const data = res && res.data
+      if (!data) return
+      const deptName = (data.dept && data.dept.deptName) || data.deptName
+      if (deptName) state.watermarkData.teamName = deptName
+      const nickName = data.nickName || data.userName
+      if (nickName) state.watermarkData.userName = nickName
+      save()
+    }).catch(() => {
+      // 取不到用户信息不影响水印设置，保持本地已存值
+    })
+  }
+
+  onLoad(() => {
+    applySettings(getStoredWatermarkSettings())
+    updateDatetime()
+    datetimeTimer = setInterval(() => updateDatetime(), 1000)
+    loadUserInfo()
+  })
+
+  onUnload(() => {
+    if (datetimeTimer) {
+      clearInterval(datetimeTimer)
+      datetimeTimer = null
+    }
+  })
+</script>
+
+<style lang="scss">
+  .wm {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding: 24rpx 24rpx 40rpx;
+  }
+
+  .wm__notice {
+    margin-bottom: 24rpx;
+    padding: 20rpx 24rpx;
+    background-color: #eaf1fe;
+    border: 1rpx solid #d3e2fd;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wm__notice-title {
+    margin-bottom: 8rpx;
+    font-size: 26rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .wm__notice-text {
+    font-size: 24rpx;
+    color: #4a5872;
+    line-height: 38rpx;
+  }
+
+  .wm__section {
+    margin-bottom: 24rpx;
+  }
+
+  .wm__section-title {
+    margin-bottom: 16rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .wm__section-hint {
+    margin-bottom: 16rpx;
+    font-size: 24rpx;
+    color: #8b94a6;
+    line-height: 36rpx;
+  }
+
+  .wm__preview {
+    position: relative;
+    height: 360rpx;
+    border-radius: 24rpx;
+    overflow: hidden;
+  }
+
+  .wm__preview-bg {
+    flex: 1;
+    height: 360rpx;
+    background-color: #6b7f9e;
+  }
+
+  .wm__text-box {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 只保留左下角：这是服务端实际的输出位置（其余三个位置类已随控件一并删除） */
+  .wm__text-box--bottom-left {
+    left: 20rpx;
+    bottom: 20rpx;
+    align-items: flex-start;
+  }
+
+  .wm__line {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wm__line-text {
+    font-size: 24rpx;
+  }
+
+  .wm__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wm__mask-text {
+    color: #ffffff;
+    font-size: 28rpx;
+  }
+
+  .wm__preview-note {
+    margin-top: 12rpx;
+    font-size: 22rpx;
+    color: #8b94a6;
+  }
+
+  .wm__item {
+    min-height: 100rpx;
+    padding: 0 24rpx;
+    background-color: #ffffff;
+    border-bottom: 1rpx solid #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .wm__item--column {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 24rpx;
+  }
+
+  .wm__item-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wm__label {
+    width: 200rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  /* 上下堆叠场景（.wm__item-main 内 / .wm__item--column 内）不能带固定宽度 */
+  .wm__label--main {
+    width: auto;
+  }
+
+  .wm__hint {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    color: #8b94a6;
+  }
+
+  .wm__hint--right {
+    flex: 1;
+    margin-top: 0;
+    text-align: right;
+  }
+
+  .wm__hint--block {
+    width: 100%;
+    margin-top: 10rpx;
+    line-height: 34rpx;
+  }
+
+  .wm__input {
+    flex: 1;
+    min-height: 60rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    text-align: right;
+  }
+
+  .wm__placeholder {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .wm__switch {
+    width: 90rpx;
+    height: 50rpx;
+    border-radius: 999rpx;
+    background-color: #dfe4ec;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 0 4rpx;
+  }
+
+  .wm__switch--on {
+    background-color: #1d6df2;
+    justify-content: flex-end;
+  }
+
+  .wm__switch-ball {
+    width: 42rpx;
+    height: 42rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+  }
+
+  .wm__fields {
+    width: 100%;
+    margin-top: 16rpx;
+  }
+
+  .wm__field {
+    min-height: 88rpx;
+    padding: 12rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    border-bottom: 1rpx solid #f2f4f7;
+  }
+
+  .wm__field--custom {
+    background-color: #f8fafd;
+  }
+
+  .wm__sorts {
+    display: flex;
+    flex-direction: row;
+    margin-right: 16rpx;
+  }
+
+  .wm__sort-btn {
+    width: 48rpx;
+    height: 48rpx;
+    margin-right: 8rpx;
+    border-radius: 16rpx;
+    background-color: #eef2f8;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wm__sort-text {
+    font-size: 24rpx;
+    color: #c2c6cf;
+  }
+
+  .wm__sort-text--on {
+    color: #1d6df2;
+  }
+
+  .wm__custom-input {
+    flex: 1;
+    min-height: 56rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .wm__delete {
+    width: 56rpx;
+    height: 56rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wm__delete-text {
+    font-size: 32rpx;
+    color: #d93b33;
+  }
+
+  .wm__add {
+    margin-top: 16rpx;
+    height: 72rpx;
+    border-radius: 16rpx;
+    border: 1rpx dashed #3b82f6;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wm__add-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .wm__footer {
+    display: flex;
+    flex-direction: row;
+    margin-top: 8rpx;
+  }
+
+  .wm__footer-btn {
+    flex: 1;
+    height: 92rpx;
+    border-radius: 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .wm__footer-btn--reset {
+    background-color: #ffffff;
+    margin-right: 20rpx;
+    border: 1rpx solid #dfe4ec;
+  }
+
+  .wm__footer-btn--confirm {
+    background-color: #1d6df2;
+  }
+
+  .wm__footer-text {
+    font-size: 28rpx;
+  }
+
+  .wm__footer-text--reset {
+    color: #5f6b7d;
+  }
+
+  .wm__footer-text--confirm {
+    color: #ffffff;
+  }
+</style>

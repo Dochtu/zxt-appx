@@ -1,0 +1,108 @@
+<template>
+  <!--
+    时间筛选条 · 迁移自 components/TimeFilterBar/TimeFilterBar.vue（72 行）
+
+    迁移点：
+    1. 选项式 → <script setup>，props/emits 语义不变
+    2. scoped + 外置 timeFilterBar.scss → 内联平铺样式
+    3. DateRangePicker → app-date-range-picker（easycom 自动识别）
+  -->
+  <view class="tfb">
+    <view class="tfb__picker">
+      <app-date-range-picker
+        :start-date="startDate"
+        :end-date="endDate"
+        :inset-status-bar="insetStatusBar"
+        :trigger-label="compact && isAllTime ? '全部时间' : ''"
+        :allow-all-time="compact"
+        @confirm="handleConfirm"
+        @all-time="handleAllTime"
+      />
+    </view>
+    <view v-if="!compact" class="tfb__all" :class="isAllTime ? 'tfb__all--on' : ''" @click="handleAllTime">
+      <text class="tfb__all-text" :class="isAllTime ? 'tfb__all-text--on' : ''">全部时间</text>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { normalizeDateOnly } from '@/utils/task-stats'
+
+  defineProps({
+    compact: { type: Boolean, default: false },
+    /** 面板是否自己让出状态栏；带原生导航栏的页面传 false */
+    insetStatusBar: { type: Boolean, default: true },
+
+    /** 已生效区间的开始日期（YYYY-MM-DD）；全量时为空串 */
+    startDate: { type: String, default: '' },
+    /** 已生效区间的结束日期（YYYY-MM-DD）；全量时为空串 */
+    endDate: { type: String, default: '' },
+    /** 当前是否为「全部时间」（决定按钮激活态） */
+    isAllTime: { type: Boolean, default: true }
+  })
+
+  const emit = defineEmits(['change'])
+
+  /** 日期选择器确认：非法输入保持原状态，不降级成「全部时间」 */
+  function handleConfirm(payload) {
+    const data = payload || {}
+    const startDate = normalizeDateOnly(data.startDate)
+    const endDate = normalizeDateOnly(data.endDate)
+    if (!startDate || !endDate) return
+
+    emit('change', {
+      startDate: startDate <= endDate ? startDate : endDate,
+      endDate: startDate <= endDate ? endDate : startDate,
+      isAllTime: false
+    })
+  }
+
+  /** 切回「全部时间」：清空区间（父页面按此重取全量） */
+  function handleAllTime() {
+    emit('change', {
+      startDate: '',
+      endDate: '',
+      isAllTime: true
+    })
+  }
+</script>
+
+<style lang="scss">
+  .tfb {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .tfb__picker {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+  }
+
+  /* 72rpx：与日期触发器同高，也是 24rpx 栅格的整数倍（原来 64 与 Tab 的 88 不成倍数，视觉上细一线） */
+  .tfb__all {
+    margin-left: 12rpx;
+    height: 72rpx;
+    padding: 0 28rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tfb__all--on {
+    background-color: #1d6df2;
+  }
+
+  .tfb__all-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .tfb__all-text--on {
+    color: #ffffff;
+  }
+</style>

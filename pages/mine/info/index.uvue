@@ -1,0 +1,387 @@
+<template>
+  <view class="profile">
+    <view v-if="loading" class="profile__state">
+      <text class="profile__hint">正在读取个人资料…</text>
+    </view>
+
+    <view v-else-if="loadError" class="profile__state">
+      <text class="profile__title">个人资料加载失败</text>
+      <text class="profile__hint">{{ loadError }}</text>
+      <view class="profile__retry app-btn app-btn-ghost" @click="loadProfile">
+        <text class="app-btn-text">重新加载</text>
+      </view>
+    </view>
+
+    <view v-else class="profile__content">
+      <view class="profile__hero">
+        <view class="profile__avatar">
+          <app-user-avatar :src="avatar" :name="profile.nickName" :size="88" />
+        </view>
+        <view class="profile__identity">
+          <text class="profile__caption">昵称</text>
+          <text class="profile__name">{{ profile.nickName || '未设置' }}</text>
+        </view>
+        <view v-if="!editing" class="profile__edit" @click="startEditing">
+          <app-icon name="edit" :size="28" color="#1d6df2" />
+          <text class="profile__edit-text">编辑资料</text>
+        </view>
+      </view>
+
+      <view class="profile__card">
+        <text class="profile__title">{{ editing ? '编辑基本资料' : '基本资料' }}</text>
+        <view v-if="identityText" class="profile__row">
+          <text class="profile__label">角色</text>
+          <text class="profile__value">{{ identityText }}</text>
+        </view>
+        <view class="profile__row">
+          <text class="profile__label">手机号码</text>
+          <text class="profile__value">{{ profile.phonenumber || '未填写' }}</text>
+        </view>
+
+        <view v-if="editing">
+          <app-field
+            v-model="draft.email"
+            label="邮箱"
+            placeholder="请输入邮箱"
+            :maxlength="50"
+            :disabled="saving"
+            :error="emailError"
+            @input="clearSaveErrors"
+          />
+          <view class="profile__row profile__row--last">
+            <text class="profile__label">性别</text>
+            <view class="profile__choices">
+              <view
+                v-for="option in sexOptions"
+                :key="option.value"
+                class="profile__choice"
+                :class="draft.sex === option.value ? 'profile__choice--selected' : ''"
+                @click="selectSex(option.value)"
+              >
+                <text class="profile__choice-text" :class="draft.sex === option.value ? 'profile__choice-text--selected' : ''">
+                  {{ option.label }}
+                </text>
+              </view>
+            </view>
+          </view>
+          <text v-if="saveError" class="profile__error">{{ saveError }}</text>
+          <view class="profile__actions">
+            <view class="profile__cancel app-btn app-btn-ghost" :class="saving ? 'app-btn-disabled' : ''" @click="cancelEditing">
+              <text class="app-btn-text">取消</text>
+            </view>
+            <view class="profile__save app-btn app-btn-primary" :class="saving ? 'app-btn-disabled' : ''" @click="saveProfile">
+              <text class="app-btn-text app-btn-primary-text">{{ saving ? '保存中…' : '保存资料' }}</text>
+            </view>
+          </view>
+        </view>
+
+        <view v-else>
+          <view class="profile__row">
+            <text class="profile__label">邮箱</text>
+            <text class="profile__value">{{ profile.email }}</text>
+          </view>
+          <view class="profile__row profile__row--last">
+            <text class="profile__label">性别</text>
+            <text class="profile__value">{{ sexLabel }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed, onUnmounted, reactive, ref } from 'vue'
+  import { getUserProfile, updateUserProfile } from '@/api/system/user'
+  import { useUserStore } from '@/store'
+  import { DEFAULT_AVATAR, resolveAvatarUrl } from '@/utils/avatar'
+  import { getAccountRoleTitle } from '@/utils/safety-role'
+
+  const userStore = useUserStore()
+  const identityText = computed(() => getAccountRoleTitle(userStore.roles || []))
+  const sexOptions = [
+    { value: '0', label: '男' },
+    { value: '1', label: '女' }
+  ]
+  const profile = ref(null)
+  const avatar = ref(DEFAULT_AVATAR)
+  const loading = ref(true)
+  const loadError = ref('')
+  const editing = ref(false)
+  const saving = ref(false)
+  const draft = reactive({ email: '', sex: '' })
+  const emailError = ref('')
+  const saveError = ref('')
+  const sexLabel = computed(() => {
+    const option = sexOptions.find(item => item.value === profile.value?.sex)
+    return option ? option.label : '未填写'
+  })
+  let active = true
+
+  onUnmounted(() => {
+    active = false
+  })
+
+  async function loadProfile() {
+    loading.value = true
+    loadError.value = ''
+    try {
+      const response = await getUserProfile()
+      // 兼容当前的 data.user 结构和旧版平铺的 data。
+      const data = response.data
+      const user = data?.user || data
+      if (!user || typeof user !== 'object' || Array.isArray(user) ||
+          (user.userId == null && user.nickName == null && user.phonenumber == null && user.email == null)) {
+        throw new Error('服务暂未返回个人资料')
+      }
+      profile.value = {
+        nickName: String(user.nickName ?? ''),
+        phonenumber: String(user.phonenumber ?? ''),
+        email: String(user.email ?? ''),
+        sex: String(user.sex ?? '')
+      }
+      avatar.value = userStore.avatarPreview || resolveAvatarUrl(user.avatar)
+    } catch (error) {
+      loadError.value = error?.message || '请检查网络后重试'
+    } finally {
+      loading.value = false
+    }
+  }
+
+  function clearSaveErrors() {
+    emailError.value = ''
+    saveError.value = ''
+  }
+
+  function startEditing() {
+    draft.email = profile.value.email
+    draft.sex = profile.value.sex
+    clearSaveErrors()
+    editing.value = true
+  }
+
+  function cancelEditing() {
+    if (saving.value) return
+    editing.value = false
+  }
+
+  function selectSex(value) {
+    if (saving.value) return
+    draft.sex = value
+    saveError.value = ''
+  }
+
+  async function saveProfile() {
+    if (!editing.value || saving.value) return
+    clearSaveErrors()
+    const email = draft.email.trim()
+    const sex = draft.sex
+    if (email === profile.value.email && sex === profile.value.sex) {
+      cancelEditing()
+      return
+    }
+    if (email && (email.length > 50 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+      emailError.value = '请输入有效的邮箱地址（最多 50 个字符）'
+      return
+    }
+    saving.value = true
+    try {
+      await updateUserProfile(sex ? { email, sex } : { email })
+      profile.value = { ...profile.value, email, sex }
+      editing.value = false
+      if (active) uni.showToast({ title: '资料已保存', icon: 'success' })
+    } catch (error) {
+      saveError.value = error?.message || '保存失败，请稍后重试'
+    } finally {
+      saving.value = false
+    }
+  }
+
+  loadProfile()
+</script>
+
+<style lang="scss">
+  .profile {
+    flex-grow: 1;
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding: 24rpx 24rpx 48rpx;
+  }
+
+  .profile__content {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .profile__hero {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 28rpx 24rpx;
+    border-radius: 24rpx;
+    background-color: #eaf2ff;
+    background-image: linear-gradient(to bottom right, #eaf2ff, #f7faff);
+  }
+
+  .profile__avatar {
+    width: 96rpx;
+    height: 96rpx;
+    flex-shrink: 0;
+    border: 4rpx solid #ffffff;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .profile__identity {
+    flex: 1;
+    margin: 0 20rpx;
+  }
+
+  .profile__caption {
+    font-size: 24rpx;
+    color: #526583;
+  }
+
+  .profile__name {
+    margin-top: 4rpx;
+    font-size: 36rpx;
+    line-height: 48rpx;
+    font-weight: 600;
+    color: #172640;
+    word-break: break-all;
+  }
+
+  .profile__edit {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 76rpx;
+    padding: 0 20rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+  }
+
+  .profile__edit-text {
+    margin-left: 6rpx;
+    font-size: 26rpx;
+    color: #1d6df2;
+  }
+
+  .profile__card {
+    margin-top: 24rpx;
+    padding: 24rpx 28rpx 8rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+
+  .profile__title {
+    color: #1f2533;
+    font-size: 30rpx;
+    line-height: 44rpx;
+    font-weight: 600;
+  }
+
+  .profile__row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 88rpx;
+    padding: 16rpx 0;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  .profile__row--last {
+    border-bottom-width: 0;
+  }
+
+  .profile__label {
+    width: 170rpx;
+    flex-shrink: 0;
+    color: #1f2533;
+    font-size: 28rpx;
+  }
+
+  .profile__value {
+    flex: 1;
+    color: #526079;
+    font-size: 28rpx;
+    line-height: 40rpx;
+    word-break: break-all;
+  }
+
+  .profile__choices {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .profile__choice {
+    min-width: 96rpx;
+    min-height: 64rpx;
+    margin-right: 16rpx;
+    justify-content: center;
+    align-items: center;
+    border: 1rpx solid #e2e8f2;
+    border-radius: 14rpx;
+    background-color: #f7f9fc;
+  }
+
+  .profile__choice--selected {
+    border-color: #1d6df2;
+    background-color: #eaf2ff;
+  }
+
+  .profile__choice-text {
+    color: #526079;
+    font-size: 28rpx;
+  }
+
+  .profile__choice-text--selected {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .profile__actions {
+    display: flex;
+    flex-direction: row;
+    margin: 8rpx 0 16rpx;
+  }
+
+  .profile__cancel {
+    margin-right: 16rpx;
+  }
+
+  .profile__save {
+    flex: 1;
+  }
+
+  .profile__error {
+    margin-bottom: 12rpx;
+    color: #c83736;
+    font-size: 24rpx;
+    line-height: 36rpx;
+  }
+
+  .profile__state {
+    padding: 52rpx 28rpx;
+    align-items: center;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+
+  .profile__hint {
+    margin-top: 8rpx;
+    color: #526079;
+    font-size: 26rpx;
+    line-height: 38rpx;
+    text-align: center;
+  }
+
+  .profile__retry {
+    margin-top: 24rpx;
+  }
+</style>

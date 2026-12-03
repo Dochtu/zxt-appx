@@ -1,0 +1,479 @@
+<template>
+  <view class="av">
+    <view class="av__stage">
+      <view
+        id="avatar-viewport"
+        class="av__cropper"
+        :style="cropperStyle"
+        @touchstart.stop="beginGesture"
+        @touchmove.stop.prevent="moveGesture"
+        @touchend.stop="endGesture"
+        @touchcancel.stop="cancelGesture"
+      >
+        <app-user-avatar
+          v-if="previews.length === 0"
+          :name="store.name"
+          :size="cropSize"
+          unit="px"
+          :radius="0"
+        />
+        <image
+          v-for="preview in previews"
+          :key="preview.id"
+          class="av__img"
+          :src="preview.src"
+          mode="aspectFit"
+          :style="imgStyle"
+          @load="preview.onLoad"
+          @error="preview.onError"
+        ></image>
+        <view v-if="isShowImg && !isFullImage" class="av__crop-guide"></view>
+      </view>
+    </view>
+
+    <view class="av__config">
+      <view v-if="isShowImg" class="av__tools">
+        <view v-if="!isFullImage" class="av__tool-row">
+          <text class="av__tool-label">拖动图片，双指缩放</text>
+          <view class="av__reset" @click="resetCrop">
+            <text class="av__reset-text">重置</text>
+          </view>
+        </view>
+
+        <view class="av__tool-row" @click="toggleFullImage">
+          <text class="av__tool-label">使用整张图（不裁剪）</text>
+          <view class="av__switch" :class="isFullImage ? 'av__switch--on' : ''">
+            <view class="av__switch-ball" :class="isFullImage ? 'av__switch-ball--on' : ''"></view>
+          </view>
+        </view>
+      </view>
+
+      <view class="app-btn app-btn-ghost app-btn-block" @click="getImage">
+        <text class="app-btn-text">选择头像</text>
+      </view>
+      <view
+        class="app-btn app-btn-primary app-btn-block app-btn-gap"
+        :class="(!isShowImg || submitting) ? 'app-btn-disabled' : ''"
+        @click="getImageInfo"
+      >
+        <text class="app-btn-text app-btn-primary-text">{{ submitting ? '保存中…' : '提交' }}</text>
+      </view>
+    </view>
+
+    <!--
+      画布布局尺寸跟随裁剪框，整图模式下与图片显示尺寸一致。
+      注意不要放到 left:-9999px 这类离屏位置 —— 实测离屏时 createCanvasContextAsync
+      可能既不回调 success 也不回调 fail，表现为 loading 永久转圈。
+      这里用「正常布局 + 透明 + 极低层级」的方式隐藏。
+    -->
+    <canvas
+      v-if="submitting"
+      class="av__canvas"
+      id="myCanvas"
+      :style="canvasStyle"
+    ></canvas>
+
+    <!-- 可见状态：不用只转圈，出错时能直接看到原因 -->
+    <view v-if="statusText" class="av__status">
+      <text class="av__status-text" :class="statusIsError ? 'av__status-text--error' : ''">{{ statusText }}</text>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, reactive, computed, nextTick } from 'vue'
+  import { useUserStore } from '@/store'
+  import { uploadAvatar } from '@/api/system/user'
+  import { isDefaultAvatar, resolveAvatarUrl, ensureLocalImagePath, cropAvatarImage } from '@/utils/avatar'
+  import { canvasCapability } from '@/utils/canvas'
+
+  const winInfo = uni.getWindowInfo()
+  const cropSize = Math.min(420, (winInfo.windowWidth || winInfo.screenWidth || 375) - 32)
+  const cropperStyle = 'width:' + cropSize + 'px;height:' + cropSize + 'px;'
+  const maxZoom = 5
+
+  let gesture = null
+  let viewport = null
+  let previewId = 0
+  let active = true
+  const previews = ref([])
+
+  /** 页面可见状态（替代只转圈：canvas 链路的失败原因要让用户看得到） */
+  const statusText = ref('')
+  const statusIsError = ref(false)
+
+  function setStatus(text, isError) {
+    statusText.value = text || ''
+    statusIsError.value = isError === true
+  }
+
+  const state = reactive({
+    isShowImg: false,
+    submitting: false,
+    fullImage: false,
+    baseWidth: cropSize,
+    baseHeight: cropSize,
+    zoom: 1,
+    left: 0,
+    top: 0
+  })
+
+  const imgStyle = computed(() => {
+    if (!state.isShowImg || state.fullImage) return cropperStyle
+    return 'width:' + state.baseWidth + 'px;height:' + state.baseHeight +
+      'px;transform:translate(' + state.left + 'px,' + state.top + 'px) scale(' + state.zoom + ');'
+  })
+
+  const isFullImage = computed(() => state.fullImage)
+  const isShowImg = computed(() => state.isShowImg)
+  const submitting = computed(() => state.submitting)
+  const crop = computed(() => {
+    if (state.fullImage) {
+      const fit = cropSize / Math.max(state.baseWidth, state.baseHeight)
+      const width = Math.max(1, Math.round(state.baseWidth * fit))
+      const height = Math.max(1, Math.round(state.baseHeight * fit))
+      return { width, height, left: 0, top: 0, imageWidth: width, imageHeight: height }
+    }
+    return {
+      width: cropSize,
+      height: cropSize,
+      left: -state.left,
+      top: -state.top,
+      imageWidth: state.baseWidth * state.zoom,
+      imageHeight: state.baseHeight * state.zoom
+    }
+  })
+  const canvasStyle = computed(() => 'width:' + crop.value.width + 'px;height:' + crop.value.height + 'px;')
+
+
+  function setPreview(src, fallbackToName = false) {
+    const id = ++previewId
+    gesture = null
+    state.isShowImg = false
+    state.fullImage = false
+    setStatus('正在加载头像…', false)
+    previews.value = [{
+      id,
+      src,
+      onLoad: (event) => {
+        if (!active || id !== previewId || state.isShowImg) return
+        const { width, height } = event.detail
+        if (!(width > 0 && height > 0)) {
+          setStatus('图片读取失败，请重新选择', true)
+          return
+        }
+        applyImageMeta(width, height)
+        setStatus('', false)
+      },
+      onError: () => {
+        if (!active || id !== previewId) return
+        state.isShowImg = false
+        if (fallbackToName) {
+          previews.value = []
+          setStatus('', false)
+          return
+        }
+        setStatus('头像加载失败，可直接选择新头像', true)
+      }
+    }]
+  }
+
+  function getImage() {
+    if (state.submitting) return
+    uni.chooseImage({
+      count: 1,
+      sizeType: ['compressed'],
+      sourceType: ['album', 'camera'],
+      success: (res) => {
+        const path = res.tempFilePaths && res.tempFilePaths[0]
+        if (active && path) setPreview(path)
+      },
+      fail: (err) => {
+        if (!active || (err && /cancel/i.test(err.errMsg || ''))) return
+        uni.showToast({ title: '选择图片失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  function applyImageMeta(width, height) {
+    const scale = cropSize / Math.min(width, height)
+    state.baseWidth = Math.max(cropSize, width * scale)
+    state.baseHeight = Math.max(cropSize, height * scale)
+    state.isShowImg = true
+    resetCrop()
+  }
+
+  function resetCrop() {
+    if (state.submitting) return
+    gesture = null
+    state.zoom = 1
+    state.left = (cropSize - state.baseWidth) / 2
+    state.top = (cropSize - state.baseHeight) / 2
+  }
+
+  function readGesture(event) {
+    const touches = event.touches
+    if (!touches || touches.length === 0 || touches.length > 2) return null
+    const first = touches[0]
+    const x = first.clientX ?? first.pageX
+    const y = first.clientY ?? first.pageY
+    if (touches.length === 1) return { x, y, distance: 0, count: 1 }
+    const second = touches[1]
+    const dx = (second.clientX ?? second.pageX) - x
+    const dy = (second.clientY ?? second.pageY) - y
+    return { x: x + dx / 2, y: y + dy / 2, distance: Math.hypot(dx, dy), count: 2 }
+  }
+
+  function beginGesture(event) {
+    if (!state.isShowImg || state.fullImage || state.submitting) return
+    gesture = readGesture(event)
+    if (gesture?.count === 2) {
+      viewport = null
+      uni.createSelectorQuery().select('#avatar-viewport').boundingClientRect(rect => {
+        viewport = rect
+      }).exec()
+    }
+  }
+
+  function moveGesture(event) {
+    if (!state.isShowImg || state.fullImage || state.submitting) return
+    const previous = gesture
+    gesture = readGesture(event)
+    if (!previous || !gesture || previous.count !== gesture.count) return
+
+    const zoom = previous.distance > 0
+      ? Math.max(1, Math.min(maxZoom, state.zoom * gesture.distance / previous.distance))
+      : state.zoom
+    const ratio = zoom / state.zoom
+    const anchorX = viewport ? previous.x - viewport.left : cropSize / 2
+    const anchorY = viewport ? previous.y - viewport.top : cropSize / 2
+    const left = anchorX + (state.left - anchorX) * ratio + gesture.x - previous.x
+    const top = anchorY + (state.top - anchorY) * ratio + gesture.y - previous.y
+
+    // 裁剪框始终被图片覆盖。
+    state.left = Math.max(cropSize - state.baseWidth * zoom, Math.min(0, left))
+    state.top = Math.max(cropSize - state.baseHeight * zoom, Math.min(0, top))
+    state.zoom = zoom
+  }
+
+  function endGesture(event) {
+    gesture = readGesture(event)
+  }
+
+  function cancelGesture() {
+    gesture = null
+  }
+
+  function toggleFullImage() {
+    if (state.submitting) return
+    gesture = null
+    state.fullImage = !state.fullImage
+  }
+
+  /**
+   * 提交：canvas 重绘原图 → 按裁剪框坐标导出 → 落盘 → 上传
+   *
+   * uni-app x 的 canvas 是 W3C 规范：没有 canvasToTempFilePath，
+   * 用 canvasContext.toDataURL() 拿 base64，再自己落盘成文件给上传接口。
+   */
+  async function getImageInfo() {
+    if (state.submitting) return
+    if (!state.isShowImg) {
+      uni.showToast({ title: '请先选择头像图片', icon: 'none' })
+      return
+    }
+
+    const cap = canvasCapability()
+    if (!cap.draw) {
+      uni.showToast({ title: '当前版本暂不支持头像裁剪，请稍后再试', icon: 'none' })
+      return
+    }
+
+    state.submitting = true
+    uni.showLoading({ title: '正在保存头像…', mask: true })
+
+    const cropRegion = crop.value
+
+    try {
+      const localPath = await ensureLocalImagePath(previews.value[0].src)
+      await nextTick()
+      if (!active) return
+      const filePath = await cropAvatarImage('myCanvas', localPath, cropRegion)
+      if (active) await uploadCropped(filePath)
+    } catch (error) {
+      if (!active) return
+      finishSubmit()
+      uni.showToast({ title: (error && error.message) || '裁剪失败，请重试', icon: 'none' })
+    }
+  }
+
+  /** 恢复可提交状态（成功/失败都要走，避免按钮永久禁用） */
+  function finishSubmit() {
+    state.submitting = false
+    uni.hideLoading()
+  }
+
+  async function uploadCropped(filePath) {
+    const store = useUserStore()
+    let response
+    try {
+      response = await uploadAvatar({ name: 'avatarfile', filePath })
+    } catch (error) {
+      // 失败提示已由 utils/upload 统一弹出，这里只恢复可点状态
+      if (active) finishSubmit()
+      return
+    }
+    store.setUploadedAvatar(filePath, response)
+    if (!active) return
+    finishSubmit()
+    await nextTick()
+    if (!active) return
+    uni.navigateBack({
+      complete: () => uni.showToast({ title: '头像已更新', icon: 'success' })
+    })
+  }
+
+  onUnload(() => {
+    active = false
+    if (state.submitting) finishSubmit()
+  })
+
+  const store = useUserStore()
+  const currentAvatar = store.avatarPreview || store.avatar
+  if (!isDefaultAvatar(currentAvatar)) setPreview(resolveAvatarUrl(currentAvatar), true)
+</script>
+
+<style lang="scss">
+  .av {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+
+  .av__stage {
+    width: 100%;
+    padding: 16px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    background-color: #151922;
+  }
+
+  .av__cropper {
+    position: relative;
+    overflow: hidden;
+    background-color: #0b0e14;
+  }
+
+  .av__img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+  }
+
+  .av__crop-guide {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    border: 1px solid rgba(255, 255, 255, 0.82);
+    border-radius: 999px;
+    pointer-events: none;
+  }
+
+  .av__config {
+    padding: 20rpx 24rpx 32rpx;
+  }
+
+  /* 不放到负坐标离屏：离屏时画布上下文可能不回调。
+     用「透明 + 不响应触摸」隐藏，仍参与布局 */
+  .av__canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    opacity: 0.01;
+    pointer-events: none;
+  }
+
+  .av__tools {
+    margin-bottom: 24rpx;
+    padding: 16rpx 20rpx;
+    border-radius: 16rpx;
+    background-color: #f7f9fc;
+  }
+
+  .av__tool-row {
+    min-height: 80rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .av__tool-label {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .av__reset {
+    min-height: 80rpx;
+    justify-content: center;
+    padding: 0 12rpx;
+  }
+
+  .av__reset-text {
+    color: #1d6df2;
+    font-size: 26rpx;
+  }
+
+  .av__switch {
+    width: 84rpx;
+    height: 46rpx;
+    border-radius: 999rpx;
+    background-color: #dfe4ec;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 0 4rpx;
+  }
+
+  .av__switch--on {
+    background-color: #1d6df2;
+    justify-content: flex-end;
+  }
+
+  .av__switch-ball {
+    width: 38rpx;
+    height: 38rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+  }
+
+  .av__status {
+    padding: 16rpx 40rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .av__status-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    text-align: center;
+  }
+
+  .av__status-text--error {
+    color: #d93b33;
+  }
+
+  .app-btn-gap {
+    margin-top: 24rpx;
+  }
+</style>

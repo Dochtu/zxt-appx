@@ -1,0 +1,565 @@
+<template>
+  <!--
+    登录页 · 迁移自 pages/login.vue（418 行）
+
+    迁移点：
+    1. `proxy.$tab` / `proxy.$modal` 全局插件在蒸汽模式下不存在（无 this/globalProperties）
+       → 直接调 uni.redirectTo / uni.reLaunch
+       → 加载提示改用自绘 <app-loading />：原生 showLoading 的层级与位置都不可控，
+         会被残留弹窗压住，也不保证「图标 + 文案」严格居中
+    2. alertDialog(proxy, {...}) → alertDialog({...})（新实现基于共享状态，不需要宿主 ref）
+    3. plus.runtime.quit → uni.exit（plus 在 uni-app x 不可用）
+    4. iconfont 伪元素 → <app-icon>
+    5. cu-btn block bg-blue lg round → app-btn / app-btn-primary / app-btn-block / app-btn-lg
+    6. scss 嵌套 → 单 class 平铺（ucss 不支持后代选择器）
+    7. page{} 选择器 → pages.json backgroundColor
+  -->
+  <view class="login">
+    <!-- 只放应用图标本身：图标里已经带「智巡通」字样与slogan，外层再写一遍标题属于重复；
+         也不要圆角/边框，图标自带圆角，外面再套一层框会看到双重边 -->
+    <view class="login__logo">
+      <image class="login__logo-img" :src="logoSrc" mode="aspectFit"></image>
+    </view>
+
+    <view class="login__form">
+      <view class="login__field">
+        <app-icon name="user" :size="36" color="#9aa3b1" />
+        <input
+          v-model="loginForm.username"
+          class="login__input"
+          type="text"
+          placeholder="请输入账号"
+          placeholder-class="login__placeholder"
+          :maxlength="30"
+        />
+      </view>
+
+      <view class="login__field">
+        <app-icon name="password" :size="36" color="#9aa3b1" />
+        <input
+          v-model="loginForm.password"
+          class="login__input"
+          password
+          placeholder="请输入密码"
+          placeholder-class="login__placeholder"
+          :maxlength="20"
+        />
+      </view>
+
+      <view v-if="canRememberLogin" class="login__remember">
+        <view class="login__remember-option" @click="toggleRememberUsername">
+          <view class="agree__check" :class="rememberUsername ? 'agree__check--on' : ''">
+            <text v-if="rememberUsername" class="agree__tick">✓</text>
+          </view>
+          <text class="login__remember-label">记住账号</text>
+        </view>
+        <view class="login__remember-option" @click="toggleRememberPassword">
+          <view class="agree__check" :class="rememberPassword ? 'agree__check--on' : ''">
+            <text v-if="rememberPassword" class="agree__tick">✓</text>
+          </view>
+          <text class="login__remember-label">记住密码</text>
+        </view>
+      </view>
+
+      <view class="login__action">
+        <button class="app-btn app-btn-primary app-btn-block app-btn-lg login__submit" @click="handleLogin">登录</button>
+      </view>
+
+      <!-- 可提前勾选协议，也可在提交时确认。
+           ★ 外层必须是 <text> 而不是 <view>：uvue 里 <text> 是块级元素，
+             放在 <view> 里会各占一行（协议被拆成好几行）；只有嵌套在 <text> 里才内联流动，
+             整句连成一行并按宽度自然折行 -->
+      <view class="agree" @click="handleAgreeTap(null)">
+        <view class="agree__check" :class="agreed ? 'agree__check--on' : ''">
+          <text v-if="agreed" class="agree__tick">✓</text>
+        </view>
+        <text class="agree__text">
+          <text
+            v-for="(seg, index) in agreeSegments"
+            :key="index"
+            :class="seg.action ? 'agree__link' : 'agree__tip'"
+            @click.stop="handleAgreeTap(seg)"
+          >{{ seg.text }}</text>
+        </text>
+      </view>
+
+    </view>
+
+    <!-- 用户未勾选协议时，在提交处确认并继续登录。 -->
+    <app-agreement-guide
+      v-if="guideVisible"
+      :visible="guideVisible"
+      :for-login="true"
+      :allow-during-startup="true"
+      @agree="handleGuideAgree"
+      @reject="handleGuideReject"
+      @open="handleOpenAgreement"
+    />
+
+    <!-- 统一弹窗宿主：本页所有提示都走它（启动门禁见 utils/splash-session.js） -->
+    <app-dialog />
+
+    <!-- 全局加载层：替代 uni.showLoading，固定全屏 + 居中，层级高于本页弹窗，
+         保证「登录中」提示不会被残留的 Dialog 卡片压住 -->
+    <app-loading />
+  </view>
+</template>
+
+<script setup>
+  import { ref, reactive, computed, watch } from 'vue'
+  import { getToken } from '@/utils/auth'
+  import { completeSplashLanding } from '@/utils/app-bootstrap'
+  import { initPush, restorePushRedirect, bindPushClientId } from '@/utils/push'
+  import { useConfigStore, useUserStore } from '@/store'
+  import { updateBadgeCount, startBadgeAutoRefresh } from '@/utils/badge'
+  import { AUTH_FAIL, clearAuthFailReason, consumeAuthFailReason } from '@/utils/session'
+  import { alertDialog, resetDialog } from '@/utils/app-dialog'
+  import { showLoading, hideLoading, hideAllLoading } from '@/utils/app-loading'
+  import { openAgreement, needAgreementGuide, markAgreementConfirmed, AGREEMENT_TYPE } from '@/utils/agreement'
+  import { HOME_PAGE } from '@/utils/routes'
+  import { canRememberLogin, readRememberedLogin, saveRememberedLogin } from '@/utils/remember-login'
+
+  /** 登录成功后的落地页 —— 首页（tabBar 第一个），常量统一在 utils/routes.js */
+
+  const configStore = useConfigStore()
+  const logoSrc = computed(() => {
+    const cfg = configStore.config
+    return (cfg && cfg.appInfo && cfg.appInfo.logo) || '/static/icons/192x192.png'
+  })
+
+  const loginForm = reactive({
+    username: '',
+    password: ''
+  })
+  const rememberUsername = ref(false)
+  const rememberPassword = ref(false)
+  const submitting = ref(false)
+  let savedLogin = null
+  let autofilledUsername = ''
+  let autofilledPassword = ''
+
+  watch(() => loginForm.username, (username) => {
+    const currentUsername = username.trim()
+    if (autofilledUsername && currentUsername !== autofilledUsername) {
+      if (loginForm.password === autofilledPassword) loginForm.password = ''
+      autofilledUsername = ''
+      autofilledPassword = ''
+    }
+    fillRememberedPassword(currentUsername)
+  })
+
+  function fillRememberedPassword(username) {
+    if (!rememberPassword.value || !savedLogin || username !== savedLogin.username || !savedLogin.password || loginForm.password) return
+    autofilledUsername = username
+    autofilledPassword = savedLogin.password
+    loginForm.password = autofilledPassword
+  }
+
+  function forgetSavedField(forgetUsername) {
+    if (!savedLogin) return true
+    const keepUsername = !forgetUsername && savedLogin.rememberUsername
+    const keepPassword = forgetUsername && !!savedLogin.password
+    if (saveRememberedLogin(savedLogin.username, savedLogin.password, keepUsername, keepPassword)) {
+      savedLogin = readRememberedLogin()
+      return true
+    }
+    savedLogin = readRememberedLogin()
+    rememberUsername.value = !!savedLogin?.rememberUsername
+    rememberPassword.value = !!savedLogin?.password
+    uni.showToast({ title: '更新记住选项失败，请重试', icon: 'none' })
+    return false
+  }
+
+  function toggleRememberUsername() {
+    if (submitting.value) return
+    if (rememberUsername.value && !forgetSavedField(true)) return
+    rememberUsername.value = !rememberUsername.value
+  }
+
+  function toggleRememberPassword() {
+    if (submitting.value) return
+    if (rememberPassword.value && !forgetSavedField(false)) return
+    rememberPassword.value = !rememberPassword.value
+  }
+
+  const guideVisible = ref(false)
+
+  /** 勾选行文案：片段数组渲染，避免模板换行缩进在文本流里插入多余空格 */
+  const agreeSegments = [
+    { text: '我已阅读并同意' },
+    { text: '《用户隐私协议》', action: AGREEMENT_TYPE.PRIVACY },
+    { text: '和' },
+    { text: '《服务政策》', action: AGREEMENT_TYPE.SERVICE }
+  ]
+
+  /** 本次登录是否已勾选同意（不持久化） */
+  const agreed = ref(false)
+
+  /**
+   * 勾选行的统一点击入口：点协议名跳协议页，点空白/勾选框切换勾选状态。
+   */
+  function handleAgreeTap(seg) {
+    if (seg && seg.action) {
+      handleOpenAgreement(seg.action)
+      return
+    }
+    agreed.value = !agreed.value
+  }
+
+  /** 打开协议详情页（弹框、勾选行共用同一方法 → 两处内容一致） */
+  function handleOpenAgreement(type) {
+    openAgreement(type)
+  }
+
+  function confirmAgreement(source) {
+    if (!needAgreementGuide() || markAgreementConfirmed(source)) return true
+    uni.showToast({ title: '无法保存协议确认，请重试', icon: 'none' })
+    return false
+  }
+
+  function handleGuideAgree() {
+    if (!guideVisible.value || !confirmAgreement('login-guide')) return
+    agreed.value = true
+    guideVisible.value = false
+    handleLogin()
+  }
+
+  function handleGuideReject() {
+    guideVisible.value = false
+  }
+
+  /** 错误文案统一成中文：后端偶发英文原文时不直接展示 */
+  function toChineseMessage(message, fallback) {
+    const text = String(message === undefined || message === null ? '' : message).trim()
+    if (!text) return fallback
+    return /[\u4e00-\u9fa5]/.test(text) ? text : fallback
+  }
+
+  function handleLogin() {
+    if (submitting.value || guideVisible.value) return
+    if (!agreed.value) {
+      resetDialog()
+      uni.hideKeyboard()
+      guideVisible.value = true
+      return
+    }
+    const username = String(loginForm.username || '').trim()
+    const password = String(loginForm.password || '')
+    if (!username) {
+      alertDialog({ title: '提示', content: '请输入账号', tone: 'warning' })
+      return
+    }
+    if (!password) {
+      alertDialog({ title: '提示', content: '请输入密码', tone: 'warning' })
+      return
+    }
+    if (!confirmAgreement('login-checkbox')) return
+
+    // 校验通过、真正发起登录：先清掉可能还挂着的提示卡（如「登录状态已过期」），
+    // 否则它会盖在「登录中」的加载层上；再显示居中加载层。
+    submitting.value = true
+    resetDialog()
+    showLoading('登录中...')
+    pwdLogin(username, password)
+  }
+
+  async function pwdLogin(username, password) {
+    try {
+      await useUserStore().login({ username, password })
+      hideLoading()
+      if ((rememberUsername.value || rememberPassword.value) &&
+          !saveRememberedLogin(username, password, rememberUsername.value, rememberPassword.value)) {
+        rememberUsername.value = false
+        rememberPassword.value = false
+        uni.showToast({ title: '登录成功，未能保存记住选项', icon: 'none' })
+      }
+      loginSuccess()
+    } catch (e) {
+      hideLoading()
+      const raw = (e && e.message) ? e.message : (typeof e === 'string' ? e : '')
+      // 原始错误一律打到控制台：文案会被翻译/兜底，排障时必须看真东西
+      // （这次「登录失败」排查就卡在：界面只说账号密码错，实际是接口地址 404）
+      console.warn('[login] 登录失败：', raw || '(无 message)', e)
+
+      // 请求层已 toast 过的业务错误不再重复弹窗
+      if (e && e.bizCode) return
+
+      // ★ 兜底文案不能再写「账号或密码错误」。
+      //   走到这里说明**不是**后端业务错误（业务错误带 bizCode，上面已 return），
+      //   而是网络不通 / HTTP 状态异常 / 响应体解析失败 —— 把这类问题说成密码错，
+      //   会让用户反复重输密码，也会把排查方向带偏。
+      alertDialog({
+        title: '登录失败',
+        content: toChineseMessage(raw, '登录失败，请检查网络后重试'),
+        tone: 'danger'
+      })
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  function loginSuccess() {
+    clearAuthFailReason()
+    // 合规：确认后再初始化推送 SDK。重复调用安全（内部有 once 守卫），
+    // 已初始化过的老用户不会因此多申请一次权限。
+    initPush().catch(() => {})
+
+    if (!getToken()) {
+      alertDialog({ title: '登录失败', content: '未获取到登录凭证，请稍后重试', tone: 'danger' })
+      return
+    }
+
+    useUserStore().getInfo().then(() => {
+      bindPushClientId().catch(() => {})
+      setTimeout(() => bindPushClientId().catch(() => {}), 3000)
+      updateBadgeCount(true)
+      startBadgeAutoRefresh()
+      if (!restorePushRedirect()) {
+        uni.reLaunch({ url: HOME_PAGE })
+      }
+    }).catch(() => {
+      if (getToken() && !restorePushRedirect()) {
+        uni.reLaunch({ url: HOME_PAGE })
+      }
+    })
+  }
+
+  /** 展示上一轮会话的失效说明（一次性） */
+  function showAuthFailNotice() {
+    const reason = consumeAuthFailReason()
+    if (!reason) return
+
+    if (reason === AUTH_FAIL.KICKED) {
+      alertDialog({
+        title: '账号已在其他设备登录',
+        content: '当前设备已被强制退出登录。如非本人操作，请立即修改密码。',
+        tone: 'warning',
+        confirmText: '我知道了'
+      })
+      return
+    }
+    if (reason === AUTH_FAIL.DISABLED) {
+      alertDialog({
+        title: '账号状态异常',
+        content: '账号已被禁用，请联系管理员处理。',
+        tone: 'danger',
+        confirmText: '我知道了'
+      })
+      return
+    }
+    if (reason === AUTH_FAIL.INVALID) {
+      alertDialog({
+        title: '登录信息已变更',
+        content: '登录信息已变更（如密码被重置），请重新登录。',
+        tone: 'warning',
+        confirmText: '我知道了'
+      })
+      return
+    }
+    alertDialog({
+      title: '登录状态已过期',
+      content: '请重新登录',
+      tone: 'warning',
+      confirmText: '我知道了'
+    })
+  }
+
+  onLoad(() => {
+    // ★ 进入登录页先做一次清场：
+    //   会话失效是 clearLoginState() → reLaunchToLogin() 过来的，
+    //   上一页可能还开着 confirmDialog / 输入框弹窗。dialogState 是模块级单例，
+    //   reLaunch 销毁页面不会重置它 —— 不清理就会表现为
+    //   「重新登录时上一页的 Dialog 卡片盖在登录表单上」。
+    resetDialog()
+    hideAllLoading()
+    // 原生 loading 不会随页面切换自动消失，这里一并兜底关闭
+    try {
+      uni.hideLoading()
+    } catch (error) {}
+
+    // 已有登录态直接进落地页，不弹任何协议层
+    if (getToken()) {
+      uni.reLaunch({ url: HOME_PAGE })
+      return
+    }
+    savedLogin = readRememberedLogin()
+    if (savedLogin) {
+      rememberUsername.value = savedLogin.rememberUsername
+      rememberPassword.value = !!savedLogin.password
+      if (rememberUsername.value) {
+        loginForm.username = savedLogin.username
+        fillRememberedPassword(savedLogin.username)
+      }
+    }
+    showAuthFailNotice()
+  })
+
+  onUnload(() => {
+    // 离开登录页（登录成功 reLaunch / 被其他流程接管）时关掉加载层，
+    // 避免状态残留到下一个页面
+    hideAllLoading()
+  })
+
+  onReady(completeSplashLanding)
+</script>
+
+<style lang="scss">
+  .login {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+
+  .login__logo {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    padding-top: 140rpx;
+  }
+
+  /* 图标自带白底圆角，这里不再叠 border-radius（叠了会出现"框套框"的双层边） */
+  .login__logo-img {
+    width: 128rpx;
+    height: 128rpx;
+  }
+
+  .login__form {
+    margin-top: 120rpx;
+    padding: 0 80rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .login__field {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 90rpx;
+    margin-bottom: 40rpx;
+    padding: 0 28rpx;
+    background-color: #f5f6f7;
+    border-radius: 40rpx;
+  }
+
+  .login__input {
+    flex: 1;
+    height: 90rpx;
+    margin-left: 16rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    text-align: left;
+  }
+
+  .login__placeholder {
+    color: #9aa3b1;
+    font-size: 28rpx;
+  }
+
+  .login__remember {
+    margin-top: -24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .login__remember-option {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 64rpx;
+    margin-right: 32rpx;
+  }
+
+  .login__remember-label {
+    margin-left: 12rpx;
+    font-size: 26rpx;
+    color: #5b6577;
+  }
+
+  .login__action {
+    margin-top: 40rpx;
+  }
+
+  .login__submit {
+    margin: 0;
+    border-width: 0;
+    color: #ffffff;
+    font-size: 28rpx;
+    font-weight: 500;
+    line-height: 96rpx;
+  }
+
+  .login__reg {
+    margin-top: 32rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .login__reg-tip {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .login__reg-link {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .agree {
+    margin-top: 32rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .agree__check {
+    width: 32rpx;
+    height: 32rpx;
+    margin-top: 4rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border: 1rpx solid #c3ccd9;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+  }
+
+  .agree__check--on {
+    border-color: #1d6df2;
+    background-color: #1d6df2;
+  }
+
+  .agree__tick {
+    font-size: 20rpx;
+    color: #ffffff;
+    line-height: 20rpx;
+  }
+
+  /* 承载协议整句的容器：作为 flex 子项占满剩余宽度，内部各段文本内联流动 */
+  .agree__text {
+    margin-left: 12rpx;
+    flex: 1;
+    font-size: 24rpx;
+    line-height: 40rpx;
+    color: #9aa3b1;
+  }
+
+  .agree__tip {
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 40rpx;
+  }
+
+  .agree__link {
+    color: #1d6df2;
+    font-size: 24rpx;
+    line-height: 40rpx;
+  }
+</style>

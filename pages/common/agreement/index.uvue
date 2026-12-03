@@ -1,0 +1,197 @@
+<template>
+  <!--
+    协议与政策页 · 迁移自 pages/common/agreement/index.vue（193 行）
+
+    迁移点：
+    1. page{} 选择器 → pages.json 配底色；min-height:100vh → flex:1
+    2. scoped 删除；样式全部平铺
+    3. flex 容器显式补 flex-direction: row（ucss 默认纵向，漏写会整块变竖排）
+    4. onLoad 由全局自动导入，不再从 @dcloudio/uni-app 引
+  -->
+  <view class="agreement-page">
+    <!-- 远程模式：config.appInfo.agreements[].url 已配置部署地址时走这里 -->
+    <web-view v-if="remoteUrl" :src="remoteUrl"></web-view>
+
+    <!-- 内置模式：url 未配置时直接渲染本地正文，保证任何环境下入口都能打开 -->
+    <view v-else class="agreement-body">
+      <view class="agreement-head">
+        <text class="agreement-doc-title">{{ content.docTitle }}</text>
+        <view class="agreement-meta">
+          <text class="agreement-meta-text">版本 v{{ version }}</text>
+          <text class="agreement-meta-dot">·</text>
+          <text class="agreement-meta-text">更新于 {{ updatedAt }}</text>
+        </view>
+      </view>
+
+      <text v-if="content.intro" class="agreement-intro">{{ content.intro }}</text>
+
+      <view class="agreement-blocks">
+        <view v-for="(block, index) in content.blocks" :key="index" class="agreement-block">
+          <text v-if="block.t === 'h'" class="agreement-h">{{ block.x }}</text>
+          <text v-else-if="block.t === 'p'" class="agreement-p">{{ block.x }}</text>
+          <view v-else-if="block.t === 'ul'" class="agreement-ul">
+            <view v-for="(item, i) in block.items" :key="i" class="agreement-li">
+              <view class="agreement-li-dot"></view>
+              <text class="agreement-li-text">{{ item }}</text>
+            </view>
+          </view>
+          <text v-else-if="block.t === 'note'" class="agreement-note">{{ block.x }}</text>
+        </view>
+      </view>
+
+      <view class="agreement-footer">
+        <text class="agreement-footer-text">{{ company }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { AGREEMENT_TYPE, getAgreementEntry } from '@/utils/agreement'
+  import { AGREEMENT_CONTENTS, AGREEMENT_META } from '@/utils/agreement-content'
+
+  /** 当前协议类型，默认隐私协议：type 参数缺失/非法时不至于白屏 */
+  const type = ref(AGREEMENT_TYPE.PRIVACY)
+
+  const content = computed(() => AGREEMENT_CONTENTS[type.value] || { blocks: [] })
+  const version = AGREEMENT_META.version
+  const updatedAt = AGREEMENT_META.updatedAt
+  const company = AGREEMENT_META.company
+
+  /** 配置了部署地址就走远程，否则用内置正文 */
+  const remoteUrl = computed(() => getAgreementEntry(type.value).url)
+
+  onLoad((options) => {
+    const queryType = options && options.type
+    type.value = AGREEMENT_CONTENTS[queryType] ? queryType : AGREEMENT_TYPE.PRIVACY
+    uni.setNavigationBarTitle({ title: getAgreementEntry(type.value).title })
+  })
+</script>
+
+<style lang="scss">
+  .agreement-page {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+
+  .agreement-body {
+    padding: 32rpx 24rpx 48rpx;
+  }
+
+  .agreement-head {
+    padding-bottom: 28rpx;
+    border-bottom: 1rpx solid #eef1f6;
+  }
+
+  .agreement-doc-title {
+    color: #1f2533;
+    font-size: 38rpx;
+    font-weight: 500;
+    line-height: 66rpx;
+    letter-spacing: 1rpx;
+  }
+
+  .agreement-meta {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .agreement-meta-text {
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 34rpx;
+  }
+
+  .agreement-meta-dot {
+    margin: 0 10rpx;
+    color: #c2c6cf;
+    font-size: 24rpx;
+  }
+
+  .agreement-intro {
+    margin-top: 32rpx;
+    color: #1f2533;
+    font-size: 28rpx;
+    line-height: 56rpx;
+    text-align: justify;
+    word-break: break-all;
+  }
+
+  .agreement-blocks {
+    margin-top: 10rpx;
+  }
+
+  .agreement-h {
+    margin-top: 42rpx;
+    color: #1f2533;
+    font-size: 32rpx;
+    font-weight: 500;
+    line-height: 54rpx;
+  }
+
+  .agreement-p {
+    margin-top: 16rpx;
+    color: #1f2533;
+    font-size: 28rpx;
+    line-height: 55rpx;
+    text-align: justify;
+    word-break: break-all;
+  }
+
+  .agreement-ul {
+    margin-top: 16rpx;
+  }
+
+  .agreement-li {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .agreement-li-dot {
+    width: 10rpx;
+    height: 10rpx;
+    margin: 24rpx 16rpx 8rpx;
+    border-radius: 999rpx;
+    background-color: #b9c4d4;
+  }
+
+  .agreement-li-text {
+    flex: 1;
+    color: #1f2533;
+    font-size: 28rpx;
+    line-height: 55rpx;
+    text-align: justify;
+    word-break: break-all;
+  }
+
+  .agreement-note {
+    margin-top: 44rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 47rpx;
+  }
+
+  .agreement-footer {
+    margin-top: 60rpx;
+    padding-top: 28rpx;
+    border-top: 1rpx solid #eef1f6;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .agreement-footer-text {
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 34rpx;
+  }
+</style>

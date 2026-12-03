@@ -1,0 +1,810 @@
+<template>
+  <!--
+    手写签名 · 迁移自 components/SignaturePad/SignaturePad.vue（638 行）
+
+    迁移点（canvas 是重点，本运行环境与老 uni-app 的 canvas API 完全不同）：
+    1. `uni.createCanvasContext` / `ctx.draw()` → `createCanvasContextAsync` + W3C 2D 上下文
+       （绘制即生效，**没有** draw 提交动作）；导出走 `canvasContext.toDataURL()`
+    2. `ctx.setFillStyle/setStrokeStyle/setLineWidth/setLineCap/setLineJoin`
+       → 属性赋值 `ctx.fillStyle / strokeStyle / lineWidth / lineCap / lineJoin`
+    3. canvas 元素用 `id`（不是 `canvas-id`），与头像裁剪页一致
+    4. H5 的 `lockScroll` 整段删除（交付端不含 H5）
+
+    2026-11-03 修复「弹窗能开、手指写不出笔画」（Android 真机实测）：
+    根因是两条**都会静默失效**的写法同时存在，任一条都足以让墨迹完全不可见：
+      A. 画布表面尺寸靠事后 `canvasEl.width = ...` 赋值，且赋值包在 try/catch 里吞掉异常。
+         uni-app x 的 canvas 宽高属性默认是 0，赋值一旦失败（或时机早于原生 view 就绪），
+         表面就是 0×0 —— 视图照样占位、白底照常显示，但画什么都没有落点。
+         现在改为：模板上直接给 `:width` / `:height`（物理像素 = CSS 宽 * dpr），
+         元素创建时表面尺寸就是对的；JS 侧只做一次「不一致才纠正」，不再依赖它兜底。
+      B. 量画布位置用 `createSelectorQuery().in(instance)`，组件内能否取到节点在本工程属于
+         **未验证项**（见 `components/app-header` 顶部注释）。取不到时旧代码退化到
+         `{left:0, top:0, width:660, height:200}`：于是手指在屏幕 y≈500 处的点被算成
+         y=500 > 画布高 200 —— 每一笔都画在画布外，用户看到的就是「完全没有墨迹」。
+         现在改为：`uni.getElementById().getBoundingClientRect()`（App 端同步可取、文档推荐）
+         + 选择器查询兜底 + 重试；**两者都失败就不进入可书写态**并明确提示，
+         绝不把墨迹画到看不见的地方还装作成功。
+
+    保留的原设计：
+    - 已有签名先展示，点「重新签名」才回到签名区；「清除」才真正清空值
+    - 点「重新签名」后直接退出时旧签名仍在（不会交出没签字的表）
+    - 落笔即画一个圆点：否则快速点一下不留痕迹，用户以为没反应
+    - 升级前存下的姓名文本（非图片）给一条提示，说明手写会替换它
+  -->
+  <view class="sp">
+    <view v-if="readonly" class="sp__readonly">
+      <image v-if="savedValue" class="sp__image" :src="savedValue" mode="aspectFit" />
+      <text v-else class="sp__empty">未签名</text>
+    </view>
+
+    <view v-else>
+      <view v-if="showSaved" class="sp__saved">
+        <image class="sp__image" :src="savedValue" mode="aspectFit" />
+        <view class="sp__bar">
+          <text class="sp__btn" @click="onRedo">重新签名</text>
+          <text class="sp__btn sp__btn--danger" @click="onClear">清除</text>
+        </view>
+      </view>
+
+      <view v-else class="sp__pad" @click="openPopup">
+        <view class="sp__placeholder">
+          <view class="sp__pen">
+            <app-icon name="edit" :size="36" color="#1d6df2" />
+          </view>
+          <view class="sp__copy">
+            <text class="sp__hint-main">{{ placeholder }}</text>
+            <text class="sp__hint-sub">点击放大书写</text>
+          </view>
+          <app-icon name="right" :size="28" color="#8a9ab3" />
+        </view>
+      </view>
+
+      <text v-if="legacyName" class="sp__legacy">原有文字签名「{{ legacyName }}」，手写后会替换掉它</text>
+    </view>
+
+    <view v-if="popupVisible" class="spp" @touchmove.stop.prevent>
+      <view class="spp__mask" @click="onCancel"></view>
+
+      <view class="spp__card">
+        <view class="spp__head">
+          <text class="spp__title">手写签名</text>
+          <text class="spp__close" @click="onCancel">✕</text>
+        </view>
+
+        <!--
+          手势绑在 stage 上而不是 canvas 上：
+          1. stage 里还有提示层与基准线，手指落在它们上面时事件也能冒泡到这里（canvas 收不到就白瞎）
+          2. stage 在手势过程中不会被销毁，笔迹不会画到一半被掐断
+          （提示层原先用 v-if，改成常驻 + opacity：v-if 一旦把它删掉，正在进行的触摸序列就断了）
+        -->
+        <view
+          class="spp__stage"
+          @touchstart="onPointerStart"
+          @touchmove.stop.prevent="onPointerMove"
+          @touchend="onPointerEnd"
+          @touchcancel="onPointerEnd"
+        >
+          <canvas
+            :id="popupCanvasId"
+            class="spp__canvas"
+            :width="canvasAttrW"
+            :height="canvasAttrH"
+            :style="'width:' + canvasStyleW + 'px;height:' + canvasStyleH + 'px;'"
+            :disable-scroll="true"
+          ></canvas>
+
+          <view class="spp__hint" :style="popupHasInk ? 'opacity:0' : 'opacity:1'">
+            <text class="spp__hint-main">在此处手写</text>
+            <text class="spp__hint-sub">用手指书写</text>
+          </view>
+          <view class="spp__baseline"></view>
+        </view>
+
+        <view class="spp__tip">
+          <text class="spp__tip-text">{{ popupTipText }}</text>
+          <text class="spp__tip-erase" @click="clearPopupInk">清空重写</text>
+        </view>
+
+        <view class="spp__actions">
+          <view class="spp__act spp__act--ghost" @click="onCancel">
+            <text class="spp__act-text spp__act-text--ghost">取消</text>
+          </view>
+          <view class="spp__act spp__act--plain" @click="clearPopupInk">
+            <text class="spp__act-text spp__act-text--plain">清除</text>
+          </view>
+          <view class="spp__act spp__act--primary" :class="popupBusy ? 'spp__act--disabled' : ''" @click="onConfirm">
+            <text class="spp__act-text spp__act-text--primary">确认</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, getCurrentInstance, onUnmounted } from 'vue'
+  import { canvasToPngDataUrl, canvasContextToPngDataUrl, isImageDataUrl } from '@/utils/signature'
+  import { getCanvasRendering } from '@/utils/canvas'
+  import { rpx2px } from '@/utils/rpx'
+
+  /** 笔宽与颜色（与原实现一致） */
+  const PEN_WIDTH = 4
+  const PEN_COLOR = '#1f2533'
+
+  /** 弹窗画布高度（px）：手机够写名字即可 */
+  const POPUP_CANVAS_HEIGHT_MOBILE = 200
+  const POPUP_CANVAS_HEIGHT_DESKTOP = 260
+
+  /** 画布可用宽度（rpx）：卡片 660rpx − 左右 padding 48rpx − 卡片内框 2rpx */
+  const POPUP_CANVAS_WIDTH_RPX = 610
+
+  /** 量位置的重试：弹层由 v-if 新建，原生 view 构建有延迟 */
+  const MEASURE_MAX_ATTEMPT = 10
+  const MEASURE_RETRY_MS = 40
+
+  const props = defineProps({
+    /** 签名值：PNG data URL；也兼容升级前存下的姓名文本 */
+    value: { type: String, default: '' },
+    /** 画布唯一 id（同页面多个签名位时各给一个） */
+    canvasId: { type: String, required: true },
+    /** 只读模式（查看已提交 / 汇总预览） */
+    readonly: { type: Boolean, default: false },
+    /** 保留参数，不破坏调用方已有传参 */
+    height: { type: Number, default: 200 },
+    placeholder: { type: String, default: '在此手写签名' }
+  })
+
+  const emit = defineEmits(['change'])
+
+  const instance = getCurrentInstance() ? getCurrentInstance().proxy : null
+
+  /** 曾经点过「重新签名」：为真时即使已有签名也显示签名区 */
+  const redrawing = ref(false)
+
+  const popupVisible = ref(false)
+  const popupDrawing = ref(false)
+  const popupHasInk = ref(false)
+  const popupBusy = ref(false)
+  /** init | ready | failed —— 不 ready 就不许下笔，避免「画在看不见的地方」 */
+  const popupStatus = ref('init')
+
+  let popupLastPoint = null
+  /** W3C 2D 上下文（非响应式：绘制期间高频访问，不需要触发渲染） */
+  let ctx2d = null
+  /** CanvasContext 本体（导出 toDataURL 用，确认时不必再取一次上下文） */
+  let canvasContextObj = null
+  let canvasEl = null
+
+  /**
+   * 画布表面宽高（物理像素，模板静态绑定；只算一次，避免重渲染重置画布把笔迹清掉）
+   *
+   * 倍率封顶 2：签名图要上传、要进草稿，3x 屏按 3 倍铺像素会让 data URL 体积翻几倍，
+   * 而笔迹线 2 倍已经看不出锯齿。
+   */
+  const renderScale = Math.min(Math.max(detectDpr(), 1), 2)
+  const canvasCssWidth = Math.max(1, rpx2px(POPUP_CANVAS_WIDTH_RPX))
+  const canvasCssHeight = detectDesktop() ? POPUP_CANVAS_HEIGHT_DESKTOP : POPUP_CANVAS_HEIGHT_MOBILE
+
+  const canvasStyleW = ref(canvasCssWidth)
+  const canvasStyleH = ref(canvasCssHeight)
+  const canvasAttrW = ref(Math.round(canvasCssWidth * renderScale))
+  const canvasAttrH = ref(Math.round(canvasCssHeight * renderScale))
+
+  /** 画布左上角在页面中的位置（触摸点是页面坐标，必须减掉它才能落到画布内） */
+  let originLeft = 0
+  let originTop = 0
+  /** 触摸坐标 → 绘制坐标的换算系数（正常情况下恒为 1） */
+  let coordScale = 1
+
+  const savedValue = computed(() => (isImageDataUrl(props.value) ? String(props.value).trim() : ''))
+
+  /** 升级前存下的姓名文本（不是图），提示用户手写会替换它 */
+  const legacyName = computed(() => {
+    const raw = String(props.value === undefined || props.value === null ? '' : props.value).trim()
+    return raw && !isImageDataUrl(raw) ? raw : ''
+  })
+
+  const showSaved = computed(() => !!savedValue.value && !redrawing.value)
+
+  const popupCanvasId = computed(() => props.canvasId + '-popup')
+
+  const popupTipText = computed(() => {
+    if (popupBusy.value) return '正在生成签名图…'
+    if (popupStatus.value === 'failed') return '签名区未能就绪，请关闭弹窗重试'
+    if (popupStatus.value !== 'ready') return '正在准备画布…'
+    return '写好后点「确认」保存'
+  })
+
+  function detectDpr() {
+    try {
+      const info = uni.getWindowInfo ? uni.getWindowInfo() : null
+      const ratio = info && info.pixelRatio
+      return typeof ratio === 'number' && ratio > 0 ? ratio : 1
+    } catch (e) {
+      return 1
+    }
+  }
+
+  function detectDesktop() {
+    try {
+      const device = uni.getDeviceInfo ? uni.getDeviceInfo() : null
+      const platform = String((device && device.platform) || '').toLowerCase()
+      return platform === 'windows' || platform === 'mac' || platform === 'macos' || platform === 'linux'
+    } catch (e) {
+      return false
+    }
+  }
+
+  /** 触摸点 → 画布内坐标（clientX/clientY 是页面可显示区域坐标，UniTouch 上没有 x/y） */
+  function pointOf(event) {
+    const touches = (event && event.touches) || (event && event.changedTouches) || []
+    const touch = touches[0]
+    if (!touch) return null
+
+    const clientX = typeof touch.clientX === 'number' ? touch.clientX : touch.pageX
+    const clientY = typeof touch.clientY === 'number' ? touch.clientY : touch.pageY
+    if (typeof clientX !== 'number' || typeof clientY !== 'number') return null
+
+    return {
+      x: (clientX - originLeft) * coordScale,
+      y: (clientY - originTop) * coordScale
+    }
+  }
+
+  /**
+   * 同步取画布位置：App 端 `uni.getElementById` + `getBoundingClientRect()` 是官方推荐路径。
+   * 拿不到（元素还没构建 / 该端不支持）返回 null，由调用方重试。
+   */
+  function readRectByElement() {
+    try {
+      if (typeof uni.getElementById !== 'function') return null
+      const element = uni.getElementById(popupCanvasId.value)
+      if (element == null) return null
+      if (typeof element.getBoundingClientRect !== 'function') return null
+      const rect = element.getBoundingClientRect()
+      if (rect == null) return null
+      const width = rect.width
+      const height = rect.height
+      if (!(width > 0) || !(height > 0)) return null
+      const left = typeof rect.left === 'number' ? rect.left : rect.x
+      const top = typeof rect.top === 'number' ? rect.top : rect.y
+      if (typeof left !== 'number' || typeof top !== 'number') return null
+      return { left, top, width, height }
+    } catch (e) {
+      return null
+    }
+  }
+
+  /** 异步兜底：createSelectorQuery（组件内可能取不到节点，故只作兜底） */
+  function readRectByQuery() {
+    return new Promise(resolve => {
+      if (typeof uni.createSelectorQuery !== 'function') {
+        resolve(null)
+        return
+      }
+      // 选择器查不到节点时 exec 的回调可能永远不来，必须自带超时，
+      // 否则重试链会一直挂着，提示语永远停在「正在准备画布」
+      let settled = false
+      const finish = rectValue => {
+        if (settled) return
+        settled = true
+        resolve(rectValue)
+      }
+      const timer = setTimeout(() => finish(null), 120)
+      try {
+        const query = uni.createSelectorQuery()
+        const scoped = (instance && typeof query.in === 'function') ? query.in(instance) : query
+        scoped.select('#' + popupCanvasId.value).boundingClientRect(rect => {
+          clearTimeout(timer)
+          finish(rect && rect.width > 0 && rect.height > 0
+            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+            : null)
+        }).exec()
+      } catch (e) {
+        clearTimeout(timer)
+        finish(null)
+      }
+    })
+  }
+
+  function measureCanvas(attempt) {
+    const sync = readRectByElement()
+    if (sync) return Promise.resolve(sync)
+
+    return readRectByQuery().then(rect => {
+      if (rect) return rect
+      if (attempt + 1 >= MEASURE_MAX_ATTEMPT) return null
+      return new Promise(resolve => {
+        setTimeout(() => {
+          measureCanvas(attempt + 1).then(resolve)
+        }, MEASURE_RETRY_MS)
+      })
+    })
+  }
+
+  function initPopupCanvas() {
+    popupStatus.value = 'init'
+    ctx2d = null
+    canvasContextObj = null
+    canvasEl = null
+
+    measureCanvas(0).then(rect => {
+      if (!rect) {
+        // 位置拿不到就必须停手：按 (0,0) 硬画的结果是墨迹全部落在画布外
+        popupStatus.value = 'failed'
+        return
+      }
+      originLeft = rect.left
+      originTop = rect.top
+
+      return getCanvasRendering(popupCanvasId.value, instance).then(rendering => {
+        ctx2d = rendering.ctx
+        canvasContextObj = rendering.canvasContext
+        canvasEl = rendering.canvas
+
+        // 表面尺寸已在模板给定；这里只在"实际不一致"时纠正一次（含原生侧忽略属性绑定的情况）
+        const wantW = canvasAttrW.value
+        const wantH = canvasAttrH.value
+        let surfaceW = wantW
+        try {
+          if (canvasEl) {
+            if (canvasEl.width !== wantW) canvasEl.width = wantW
+            if (canvasEl.height !== wantH) canvasEl.height = wantH
+            if (typeof canvasEl.width === 'number' && canvasEl.width > 0) surfaceW = canvasEl.width
+          }
+        } catch (e) {
+          // 赋值失败不影响：模板属性已经把表面定成 wantW × wantH
+        }
+
+        // 高清屏：表面是物理像素，绘制统一按 CSS 像素，靠 scale 抹平（width 赋值会重置变换）
+        // 先 reset 一次让变换回到单位矩阵：万一底层复用了同一块上下文，重复 scale 会让笔迹坐标翻倍
+        try {
+          if (ctx2d && typeof ctx2d.reset === 'function') ctx2d.reset()
+        } catch (e) {
+          // reset 不可用就按「新建上下文=单位矩阵」的前提继续
+        }
+        let transformScale = 1
+        try {
+          ctx2d.scale(renderScale, renderScale)
+          transformScale = renderScale
+        } catch (e) {
+          // 退化到 1:1：把表面改回 CSS 像素，坐标系数自然为 1
+          transformScale = 1
+          try {
+            if (canvasEl) {
+              canvasEl.width = Math.round(canvasCssWidth)
+              canvasEl.height = Math.round(canvasCssHeight)
+              surfaceW = Math.round(canvasCssWidth)
+            }
+          } catch (e2) {
+            // 改不动就按 dpr 表面 + 不缩放绘制：位置会偏移，但仍能看到墨迹
+          }
+        }
+        coordScale = transformScale > 0 ? surfaceW / canvasCssWidth / transformScale : 1
+        if (!(coordScale > 0) || !isFinite(coordScale)) coordScale = 1
+
+        applyPenStyle()
+        clearPopupInkSilently()
+        popupStatus.value = 'ready'
+      })
+    }).catch(error => {
+      popupStatus.value = 'failed'
+      uni.showToast({ title: (error && error.message) || '画布初始化失败', icon: 'none' })
+    })
+  }
+
+  function applyPenStyle() {
+    if (!ctx2d) return
+    ctx2d.strokeStyle = PEN_COLOR
+    ctx2d.fillStyle = PEN_COLOR
+    ctx2d.lineWidth = PEN_WIDTH
+    ctx2d.lineCap = 'round'
+    ctx2d.lineJoin = 'round'
+  }
+
+  function openPopup() {
+    if (props.readonly) return
+    popupVisible.value = true
+    redrawing.value = true
+    // 等卡片渲染完再取尺寸（随后的 measureCanvas 自身还有重试，不依赖这一个延时）
+    setTimeout(() => {
+      initPopupCanvas()
+    }, 60)
+  }
+
+  /** 指针/触摸按下：落笔即画一个圆点，否则快速点一下不留痕迹 */
+  function onPointerStart(event) {
+    if (popupStatus.value !== 'ready' || !ctx2d) {
+      uni.showToast({
+        title: popupStatus.value === 'failed' ? '签名区不可用，请关闭弹窗重试' : '画布准备中，请稍后再写',
+        icon: 'none'
+      })
+      return
+    }
+    const point = pointOf(event)
+    if (!point) return
+
+    popupDrawing.value = true
+    popupLastPoint = point
+    applyPenStyle()
+    try {
+      ctx2d.beginPath()
+      // anticlockwise 在 App 端默认值与 W3C 相反，显式传 false
+      ctx2d.arc(point.x, point.y, PEN_WIDTH / 2, 0, Math.PI * 2, false)
+      ctx2d.fill()
+    } catch (e) {
+      return
+    }
+    // 只有真的落笔才置位：否则提示层消失、画布空白，观感就是「写不进去」
+    popupHasInk.value = true
+  }
+
+  function onPointerMove(event) {
+    if (!popupDrawing.value || !ctx2d) return
+    const point = pointOf(event)
+    if (!point) return
+
+    const from = popupLastPoint || point
+    popupLastPoint = point
+    applyPenStyle()
+    try {
+      ctx2d.beginPath()
+      ctx2d.moveTo(from.x, from.y)
+      ctx2d.lineTo(point.x, point.y)
+      ctx2d.stroke()
+    } catch (e) {
+      // 单笔失败不打断整段书写
+    }
+  }
+
+  function onPointerEnd() {
+    if (!popupDrawing.value) return
+    popupDrawing.value = false
+    popupLastPoint = null
+  }
+
+  /** 清空笔迹（不提示、不切状态）：初始化后与「清除」共用 */
+  function clearPopupInkSilently() {
+    popupHasInk.value = false
+    popupDrawing.value = false
+    popupLastPoint = null
+    if (!ctx2d) return
+    try {
+      // 已按 dpr scale，clearRect 用 CSS 坐标
+      ctx2d.clearRect(0, 0, canvasCssWidth + PEN_WIDTH, canvasCssHeight + PEN_WIDTH)
+    } catch (e) {
+      // 清不掉就交给下一次重置
+    }
+  }
+
+  function clearPopupInk() {
+    clearPopupInkSilently()
+  }
+
+  function onCancel() {
+    if (popupBusy.value) return
+    closePopup()
+  }
+
+  function onConfirm() {
+    if (popupBusy.value) return
+    if (popupStatus.value !== 'ready') {
+      uni.showToast({ title: '画布还没准备好，请稍后重试', icon: 'none' })
+      return
+    }
+    if (!popupHasInk.value) {
+      uni.showToast({ title: '还没有签名笔迹', icon: 'none' })
+      return
+    }
+    popupBusy.value = true
+
+    // 优先用手上已有的上下文导出：不再重新建一次画布上下文（少一条可能失败的异步链路）
+    const exporting = canvasContextObj
+      ? canvasContextToPngDataUrl(canvasContextObj)
+      : canvasToPngDataUrl(popupCanvasId.value, instance)
+
+    exporting.then(dataUrl => {
+      emit('change', dataUrl)
+      closePopup()
+      // 关掉「重新签名」态，让外层切回展示已签名的那张图
+      redrawing.value = false
+      uni.showToast({ title: '签名已保存', icon: 'none' })
+    }).catch(error => {
+      uni.showToast({ title: (error && error.message) || '签名保存失败', icon: 'none' })
+    }).then(() => {
+      popupBusy.value = false
+    })
+  }
+
+  function closePopup() {
+    popupVisible.value = false
+    popupDrawing.value = false
+    popupLastPoint = null
+    popupStatus.value = 'init'
+    ctx2d = null
+    canvasContextObj = null
+    canvasEl = null
+  }
+
+  /** 清除：直接清掉已存签名 */
+  function onClear() {
+    if (props.readonly) return
+    redrawing.value = true
+    emit('change', '')
+  }
+
+  function onRedo() {
+    if (props.readonly) return
+    redrawing.value = true
+    // 故意不清掉已保存的签名：点了「重新签名」又直接退出时，旧签名还在
+  }
+
+  onUnmounted(() => {
+    ctx2d = null
+    canvasContextObj = null
+    canvasEl = null
+    popupLastPoint = null
+  })
+</script>
+
+<style lang="scss">
+  .sp {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sp__readonly {
+    min-height: 120rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sp__image {
+    width: 100%;
+    height: 120rpx;
+  }
+
+  .sp__empty {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .sp__saved {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sp__bar {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+
+  .sp__btn {
+    margin-left: 24rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .sp__btn--danger {
+    color: #d93b33;
+  }
+
+  .sp__pad {
+    height: 144rpx;
+    padding: 24rpx;
+    border: 1rpx dashed #c3d2e8;
+    border-radius: 16rpx;
+    background-color: #f8fafc;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .sp__placeholder {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sp__pen {
+    width: 64rpx;
+    height: 64rpx;
+    margin-right: 16rpx;
+    border-radius: 16rpx;
+    background-color: #eaf1fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+
+
+  .sp__hint-main {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .sp__hint-sub {
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    color: #7c8798;
+  }
+
+  .sp__legacy {
+    margin-top: 10rpx;
+    font-size: 22rpx;
+    color: #f2762c;
+  }
+
+  .spp {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9985;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .spp__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.55);
+  }
+
+  .spp__card {
+    position: relative;
+    width: 660rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .spp__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .spp__title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .spp__close {
+    font-size: 32rpx;
+    color: #9aa3b1;
+  }
+
+  .spp__stage {
+    position: relative;
+    margin-top: 16rpx;
+    border-radius: 16rpx;
+    background-color: #fbfcfe;
+    border: 1rpx solid #eef0f4;
+    overflow: hidden;
+  }
+
+  /* 尺寸由模板上的 px 内联样式给定（与画布表面像素严格对应），这里不要再写 width */
+  .spp__canvas {
+    background-color: transparent;
+  }
+
+  .spp__hint {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .spp__hint-main {
+    font-size: 28rpx;
+    color: #c2c6cf;
+  }
+
+  .spp__hint-sub {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    color: #c2c6cf;
+  }
+
+  .spp__baseline {
+    position: absolute;
+    left: 24rpx;
+    right: 24rpx;
+    bottom: 40rpx;
+    height: 1rpx;
+    background-color: #eef0f4;
+  }
+
+  .spp__tip {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .spp__tip-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .spp__tip-erase {
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .spp__actions {
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .spp__act {
+    flex: 1;
+    height: 80rpx;
+    margin-right: 12rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .spp__act--ghost {
+    background-color: #f2f4f7;
+  }
+
+  .spp__act--plain {
+    background-color: #fdeceb;
+  }
+
+  .spp__act--primary {
+    background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .spp__act--disabled {
+    opacity: 0.6;
+  }
+
+  .spp__act-text {
+    font-size: 28rpx;
+  }
+
+  .spp__act-text--ghost {
+    color: #5f6b7d;
+  }
+
+  .spp__act-text--plain {
+    color: #d93b33;
+  }
+
+  .spp__act-text--primary {
+    color: #ffffff;
+  }
+  .sp__copy {
+    flex: 1;
+  }
+</style>

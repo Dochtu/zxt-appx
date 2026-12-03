@@ -1,0 +1,821 @@
+<template>
+  <!--
+    本机留档 · 迁移自 pages/safety/archive/index.vue（896 行，其中模板 163 + 脚本 303 + 样式 426）
+
+    迁移点：
+    1. 选项式 → <script setup>；`<block>`（旧版占位标签）→ 普通条件渲染
+    2. uni-icons up/down → 文本符号
+    3. scoped + 外置样式 → 内联平铺
+
+    保留的关键设计：
+    - 数据可见性唯一来源是 `canViewArchive(key, accountRoleKey)`，页面不自己判角色
+    - 失败 ≠ 空：读取失败显示「留存读取失败，点击重试」，绝不显示「暂无留存」
+    - 换表类型时两种展开态（内容 / 留痕）都要归位，否则同 recordId 在新列表里会莫名已展开
+    - 归档内容是本机快照（payload.text），点开即读，不再发请求
+  -->
+  <view class="ar">
+    <view v-if="tabs.length > 1" class="ar__segment">
+      <view
+        v-for="tab in tabs"
+        :key="tab.key"
+        class="ar__segment-item"
+        :class="tab.key === activeFormKey ? 'ar__segment-item--on' : ''"
+        @click="switchFormKey(tab.key)"
+      >
+        <text class="ar__segment-label" :class="tab.key === activeFormKey ? 'ar__segment-label--on' : ''">{{ tab.label }}</text>
+        <text class="ar__segment-count">{{ tab.countText }}</text>
+      </view>
+    </view>
+
+    <view v-if="visibleTabs.length && !loadError" class="ar__overview">
+      <text class="ar__overview-text">共 {{ list.length }} 张</text>
+    </view>
+
+    <!-- 取数失败 → 「点击重试」，绝不显示「暂无留存」 -->
+    <view v-if="loadError" class="ar__state" @click="load">
+      <text class="ar__state-title ar__state-title--error">留存读取失败，点击重试</text>
+    </view>
+
+    <view v-else-if="loading && list.length === 0" class="ar__state">
+      <text class="ar__state-desc">正在读取本机留存...</text>
+    </view>
+
+    <view v-else-if="!visibleTabs.length" class="ar__state">
+      <text class="ar__state-title">当前身份无留存可查看</text>
+      <text class="ar__state-desc">{{ noArchiveTip }}</text>
+    </view>
+
+    <view v-else-if="!list.length" class="ar__state">
+      <text class="ar__state-title">暂无留存</text>
+      <text class="ar__state-desc">{{ emptyTip }}</text>
+    </view>
+
+    <view v-else>
+      <view v-if="showDigest" class="ar__digest">
+        <view class="ar__digest-head" @click="toggleDigest">
+          <view class="ar__digest-left">
+            <text class="ar__digest-title">{{ digest.month }} 周巡表汇总</text>
+            <text class="ar__digest-badge">{{ digest.count }} 张</text>
+          </view>
+          <text class="ar__digest-arrow">{{ digestOpen ? '⌃' : '⌄' }}</text>
+        </view>
+
+        <view v-if="digestOpen">
+          <text v-if="!digest.ok || !digest.count" class="ar__digest-empty">{{ digest.reason }}</text>
+          <view v-else>
+            <view v-for="(row, index) in digest.rows" :key="'digest-' + index" class="ar__digest-row">
+              <text class="ar__digest-seq">{{ row.seq }}</text>
+              <view class="ar__digest-body">
+                <text class="ar__digest-row-title">{{ row.title }}</text>
+                <text class="ar__digest-row-meta">{{ row.period }} · 提交人 {{ row.who }}</text>
+              </view>
+            </view>
+
+            <!-- 汇总的用处是粘进月调度表，只能看不能带走等于没做 -->
+            <view class="ar__digest-btn" @click.stop="copyDigest">
+              <text class="ar__digest-btn-text">复制汇总文本</text>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <view class="ar__list">
+        <view v-for="group in groups" :key="group.key" class="ar__group">
+          <view class="ar__group-head">
+            <text class="ar__group-title">{{ group.label }}</text>
+            <text class="ar__group-count">{{ group.items.length }} 张</text>
+          </view>
+
+          <view v-for="item in group.items" :key="item.recordId" class="ar__card">
+            <view class="ar__card-head">
+              <text class="ar__card-type">{{ formLabelOf(item.formKey) }}</text>
+              <text v-if="syncLabelOf(item)" class="ar__card-sync" :class="isSynced(item) ? '' : 'ar__card-sync--local'">{{ syncLabelOf(item) }}</text>
+            </view>
+
+            <text class="ar__card-title">{{ item.title || formLabelOf(item.formKey) }}</text>
+
+            <view v-if="item.periodText" class="ar__card-row">
+              <text class="ar__card-row-label">周期</text>
+              <text class="ar__card-row-value">{{ item.periodText }}</text>
+            </view>
+            <view v-if="item.summary" class="ar__card-row">
+              <text class="ar__card-row-label">摘要</text>
+              <text class="ar__card-row-value ar__card-row-value--muted">{{ item.summary }}</text>
+            </view>
+
+            <view v-if="historyOf(item).length" class="ar__trace">
+              <text class="ar__trace-title">最近留痕</text>
+              <text class="ar__trace-text">{{ latestTraceText(item) }}</text>
+              <view v-if="restTraceCount(item)" class="ar__trace-more" @click="toggleTrace(item.recordId)">
+                <text class="ar__trace-more-text">{{ traceOpenId === item.recordId ? '收起' : '另有 ' + restTraceCount(item) + ' 条' }}</text>
+                <text class="ar__trace-more-arrow">{{ traceOpenId === item.recordId ? '⌃' : '⌄' }}</text>
+              </view>
+            </view>
+
+            <view v-if="traceOpenId === item.recordId" class="ar__trace-list">
+              <view v-for="(trace, index) in restHistory(item)" :key="'t-' + index" class="ar__trace-row">
+                <text class="ar__trace-dot">•</text>
+                <text class="ar__trace-row-text">{{ traceFullText(trace) }}</text>
+              </view>
+            </view>
+
+            <view class="ar__card-foot">
+              <text class="ar__card-foot-text">{{ footTextOf(item) }}</text>
+              <view v-if="textOf(item)" class="ar__card-action" @click="toggleExpand(item.recordId)">
+                <text class="ar__card-action-text">{{ expandedId === item.recordId ? '收起内容' : '查看内容' }}</text>
+                <text class="ar__card-action-arrow">{{ expandedId === item.recordId ? '⌃' : '⌄' }}</text>
+              </view>
+            </view>
+
+            <text v-if="expandedId === item.recordId" class="ar__card-content">{{ textOf(item) }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import {
+    ARCHIVE_VIEW_ROLES,
+    canViewArchive,
+    listVisibleArchives,
+    countVisibleArchives,
+    buildMonthlyWeeklyDigest,
+    archiveSyncLabel,
+    isArchiveSynced
+  } from '@/utils/safety-archive'
+  import { getFormKeyLabel, UNAVAILABLE } from '@/utils/inspection-constant'
+  import { getSafetyRole } from '@/utils/safety-role'
+  import { useUserStore } from '@/store'
+
+  /** 表类型的界面文案（比筛选 tab 的短名更完整） */
+  const ARCHIVE_TAB_LABELS = {
+    daily: '日检表',
+    weekly: '周巡表',
+    monthly: '月调度表'
+  }
+
+  /** 留痕动作 → 展示名 */
+  const ARCHIVE_ACTION_NAMES = {
+    submit_archive: '提交留存',
+    archive_local: '本地保存',
+    confirm_archive: '签字确认留存',
+    archive: '留存'
+  }
+
+  const activeFormKey = ref('')
+  const list = ref([])
+  const loading = ref(true)
+  const loadError = ref(false)
+  const expandedId = ref('')
+  /** 展开全部留痕的记录 id（同一时刻只展开一张） */
+  const traceOpenId = ref('')
+  /** 各表类型条数（与首页角标同源），null = 取不到 → 显示 '--' */
+  const tabCounts = ref({})
+  /** 本月汇总是否展开。默认展开：它是填月调度表前的输入 */
+  const digestOpen = ref(true)
+
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  /** 当前身份**有权看**的表类型（唯一的数据可见性来源） */
+  const visibleTabs = computed(() => {
+    return Object.keys(ARCHIVE_VIEW_ROLES || {})
+      .filter(key => canViewArchive(key, accountRoleKey.value))
+      .map(key => ({ key, label: ARCHIVE_TAB_LABELS[key] || key }))
+  })
+
+  const tabs = computed(() => {
+    return visibleTabs.value.map(tab => {
+      const count = tabCounts.value[tab.key]
+      return Object.assign({}, tab, { countText: typeof count === 'number' ? String(count) : UNAVAILABLE })
+    })
+  })
+
+  /** 无可见表类型时的说明——按身份给出不同的话，不是一句「无权限」了事 */
+  const noArchiveTip = computed(() => {
+    const tips = {
+      network_inspector: '你提交的日检表会在这台设备上留存（提交即确认），可在此查看。',
+      safety_officer: '你汇总并提交的日检表会在提交时自动在本机留存（提交即确认），可在此查看。',
+      safety_director: '安全员提交的日检表、你自己提交的周巡表都会在这台设备上留存（提交即确认），可在此查看。',
+      first_responsible: '安全总监提交的周巡表、你自己提交的月调度表都会在这台设备上留存，可在此查看。'
+    }
+    return tips[accountRoleKey.value] || '当前身份在安全检查链路中没有需要留存的表单。'
+  })
+
+  /** 「该表暂无留存」的原因：说清这张表本该由谁、在什么时候产生 */
+  const emptyTip = computed(() => {
+    const tips = {
+      daily: '网格员 / 安全员提交日检表后自动在此留存（提交即确认，无需上级签字）。',
+      weekly: '安全总监提交周巡表后自动在此留存（提交即确认，无需上级签字）。',
+      monthly: '第一责任人填写月调度表后，点「本地保存并留痕」即可在此留存。'
+    }
+    return tips[activeFormKey.value] || '该表类型暂无留存记录。'
+  })
+
+  const showMonthlyDigest = computed(() => {
+    return activeFormKey.value === 'weekly' && canViewArchive('weekly', accountRoleKey.value)
+  })
+
+  const digest = computed(() => buildMonthlyWeeklyDigest(accountRoleKey.value))
+
+  /** 汇总卡是否出现 */
+  const showDigest = computed(() => {
+    return showMonthlyDigest.value && (digest.value.count > 0 || list.value.length > 0)
+  })
+
+  /** 明细按月分组 */
+  const groups = computed(() => {
+    const buckets = []
+    const pos = {}
+    list.value.forEach(item => {
+      const month = monthKeyOf(item)
+      const key = month || 'unknown'
+      if (pos[key] === undefined) {
+        pos[key] = buckets.length
+        buckets.push({ key, label: month ? monthLabel(month) : '归档时间未记录', items: [] })
+      }
+      buckets[pos[key]].items.push(item)
+    })
+    return buckets
+  })
+
+  // ---------------- 展示助手 ----------------
+  function historyOf(item) {
+    return item && Array.isArray(item.history) ? item.history : []
+  }
+
+  /** 最近一条留痕（常显） */
+  function latestTrace(item) {
+    const history = historyOf(item)
+    return history.length ? history[history.length - 1] : null
+  }
+
+  /** 最近一条之后的更早留痕（顺序为旧 → 新） */
+  function restHistory(item) {
+    const history = historyOf(item)
+    return history.length > 1 ? history.slice(0, history.length - 1) : []
+  }
+
+  function restTraceCount(item) {
+    return restHistory(item).length
+  }
+
+  /** 动作名：未知动作原样透出，不静默折叠成「操作」 */
+  function actionNameOf(trace) {
+    if (!trace) return ''
+    const action = trace.action ? String(trace.action) : ''
+    return ARCHIVE_ACTION_NAMES[action] || action || '留存'
+  }
+
+  function roleNameOf(roleKey) {
+    const key = roleKey ? String(roleKey) : ''
+    if (!key) return ''
+    const role = getSafetyRole(key)
+    return role && role.name ? role.name : key
+  }
+
+  /** 留痕主体：动作 + 操作人（含角色）；缺项不编造 */
+  function traceWho(trace) {
+    const name = (trace && trace.operator) || ''
+    const role = roleNameOf(trace && trace.operatorRole)
+    const parts = []
+    if (name) parts.push(name)
+    if (role) parts.push(role)
+    return parts.join(' · ')
+  }
+
+  function latestTraceText(item) {
+    const trace = latestTrace(item)
+    if (!trace) return ''
+    const who = traceWho(trace)
+    return who ? actionNameOf(trace) + ' · ' + who : actionNameOf(trace)
+  }
+
+  function traceFullText(trace) {
+    if (!trace) return ''
+    const who = traceWho(trace)
+    const time = trace.time ? '（' + shortTime(trace.time) + '）' : ''
+    return who ? actionNameOf(trace) + ' · ' + who + time : actionNameOf(trace) + time
+  }
+
+  function textOf(item) {
+    return item && item.payload && item.payload.text ? String(item.payload.text) : ''
+  }
+
+  /** 同步状态文案——唯一来源 safety-archive.js#archiveSyncLabel */
+  function syncLabelOf(item) {
+    return archiveSyncLabel(item)
+  }
+
+  function isSynced(item) {
+    return isArchiveSynced(item)
+  }
+
+  function formLabelOf(formKey) {
+    return getFormKeyLabel(formKey) || '检查表'
+  }
+
+  /** 归档时间常显一次（留痕那行不再重复同一时间） */
+  function footTextOf(item) {
+    const last = shortTime(item && item.archivedAt)
+    const first = shortTime(item && item.firstArchivedAt)
+    if (first && last && first !== last) return '归档于 ' + last + ' · 首次 ' + shortDate(first)
+    return last ? '归档于 ' + last : '归档时间未记录'
+  }
+
+  /** 'YYYY-MM-DD HH:mm:ss' → 'YYYY-MM-DD HH:mm'（非法值原样透出） */
+  function shortTime(value) {
+    const text = value === undefined || value === null ? '' : String(value).trim()
+    if (!text) return ''
+    const matched = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/)
+    if (!matched) return text
+    return matched[1] + '-' + matched[2] + '-' + matched[3] + ' ' + matched[4] + ':' + matched[5]
+  }
+
+  /** 'YYYY-MM-DD ...' → 'MM-DD' */
+  function shortDate(value) {
+    const text = value === undefined || value === null ? '' : String(value).trim()
+    const matched = text.match(/^\d{4}-(\d{2})-(\d{2})/)
+    return matched ? matched[1] + '-' + matched[2] : text
+  }
+
+  /** 归组用月份键 'YYYY-MM'；取不到返回 ''（归入「归档时间未记录」组） */
+  function monthKeyOf(item) {
+    const text = item && item.archivedAt ? String(item.archivedAt).trim() : ''
+    const matched = text.match(/^(\d{4})-(\d{2})/)
+    return matched ? matched[1] + '-' + matched[2] : ''
+  }
+
+  function monthLabel(month) {
+    const matched = String(month || '').match(/^(\d{4})-(\d{2})$/)
+    if (!matched) return String(month || '')
+    return matched[1] + ' 年 ' + Number(matched[2]) + ' 月'
+  }
+
+  // ---------------- 交互 ----------------
+  function load() {
+    loading.value = true
+    loadError.value = false
+    list.value = []
+    expandedId.value = ''
+    traceOpenId.value = ''
+
+    // 无可见表类型：这是正常的空态，不是失败
+    if (!activeFormKey.value) {
+      loading.value = false
+      return
+    }
+
+    try {
+      list.value = listVisibleArchives(activeFormKey.value, accountRoleKey.value)
+      // 各类型条数：与首页角标同源，不在这里另算
+      const counts = {}
+      visibleTabs.value.forEach(tab => {
+        counts[tab.key] = countVisibleArchives(tab.key, accountRoleKey.value)
+      })
+      tabCounts.value = counts
+    } catch (error) {
+      // ★ 失败与「真的是空」必须分开：置 loadError 而非留空列表
+      console.error('[safety/archive] 读取留存失败:', error)
+      loadError.value = true
+      tabCounts.value = {}
+    }
+    loading.value = false
+  }
+
+  function switchFormKey(key) {
+    if (!key || key === activeFormKey.value) return
+    activeFormKey.value = key
+    // 换类型 = 换数据集：两种展开态都必须归位
+    expandedId.value = ''
+    traceOpenId.value = ''
+    load()
+  }
+
+  function toggleExpand(recordId) {
+    expandedId.value = expandedId.value === recordId ? '' : recordId
+  }
+
+  function toggleTrace(recordId) {
+    traceOpenId.value = traceOpenId.value === recordId ? '' : recordId
+  }
+
+  function toggleDigest() {
+    digestOpen.value = !digestOpen.value
+  }
+
+  function copyDigest() {
+    const text = digest.value && digest.value.text
+    if (!text) {
+      uni.showToast({ title: '本月暂无可复制的汇总', icon: 'none' })
+      return
+    }
+    uni.setClipboardData({
+      data: text,
+      success: () => uni.showToast({ title: '汇总已复制', icon: 'success' }),
+      fail: () => uni.showToast({ title: '复制失败', icon: 'none' })
+    })
+  }
+
+  onLoad(() => {
+    // 默认落在第一个可见表类型：进页面就有东西看，而不是先看到「请选择」
+    const first = visibleTabs.value[0]
+    activeFormKey.value = first ? first.key : ''
+  })
+
+  onShow(() => {
+    // ★ 冷启动经推送/深链直达本页时，onLoad 阶段 store 的 roles 可能还没就绪，
+    //   visibleTabs 为空 → activeFormKey 留空 → load() 永远早退，
+    //   页面永久显示「当前身份无留存可查看」（审计 P2-9）。
+    //   这里在每次 onShow 补一次兜底推导。
+    if (!activeFormKey.value) {
+      const first = visibleTabs.value[0]
+      activeFormKey.value = first ? first.key : ''
+    }
+    load()
+  })
+
+  onPullDownRefresh(() => {
+    load()
+    uni.stopPullDownRefresh()
+  })
+</script>
+
+<style lang="scss">
+  .ar {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding-bottom: 40rpx;
+  }
+
+  .ar__segment {
+    margin: 16rpx 24rpx 0;
+    padding: 8rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .ar__segment-item {
+    flex: 1;
+    height: 72rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ar__segment-item--on {
+    background-color: #eaf1fe;
+  }
+
+  .ar__segment-label {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .ar__segment-label--on {
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .ar__segment-count {
+    margin-left: 8rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__overview {
+    margin: 16rpx 24rpx 0;
+  }
+
+  .ar__overview-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__state {
+    padding: 100rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .ar__state-title {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .ar__state-title--error {
+    color: #d93b33;
+  }
+
+  .ar__state-desc {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 38rpx;
+    text-align: center;
+  }
+
+  .ar__digest {
+    margin: 16rpx 24rpx 0;
+    padding: 20rpx 24rpx;
+    border-radius: 24rpx;
+    background-color: #eef4fe;
+  }
+
+  .ar__digest-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ar__digest-left {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ar__digest-title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .ar__digest-badge {
+    margin-left: 12rpx;
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    color: #1d6df2;
+    font-size: 20rpx;
+  }
+
+  .ar__digest-arrow {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .ar__digest-empty {
+    margin-top: 12rpx;
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .ar__digest-row {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .ar__digest-seq {
+    width: 40rpx;
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .ar__digest-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ar__digest-row-title {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .ar__digest-row-meta {
+    margin-top: 4rpx;
+    font-size: 20rpx;
+    color: #5f6b7d;
+  }
+
+  .ar__digest-btn {
+    margin-top: 16rpx;
+    height: 64rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ar__digest-btn-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .ar__list {
+    margin: 16rpx 24rpx 0;
+  }
+
+  .ar__group {
+    margin-bottom: 24rpx;
+  }
+
+  .ar__group-head {
+    padding: 8rpx 4rpx 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ar__group-title {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .ar__group-count {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__card {
+    margin-bottom: 16rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ar__card-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ar__card-type {
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    color: #5f6b7d;
+    font-size: 20rpx;
+  }
+
+  .ar__card-sync {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__card-sync--local {
+    color: #a86a1f;
+  }
+
+  .ar__card-title {
+    margin-top: 12rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .ar__card-row {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .ar__card-row-label {
+    width: 90rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__card-row-value {
+    flex: 1;
+    font-size: 22rpx;
+    color: #1f2533;
+    line-height: 34rpx;
+  }
+
+  .ar__card-row-value--muted {
+    color: #9aa3b1;
+  }
+
+  .ar__trace {
+    margin-top: 16rpx;
+    padding-top: 12rpx;
+    border-top: 1rpx solid #f2f4f7;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ar__trace-title {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__trace-text {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #1f2533;
+  }
+
+  .ar__trace-more {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ar__trace-more-text {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__trace-more-arrow {
+    margin-left: 4rpx;
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__trace-list {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ar__trace-row {
+    margin-top: 6rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .ar__trace-dot {
+    width: 20rpx;
+    font-size: 20rpx;
+    color: #c2c6cf;
+  }
+
+  .ar__trace-row-text {
+    flex: 1;
+    font-size: 20rpx;
+    color: #5f6b7d;
+    line-height: 30rpx;
+  }
+
+  .ar__card-foot {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ar__card-foot-text {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .ar__card-action {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ar__card-action-text {
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .ar__card-action-arrow {
+    margin-left: 4rpx;
+    font-size: 20rpx;
+    color: #1d6df2;
+  }
+
+  .ar__card-content {
+    margin-top: 12rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f7f9fc;
+    font-size: 22rpx;
+    color: #1f2533;
+    line-height: 34rpx;
+  }
+</style>

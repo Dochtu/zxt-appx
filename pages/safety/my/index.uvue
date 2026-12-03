@@ -1,0 +1,1065 @@
+<template>
+  <!--
+    我方记录 · 迁移自 pages/safety/my/index.vue（1,228 行）
+
+    两条数据通道（原代码的核心设计，必须保留）：
+      ① 表单负责人（安全员 / 安全总监 / 第一责任人）→ 只列**本身份**提交的检查表
+      ② 其他身份（管理员 / 未识别）→ 列「我办完并已审核通过」的任务记录
+         ★ 2026-11-17：网格员（原网核员）改为日检表负责人，已归入 ①，不再走这条通道。
+    非表单身份**完全不调用** /my 接口 —— 不给自己留「猜」的机会。
+
+    迁移点：
+    1. 选项式 → <script setup>；`this._loadSeq` 等实例私有字段 → 局部变量
+    2. TimeFilterBar → app-time-filter-bar
+    3. confirmDialog(this, ...) → confirmDialog({...})
+    4. uni-icons checkbox/circle/right → 文本符号（✓ / ○ / ›）
+    5. **导航栏「管理」按钮改为页内工具条**：
+       老实现用 uni.setTitleNViewButtonStyle 改原生导航栏按钮，那是 App-Plus 专属 API，
+       uni-app x 没有；改为页内工具栏，三端行为一致，也省掉「空文本当隐藏」的绕法。
+    6. scoped + 外置样式 → 内联平铺
+
+    保留的关键逻辑：
+    - formKey 与 submitRoleKey **恒定下发**（缺任一个后端会返回「当前账号全部表单」）
+    - filterOwnRows 前端归属校验（后端忽略参数时的最后一道闸）
+    - 失败 ≠ 空、筛选签名并发去重、勾选 prune、删除二次确认含「在途记录」风险提示
+  -->
+  <view class="my">
+    <view v-if="isFormMode && list.length" class="my__toolbar">
+      <view class="my__toolbar-btn" @click="toggleManage">
+        <text class="my__toolbar-text">{{ manageMode ? '完成' : '管理' }}</text>
+      </view>
+    </view>
+
+    <view class="my__filter">
+      <app-time-filter-bar
+        :inset-status-bar="false"
+        :start-date="filterStartDate"
+        :end-date="filterEndDate"
+        :is-all-time="isAllTime"
+        @change="handleTimeFilterChange"
+      />
+    </view>
+
+    <view v-if="loading && list.length === 0" class="my__state">
+      <text class="my__state-text">加载中...</text>
+    </view>
+
+    <!-- 失败隔离：取数失败显示「点击重试」，绝不显示「暂无记录」 -->
+    <view v-else-if="loadError" class="my__state" @click="reload">
+      <text class="my__state-text my__state-text--error">加载失败，点击重试</text>
+    </view>
+
+    <view v-else-if="list.length === 0" class="my__state">
+      <text class="my__state-title">暂无记录</text>
+      <text class="my__state-desc">{{ emptyDesc }}</text>
+    </view>
+
+    <view v-else>
+      <!-- ① 表单负责人 -->
+      <view v-if="isFormMode" class="my__list">
+        <view
+          v-for="(item, index) in list"
+          :key="rowKey(item, index)"
+          class="my__item"
+          :class="manageMode && isSelected(item) ? 'my__item--selected' : ''"
+          @click="handleCardTap(item)"
+        >
+          <view class="my__item-head">
+            <view v-if="manageMode" class="my__check" @click.stop="toggleSelect(item)">
+              <text class="my__check-text" :class="isSelected(item) ? 'my__check-text--on' : ''">{{ isSelected(item) ? '✓' : '○' }}</text>
+            </view>
+            <text class="my__item-title">{{ titleOf(item) }}</text>
+            <text class="my__item-status" :class="'my__item-status--' + statusMeta(item).tone">{{ statusMeta(item).name }}</text>
+          </view>
+
+          <view class="my__item-meta">
+            <text class="my__item-meta-main">{{ periodText(item) }}</text>
+            <text class="my__item-meta-time">{{ formatDateTime(item.submitTime) || UNAVAILABLE }}</text>
+          </view>
+
+          <view class="my__row">
+            <text class="my__row-label">提交身份</text>
+            <text class="my__row-value">{{ roleLine(item) }}</text>
+          </view>
+          <view class="my__row">
+            <text class="my__row-label">当前环节</text>
+            <text class="my__row-value">{{ stageText(item) }}</text>
+          </view>
+
+          <view v-if="item.taskId" class="my__source">
+            <text class="my__source-tag">来源任务</text>
+            <text class="my__source-text">{{ taskLine(item) }}</text>
+          </view>
+
+          <view v-if="item.rejectReason" class="my__reject">
+            <text class="my__reject-label">{{ rejectLabel(item) }}</text>
+            <text class="my__reject-text">{{ item.rejectReason }}</text>
+          </view>
+
+          <view v-if="item.summaryText" class="my__summary">
+            <text class="my__summary-text">{{ item.summaryText }}</text>
+          </view>
+
+          <view class="my__foot">
+            <text class="my__pending">{{ footText(item) }}</text>
+            <view v-if="!manageMode" class="my__actions">
+              <text class="my__action-danger" @click.stop="deleteOne(item)">删除</text>
+              <view class="my__action-main" @click.stop="openDetail(item)">
+                <text class="my__action-text">查看</text>
+                <text class="my__action-arrow">›</text>
+              </view>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <!-- ② 其他身份：已提交完成的任务记录 -->
+      <view v-else class="my__list">
+        <view v-for="(item, index) in list" :key="rowKey(item, index)" class="my__item" @click="openTask(item)">
+          <view class="my__item-head">
+            <text class="my__item-title">{{ taskTitle(item) }}</text>
+            <text class="my__item-status my__item-status--success">{{ taskStatusName(item) }}</text>
+          </view>
+
+          <view class="my__item-meta">
+            <text class="my__item-meta-main">{{ taskPlace(item) }}</text>
+            <text class="my__item-meta-time">{{ item.time || UNAVAILABLE }}</text>
+          </view>
+
+          <view class="my__row">
+            <text class="my__row-label">提交身份</text>
+            <text class="my__row-value">{{ identityLabel || UNAVAILABLE }}</text>
+          </view>
+          <view class="my__row">
+            <text class="my__row-label">发起人</text>
+            <text class="my__row-value">{{ item.discoverUserName || UNAVAILABLE }}</text>
+          </view>
+
+          <view class="my__foot">
+            <text class="my__pending"></text>
+            <view class="my__actions">
+              <view class="my__action-main">
+                <text class="my__action-text">查看</text>
+                <text class="my__action-arrow">›</text>
+              </view>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <view v-if="list.length" class="my__more" @click="loadMore">
+        <text class="my__more-text" :class="canLoadMore ? 'my__more-text--on' : ''">{{ loadMoreText }}</text>
+      </view>
+    </view>
+
+    <view v-if="isFormMode && manageMode && list.length" class="my__manage-bar">
+      <view class="my__select-all" @click="toggleSelectAll">
+        <text class="my__check-text" :class="allSelected ? 'my__check-text--on' : ''">{{ allSelected ? '✓' : '○' }}</text>
+        <text class="my__select-all-text">{{ allSelected ? '取消全选' : '全选' }}</text>
+      </view>
+      <text class="my__selected-count">已选 {{ selectedIds.length }} 条</text>
+      <view class="my__delete-all" :class="(!selectedIds.length || deleting) ? 'my__delete-all--disabled' : ''" @click="deleteSelected">
+        <text class="my__delete-all-text">{{ deleting ? '删除中...' : '删除' }}</text>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch } from 'vue'
+  import { getMyInspectionForm, removeInspectionForm } from '@/api/inspectionForm'
+  import {
+    UNAVAILABLE,
+    formatDateTime,
+    formatPeriod,
+    formatPendingHours,
+    getFormKeyLabel,
+    getFormStatusMetaOf,
+    getFormStatusName,
+    isValidFormKey,
+    needsUpperConfirm,
+    submitsAsConfirmed
+  } from '@/utils/inspection-constant'
+  import { getSafetyRole, getAccountIdentityText } from '@/utils/safety-role'
+  import { getFormByRoleKey, isFormOwnerRole } from '@/utils/safety-forms'
+  import { fetchTaskPage } from '@/utils/task-list'
+  import { cacheTaskDetail } from '@/utils/task-detail'
+  import { buildTimeFilterParams } from '@/utils/task-stats'
+  import { confirmDialog } from '@/utils/app-dialog'
+  import { useUserStore } from '@/store'
+
+  const PAGE_SIZE = 10
+  /** 非表单身份展示的任务状态：「提交完成」= 已完成（与 utils/task-list.js 同口径） */
+  const COMPLETED_TASK_STATUS = 'completed'
+
+  // ---- 筛选 ----
+  const filterStartDate = ref('')
+  const filterEndDate = ref('')
+  const isAllTime = ref(true)
+
+  // ---- 管理 ----
+  const manageMode = ref(false)
+  const selectedIds = ref([])
+  const deleting = ref(false)
+
+  // ---- 列表 ----
+  const list = ref([])
+  const total = ref(null)
+  /** 服务端返回但被身份校验丢弃的行数（用于把「共 N 条」校正成用户真正能看到的条数） */
+  const identityFiltered = ref(0)
+  const pageNum = ref(1)
+  const hasMore = ref(true)
+  const loading = ref(false)
+  const loadError = ref(false)
+  /** 请求序号：切筛选/重载后，先前那次请求回来时会被丢弃 */
+  let loadSeq = 0
+  let loadingKey = null
+
+  // ---- 身份 ----
+  const currentRoles = computed(() => {
+    try {
+      return useUserStore().roles || []
+    } catch (e) {
+      return []
+    }
+  })
+
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  const accountRoleName = computed(() => {
+    const role = getSafetyRole(accountRoleKey.value)
+    return role ? role.name : ''
+  })
+
+  const identityLabel = computed(() => getAccountIdentityText(currentRoles.value))
+
+  /** 本身份应提交的那张表（非负责人 → null） */
+  const myForm = computed(() => getFormByRoleKey(accountRoleKey.value))
+
+  /** 是否三张表的负责人身份 —— 两条数据通道的总开关 */
+  const isFormMode = computed(() => isFormOwnerRole(accountRoleKey.value) && !!myForm.value)
+
+  const emptyDesc = computed(() => {
+    // 空态必须说清「筛掉了什么」与「这个身份本该看到什么」
+    if (!isAllTime.value) {
+      return '当前筛选（时间「' + filterStartDate.value + ' 至 ' + filterEndDate.value +
+        '」）下没有' + (isFormMode.value ? '记录' : '已完成任务') + '，可切换到「全部时间」看看。'
+    }
+    if (isFormMode.value) {
+      const who = accountRoleName.value ? '「' + accountRoleName.value + '」' : ''
+      return '你以' + who + '身份提交的' + myForm.value.name + '会出现在这里，其他身份的表单不在此列。'
+    }
+    if (accountRoleName.value) {
+      return '你以「' + accountRoleName.value + '」身份完成、且已审核通过的任务会出现在这里。'
+    }
+    return '你完成、且已审核通过的任务会出现在这里。'
+  })
+
+  /** 是否已全选**当前已加载**的行（未加载的下一页不参与） */
+  const allSelected = computed(() => list.value.length > 0 && selectedIds.value.length === list.value.length)
+
+  const canLoadMore = computed(() => hasMore.value && list.value.length > 0)
+
+  const loadMoreText = computed(() => {
+    if (loading.value) return '加载中...'
+    return hasMore.value ? '点击加载更多' : '没有更多了'
+  })
+
+  // ---- 展示辅助 ----
+  function statusMeta(item) {
+    const meta = getFormStatusMetaOf(item && item.formKey, item && item.formStatus)
+    const serverName = item && item.formStatusName
+    // 提交即确认的表没有签字环节：状态名以「已确认」为唯一口径
+    if (submitsAsConfirmed(item && item.formKey)) return meta
+    // 以下分支保留给「将来若恢复某张表的确认链」时的提交人视角措辞
+    if (needsUpperConfirm(item && item.formKey)) {
+      if (meta.status === '1') return Object.assign({}, meta, { name: '待签字确认', tone: 'info' })
+      if (meta.status === '2') return Object.assign({}, meta, { name: '已签字确认', tone: 'success' })
+    }
+    // ★ 不采信后端 formStatusName：它字典里 '1' 仍是「待确认」，采信会自相矛盾
+    if (isValidFormKey(item && item.formKey)) return meta
+    return serverName ? Object.assign({}, meta, { name: String(serverName) }) : meta
+  }
+
+  function titleOf(item) {
+    const title = item && item.formTitle
+    if (title) return String(title)
+    return getFormKeyLabel(item && item.formKey) || '检查表'
+  }
+
+  function roleLine(item) {
+    const name = (item && item.submitUserName) || ''
+    const role = (item && item.submitRoleName) || ''
+    if (name && role) return name + ' · ' + role
+    return role || name || UNAVAILABLE
+  }
+
+  function taskLine(item) {
+    const title = (item && item.taskTitle) || ''
+    if (title) return String(title)
+    const id = (item && item.taskId) || ''
+    return id ? '任务 ' + id : ''
+  }
+
+  function rejectLabel(item) {
+    const name = getFormStatusName(item && item.formStatus, item && item.formStatusName)
+    return name ? name + ' · 驳回原因' : '驳回原因'
+  }
+
+  /** 当前流程环节：说清「卡在谁那里」，而不是只给一个状态名 */
+  function stageText(item) {
+    const meta = statusMeta(item)
+    const target = (item && item.targetRoleName) || ''
+    if (submitsAsConfirmed(item && item.formKey)) {
+      if (meta.status === '3') return '已退回，可修改后重新提交'
+      if (meta.status === '4') return '已归档'
+      if (meta.status === '0') return '草稿'
+      return '已提交，无需上级签字'
+    }
+    if (meta.pending) {
+      if (!needsUpperConfirm(item && item.formKey)) return '已提交'
+      return target ? '等待「' + target + '」签字确认' : '等待上级签字确认'
+    }
+    if (meta.status === '2') return needsUpperConfirm(item && item.formKey) ? '上级已签字确认' : '已提交'
+    if (meta.status === '3') return '已退回，可修改后重新提交'
+    if (meta.status === '4') return '已归档'
+    if (meta.status === '0') return '草稿'
+    return meta.name || UNAVAILABLE
+  }
+
+  function periodText(item) {
+    const period = formatPeriod(item && item.periodStart, item && item.periodEnd)
+    return period === UNAVAILABLE ? '周期未下发' : period
+  }
+
+  /** 卡片右下角一行：等待类显示等待时长，其余留空 */
+  function footText(item) {
+    const meta = statusMeta(item)
+    if (meta.pending && needsUpperConfirm(item && item.formKey)) {
+      return formatPendingHours(item && item.pendingHours)
+    }
+    return ''
+  }
+
+  function taskTitle(item) {
+    const title = item && (item.issueTitle || item.description)
+    if (title) return String(title)
+    return '任务卡片'
+  }
+
+  function taskStatusName(item) {
+    const name = item && (item.statusText || item.status)
+    return name ? String(name) : '已完成'
+  }
+
+  function taskPlace(item) {
+    const place = item && (
+      item.buildingCheckpointName ||
+      [item.buildingName || item.bcName, item.checkpointName || item.pointName].filter(Boolean).join(' ')
+    )
+    return place ? String(place) : UNAVAILABLE
+  }
+
+  // ---- 取数 ----
+  /** 筛选签名 —— 并发去重与「换数据集」判定的唯一依据 */
+  function filterSignature() {
+    return [
+      isFormMode.value ? 'form:' + myForm.value.key : 'task',
+      isAllTime.value ? '' : filterStartDate.value,
+      isAllTime.value ? '' : filterEndDate.value
+    ].join('|')
+  }
+
+  function timeFilterParams() {
+    if (isAllTime.value) return {}
+    const built = buildTimeFilterParams({
+      startDate: filterStartDate.value,
+      endDate: filterEndDate.value,
+      isAllTime: false
+    })
+    const params = {}
+    if (built.beginTime) params.beginTime = built.beginTime
+    if (built.endTime) params.endTime = built.endTime
+    return params
+  }
+
+  /**
+   * 表单行的归属校验 —— 前端的最后一道闸。
+   * 即使后端忽略了 formKey / submitRoleKey，也不会把别的身份的记录渲染出来。
+   * 行里没带这两个字段时**不拦**（字段未下发 ≠ 不是我的）。
+   */
+  function filterOwnRows(rows) {
+    const roleKey = String(accountRoleKey.value || '').trim()
+    const formKey = myForm.value ? myForm.value.key : ''
+    const kept = []
+    let dropped = 0
+    ;(Array.isArray(rows) ? rows : []).forEach(item => {
+      if (!item) return
+      const rowRole = (item.submitRoleKey === undefined || item.submitRoleKey === null)
+        ? '' : String(item.submitRoleKey).trim()
+      const rowForm = (item.formKey === undefined || item.formKey === null)
+        ? '' : String(item.formKey).trim()
+      if (rowRole && roleKey && rowRole !== roleKey) {
+        dropped += 1
+        return
+      }
+      if (rowForm && formKey && rowForm !== formKey) {
+        dropped += 1
+        return
+      }
+      kept.push(item)
+    })
+    return { rows: kept, dropped }
+  }
+
+  function fetchTaskRecords(page) {
+    return fetchTaskPage({
+      relation: 'assignee',
+      status: COMPLETED_TASK_STATUS,
+      params: timeFilterParams(),
+      pageNum: page,
+      pageSize: PAGE_SIZE,
+      startIndex: (page - 1) * PAGE_SIZE
+    }).then(res => {
+      const rows = res && Array.isArray(res.list) ? res.list : []
+      return { rows, total: res ? res.total : null, filtered: 0 }
+    })
+  }
+
+  /** 单页取数 —— 两条通道在这里分流 */
+  function fetchPage(page) {
+    if (!isFormMode.value) return fetchTaskRecords(page)
+
+    // ★ formKey 与 submitRoleKey 恒定下发：缺任一个，后端会按「当前账号全部表单」返回
+    const params = Object.assign({
+      pageNum: page,
+      pageSize: PAGE_SIZE,
+      formKey: myForm.value.key,
+      submitRoleKey: accountRoleKey.value
+    }, timeFilterParams())
+
+    return getMyInspectionForm(params, { silent: true }).then(res => {
+      const pageData = (res && typeof res === 'object') ? res : { rows: [], total: null }
+      const checked = filterOwnRows(pageData.rows)
+      return { rows: checked.rows, total: pageData.total, filtered: checked.dropped }
+    })
+  }
+
+  function resolveHasMore(rows, totalValue, page) {
+    const rowCount = Array.isArray(rows) ? rows.length : 0
+    if (rowCount === 0) return false
+    if (typeof totalValue === 'number' && Number.isFinite(totalValue)) {
+      return page * PAGE_SIZE < totalValue
+    }
+    return rowCount >= PAGE_SIZE
+  }
+
+  /** 列表行的稳定主键（表单=formId，任务=taskId/issueId） */
+  function rowKey(item, index) {
+    const id = isFormMode.value
+      ? (item && item.formId)
+      : (item && (item.taskId || item.issueId))
+    const key = (id === undefined || id === null) ? '' : String(id).trim()
+    return key ? (isFormMode.value ? 'f-' : 't-') + key : 'row-' + index
+  }
+
+  function appendUnique(existing, incoming) {
+    const seen = {}
+    const result = []
+    existing.concat(incoming).forEach((item, index) => {
+      const key = rowKey(item, index)
+      if (seen[key]) return
+      seen[key] = true
+      result.push(item)
+    })
+    return result
+  }
+
+  /** 整体重载第 1 页。永不 reject（失败只置 loadError） */
+  function reload() {
+    const key = filterSignature()
+    // ★ 同一筛选下若有请求在途，旧实现直接 return：下拉刷新/返回刷新会被静默吞掉（审计 P2-7）。
+    //   改为作废在途请求后重发，保证用户主动刷新一定生效。
+    if (loadingKey === key && loading.value) {
+      loadSeq += 1
+      loading.value = false
+    }
+
+    loadingKey = key
+    pageNum.value = 1
+    hasMore.value = true
+    loadError.value = false
+
+    const seq = ++loadSeq
+    loading.value = true
+
+    return fetchPage(1).then(res => {
+      if (seq !== loadSeq) return
+      list.value = res.rows
+      total.value = res.total
+      identityFiltered.value = res.filtered || 0
+      hasMore.value = resolveHasMore(res.rows, res.total, 1)
+      pruneSelection()
+    }).catch(error => {
+      if (seq !== loadSeq) return
+      console.error('[safety/my] 我的记录取数失败:', error)
+      // ★ 失败 ≠ 空：清空但不显示「暂无」，改为错误态供重试
+      list.value = []
+      total.value = null
+      hasMore.value = false
+      loadError.value = true
+      resetSelection()
+    }).then(() => {
+      if (seq === loadSeq) {
+        loading.value = false
+        loadingKey = null
+      }
+    })
+  }
+
+  function loadMore() {
+    if (loading.value || !hasMore.value) return
+    const seq = loadSeq
+    const next = pageNum.value + 1
+    loading.value = true
+
+    return fetchPage(next).then(res => {
+      if (seq !== loadSeq) return
+      pageNum.value = next
+      total.value = res.total
+      identityFiltered.value += (res.filtered || 0)
+      list.value = appendUnique(list.value, res.rows)
+      hasMore.value = resolveHasMore(res.rows, res.total, next)
+    }).catch(error => {
+      if (seq !== loadSeq) return
+      console.error('[safety/my] 加载更多失败:', error)
+      // 加载更多失败：保留已有列表与 hasMore，用户可再次点击重试
+    }).then(() => {
+      if (seq === loadSeq) loading.value = false
+    })
+  }
+
+  function handleTimeFilterChange(payload) {
+    const data = payload || {}
+    const all = data.isAllTime !== false
+    filterStartDate.value = all ? '' : (data.startDate || '')
+    filterEndDate.value = all ? '' : (data.endDate || '')
+    isAllTime.value = all
+    resetSelection()
+    return reload()
+  }
+
+  // ---- 打开 ----
+  function openDetail(item) {
+    const formId = item && item.formId
+    if (!formId) {
+      uni.showToast({ title: '表单ID缺失，无法打开', icon: 'none' })
+      return
+    }
+    uni.navigateTo({ url: '/pages/safety/formDetail/index?formId=' + encodeURIComponent(formId) })
+  }
+
+  function openTask(item) {
+    const taskId = item && (item.taskId || item.issueId)
+    if (!taskId) {
+      uni.showToast({ title: '任务ID缺失，无法打开', icon: 'none' })
+      return
+    }
+    cacheTaskDetail(item)
+    uni.navigateTo({ url: '/pages/taskView/index?taskId=' + encodeURIComponent(taskId) })
+  }
+
+  // ---- 管理模式 ----
+  /** 统一切成字符串：后端可能下发数字或字符串，混用会让 indexOf 静默判不中 */
+  function formIdOf(item) {
+    const id = item && item.formId
+    return (id === undefined || id === null) ? '' : String(id)
+  }
+
+  function handleCardTap(item) {
+    if (!manageMode.value) {
+      openDetail(item)
+      return
+    }
+    toggleSelect(item)
+  }
+
+  function toggleManage() {
+    if (!isFormMode.value || !list.value.length) return
+    manageMode.value = !manageMode.value
+    if (!manageMode.value) selectedIds.value = []
+  }
+
+  /** 退出管理模式并清空勾选 */
+  function resetSelection() {
+    manageMode.value = false
+    selectedIds.value = []
+  }
+
+  /** 勾选收敛：只保留当前列表里仍存在的 id */
+  function pruneSelection() {
+    if (!isFormMode.value) return
+    if (!list.value.length) {
+      resetSelection()
+      return
+    }
+    const ids = list.value.map(item => formIdOf(item)).filter(Boolean)
+    selectedIds.value = selectedIds.value.filter(id => ids.indexOf(id) !== -1)
+  }
+
+  function isSelected(item) {
+    const id = formIdOf(item)
+    return !!id && selectedIds.value.indexOf(id) !== -1
+  }
+
+  function toggleSelect(item) {
+    const id = formIdOf(item)
+    if (!id) {
+      uni.showToast({ title: '表单ID缺失，无法选择', icon: 'none' })
+      return
+    }
+    const index = selectedIds.value.indexOf(id)
+    selectedIds.value = index === -1
+      ? selectedIds.value.concat(id)
+      : selectedIds.value.filter(current => current !== id)
+  }
+
+  /** 全选 / 取消全选：范围仅限已加载的行 */
+  function toggleSelectAll() {
+    selectedIds.value = allSelected.value
+      ? []
+      : list.value.map(item => formIdOf(item)).filter(Boolean)
+  }
+
+  function removeConfirmText(items, count) {
+    const target = (count === 1 && items.length === 1)
+      ? '「' + titleOf(items[0]) + '」'
+      : '选中的 ' + count + ' 条记录'
+    const inFlow = items.filter(item => statusMeta(item).status !== '0').length
+    const risk = inFlow > 0
+      ? '其中 ' + inFlow + ' 条已提交或处于流转中，删除后表格内容与流转痕迹将一并移除，且不可恢复。'
+      : '删除后不可恢复。'
+    return '确定删除' + target + '吗？' + risk
+  }
+
+  /** 确认 → 删除。单条/批量两个入口共用，保证确认机制不可能被绕过 */
+  function confirmThenRemove(ids, items) {
+    if (deleting.value) return Promise.resolve(false)
+    return confirmDialog({
+      title: '删除确认',
+      content: removeConfirmText(items, ids.length),
+      tone: 'danger',
+      confirmText: '删除',
+      cancelText: '取消'
+    }).then(confirmed => {
+      if (!confirmed) return false
+      return removeRecords(ids)
+    })
+  }
+
+  function removeRecords(ids) {
+    if (!ids.length) return Promise.resolve(false)
+    deleting.value = true
+    // silent：批量时只提示一次（逐条弹错会给用户「删了很多次」的错觉）
+    return removeInspectionForm(ids, { silent: true }).then(() => {
+      uni.showToast({ title: ids.length > 1 ? '已删除 ' + ids.length + ' 条' : '已删除', icon: 'success' })
+      resetSelection()
+      return reload().then(() => true)
+    }).catch(error => {
+      console.error('[safety/my] 删除记录失败:', error)
+      // 404 = 服务端还没部署删除接口，直接抛「服务请求异常(404)」等于让用户去找一个不存在的入口
+      const notDeployed = error && error.statusCode === 404
+      uni.showToast({
+        title: notDeployed ? '删除功能暂未开放，请联系管理员' : ((error && error.message) || '删除失败，请重试'),
+        icon: 'none',
+        duration: 2500
+      })
+      return false
+    }).then(result => {
+      deleting.value = false
+      return result
+    })
+  }
+
+  function deleteOne(item) {
+    const id = formIdOf(item)
+    if (!id) {
+      uni.showToast({ title: '表单ID缺失，无法删除', icon: 'none' })
+      return Promise.resolve(false)
+    }
+    return confirmThenRemove([id], [item])
+  }
+
+  function deleteSelected() {
+    if (deleting.value) return Promise.resolve(false)
+    if (!selectedIds.value.length) {
+      uni.showToast({ title: '请先选择要删除的记录', icon: 'none' })
+      return Promise.resolve(false)
+    }
+    const ids = selectedIds.value.slice()
+    const items = list.value.filter(item => ids.indexOf(formIdOf(item)) !== -1)
+    return confirmThenRemove(ids, items)
+  }
+
+  /**
+   * 身份变化（后端改角色 / 重新登录）→ 清空旧数据集后重取。
+   * 不清空会出现「上一条身份的表单留在列表里，只是标签变了」的串数据。
+   */
+  watch(accountRoleKey, (value, oldValue) => {
+    if (value === oldValue) return
+    resetSelection()
+    list.value = []
+    total.value = null
+    identityFiltered.value = 0
+    pageNum.value = 1
+    hasMore.value = true
+    reload()
+  })
+
+  // 用 onShow 而不是 onLoad：从详情页返回要反映最新状态；身份变化后取数通道可能已变
+  onShow(() => {
+    reload()
+  })
+
+  onPullDownRefresh(() => {
+    reload().then(() => uni.stopPullDownRefresh())
+  })
+</script>
+
+<style lang="scss">
+  .my {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding-bottom: 40rpx;
+  }
+
+  .my__toolbar {
+    padding: 16rpx 24rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+
+  .my__toolbar-btn {
+    padding: 10rpx 24rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+  }
+
+  .my__toolbar-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .my__filter {
+    padding: 16rpx 24rpx;
+  }
+
+  .my__state {
+    padding: 100rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .my__state-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .my__state-text--error {
+    color: #d93b33;
+  }
+
+  .my__state-title {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .my__state-desc {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 38rpx;
+    text-align: center;
+  }
+
+  .my__list {
+    padding: 0 24rpx;
+  }
+
+  .my__item {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .my__item--selected {
+    border: 2rpx solid #1d6df2;
+  }
+
+  .my__item-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .my__check {
+    margin-right: 12rpx;
+    width: 40rpx;
+    height: 40rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .my__check-text {
+    font-size: 28rpx;
+    color: #c2c6cf;
+  }
+
+  .my__check-text--on {
+    color: #1d6df2;
+  }
+
+  .my__item-title {
+    flex: 1;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    max-width: 380rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .my__item-status {
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+    color: #5f6b7d;
+    font-size: 22rpx;
+  }
+
+  .my__item-status--success {
+    background-color: #eaf7ee;
+    color: #41c76d;
+  }
+
+  .my__item-status--info {
+    background-color: #eaf1fe;
+    color: #1d6df2;
+  }
+
+  .my__item-status--warn {
+    background-color: #fdf0e8;
+    color: #f2762c;
+  }
+
+  .my__item-meta {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .my__item-meta-main {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .my__item-meta-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .my__row {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .my__row-label {
+    width: 150rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .my__row-value {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1f2533;
+    line-height: 36rpx;
+  }
+
+  .my__source {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .my__source-tag {
+    padding: 2rpx 10rpx;
+    margin-right: 10rpx;
+    border-radius: 8rpx;
+    background-color: #f2f4f7;
+    color: #9aa3b1;
+    font-size: 20rpx;
+  }
+
+  .my__source-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .my__reject {
+    margin-top: 12rpx;
+    padding: 12rpx 16rpx;
+    border-radius: 16rpx;
+    background-color: #fdeceb;
+  }
+
+  .my__reject-label {
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .my__reject-text {
+    margin-top: 6rpx;
+    font-size: 24rpx;
+    color: #d93b33;
+    line-height: 36rpx;
+  }
+
+  .my__summary {
+    margin-top: 12rpx;
+  }
+
+  .my__summary-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+  }
+
+  .my__foot {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .my__pending {
+    font-size: 22rpx;
+    color: #f2762c;
+  }
+
+  .my__actions {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .my__action-danger {
+    margin-right: 28rpx;
+    font-size: 24rpx;
+    color: #d93b33;
+  }
+
+  .my__action-main {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .my__action-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .my__action-arrow {
+    margin-left: 4rpx;
+    font-size: 28rpx;
+    color: #1d6df2;
+  }
+
+  .my__more {
+    padding: 24rpx 0 40rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .my__more-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .my__more-text--on {
+    color: #1d6df2;
+  }
+
+  .my__manage-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 16rpx 24rpx 32rpx;
+    background-color: #ffffff;
+    box-shadow: 0 -6rpx 24rpx rgba(34, 44, 70, 0.06);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .my__select-all {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .my__select-all-text {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .my__selected-count {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .my__delete-all {
+    padding: 14rpx 36rpx;
+    border-radius: 999rpx;
+    background-color: #d93b33;
+  }
+
+  .my__delete-all--disabled {
+    opacity: 0.5;
+  }
+
+  .my__delete-all-text {
+    font-size: 24rpx;
+    color: #ffffff;
+  }
+</style>

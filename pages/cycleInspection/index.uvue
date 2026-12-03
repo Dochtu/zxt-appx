@@ -1,0 +1,694 @@
+<template>
+  <!--
+    周期巡检 · 迁移自 pages/cycleInspection/index.vue（932 行）
+      + 外置样式 static/scss/cycleInspection.scss（634 行）
+    入口：任务中心「待巡检」卡片 → utils/point-stats.js#openCycleInspection（?cycle=xxx）
+
+    迁移点：
+    1. 选项式 → <script setup>；`uni-swipe-action` / `uni-swipe-action-item` → `app-swipe-cell`
+       （uni-ui 没有 x 版；app-swipe-cell 用 touch 事件重做，右滑或点内容区收回）
+    2. **「新增待巡任务」整块不迁**：老文件里 FAB 与表单弹层的条件都是 `v-if="false"`
+       （产品侧已停用，注释写着"随发布入口一并隐藏"）。也就是说那 ~180 行模板与
+       ~250 行脚本（form / fieldSpec / validatePointTaskForm / submitTaskForm / confirmDuplicateOnServer）
+       都是不可达代码。按"未使用的不迁"处理，省下的不只是行数 —— 它同时消除了
+       表单校验、检查点候选池、责任人候选三套状态。若日后要恢复，从老文件对应段落取回即可，
+       utils/point-task-form.js 与 utils/point-task-remove.js 里的契约工具是完好的。
+    3. **按 key 索引的状态容器改成按序号的数组**：
+       老实现用 `pointData[activeCycle]` / `cycleLoaded[key]` / `cycleCounts[key]` /
+       `counts[key]` / `statusCounts[activeCycle][sub.key]` —— 全是动态字符串键索引。
+       蒸汽模式的脚本是 UTS（类型化），动态键索引容易卡编译。CYCLE_OPTIONS 的顺序恰好是
+       日/周/月/季（level 1..4），于是改成 4 元素数组 + 下标访问，一个动态键都不留。
+    4. ucss 限制：`gap`（6 处）→ 子元素 margin；伪元素 `::after`（一级标签下划线）→ 真元素；
+       `text-align: center` 的空态 → flex 居中
+  -->
+  <view class="cycle-page">
+    <!-- 一级标签：日检 / 周检 / 月检 / 季检 -->
+    <view class="primary-tabs">
+      <view
+        v-for="(tab, tabIndex) in cycleTabs"
+        :key="tab.key"
+        class="primary-tab-item"
+        :class="tabIndex === activeIndex ? 'primary-tab-item--active' : ''"
+        @click="switchCycle(tabIndex)"
+      >
+        <text class="primary-tab-text" :class="tabIndex === activeIndex ? 'primary-tab-text--active' : ''">{{ tab.name }}</text>
+        <!-- null = 该周期还没拉过/探针失败 → 显示 --，不要用 0 冒充「本周期没有待巡」 -->
+        <text class="primary-count">{{ counts[tabIndex] === null || counts[tabIndex] === undefined ? '--' : counts[tabIndex] }}</text>
+        <!-- 选中下划线：原来是 ::after 伪元素，App 端不支持 -->
+        <view v-if="tabIndex === activeIndex" class="primary-tab-underline"></view>
+      </view>
+    </view>
+
+    <!-- 二级标签：待巡 / 已完成 -->
+    <view class="secondary-tabs">
+      <view
+        v-for="(sub, subIndex) in subTabs"
+        :key="sub.key"
+        class="secondary-tab-item"
+        :class="{ 'secondary-tab-item--gap': subIndex > 0, 'secondary-tab-item--active': activeStatus === sub.key }"
+        @click="switchStatus(sub.key)"
+      >
+        <text class="secondary-tab-text" :class="activeStatus === sub.key ? 'secondary-tab-text--active' : ''">{{ sub.name }}</text>
+        <text
+          class="status-count"
+          :class="activeStatus === sub.key ? 'status-count--on-active' : ''"
+        >{{ statusCountOf(sub.key) }}</text>
+      </view>
+    </view>
+
+    <!-- 任务列表 -->
+    <scroll-view class="task-container" direction="vertical">
+      <view v-if="showLoadingPlaceholder" class="task-loading">
+        <text class="task-loading__text">正在加载…</text>
+      </view>
+
+      <!-- 左滑可发现性提示。
+           左滑是隐藏交互，且本项目此前没有任何页面用过滑动操作，属零认知成本地引入新交互；
+           没有这行说明，功能对一线用户等于不存在。同时它顺带回答了「删了会影响什么」。 -->
+      <view v-if="swipeHintVisible" class="swipe-hint">
+        <app-icon name="info" :size="28" color="#9aa3b1" />
+        <text class="swipe-hint__text">{{ removeHint }}</text>
+      </view>
+
+      <view v-if="filteredList.length" class="task-list">
+        <view v-for="item in filteredList" :key="item.id" class="task-swipe">
+          <app-swipe-cell
+            :action-width="200"
+            :disabled="!canRemove(item)"
+            :action-text="canRemove(item) ? '删除' : ''"
+            @open="onSwipeOpen(item)"
+            @close="onSwipeClose(item)"
+            @action="removeTask(item)"
+          >
+            <view class="task-card" @click="goTaskDetail(item)">
+              <view class="task-card-top">
+                <view class="task-type-tag" :class="item.status === 'pending' ? 'tag-pending-' + activeCycleKey : 'tag-done'">
+                  <text class="task-type-tag-text" :class="item.status === 'pending' ? 'task-type-tag-text--pending' : 'task-type-tag-text--done'">{{ item.status === 'pending' ? '待巡' : '已完成' }}</text>
+                </view>
+                <text v-if="removingId === item.id" class="task-card-removing">删除中...</text>
+              </view>
+              <text class="task-name">检查点名称：{{ item.name }}</text>
+              <view class="task-card-bottom">
+                <text class="task-purpose">房间用途：{{ item.purpose }}</text>
+                <text class="task-dept-label">{{ item.deptName }}</text>
+              </view>
+            </view>
+          </app-swipe-cell>
+        </view>
+      </view>
+
+      <!-- ★ 空态必须等加载结束再展示，否则「还没查到」会被说成「确实没有」 -->
+      <view v-if="!filteredList.length && !showLoadingPlaceholder" class="task-empty">
+        <text class="task-empty-text">暂无{{ currentStatusName }}任务</text>
+      </view>
+    </scroll-view>
+
+    <!-- 统一弹窗宿主：删除待巡任务的二次确认走它（危险动作 → 红色确定键） -->
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getLedgerPointList, removePointTask } from '@/api/ledger'
+  import { CYCLE_OPTIONS } from '@/utils/point-task-form'
+  import {
+    POINT_TASK_REMOVE_HINT,
+    POINT_TASK_REMOVE_SUCCESS_HINT,
+    buildRemoveConfirm,
+    buildRemovePayload,
+    canRemoveItem,
+    removeItemFromList
+  } from '@/utils/point-task-remove'
+  // 复用统一数据层的列表解包 —— 本页原先自己写了一份 `res?.data || res?.rows || []`，
+  // 在「二次包裹」响应形态下会取出对象而非数组，导致首屏条数不显示
+  import { normalizePointList } from '@/utils/point-stats'
+  import { confirmDialog } from '@/utils/app-dialog'
+
+  const subTabs = [
+    { key: 'pending', name: '待巡' },
+    { key: 'done', name: '已完成' }
+  ]
+
+  /** 周期标签直接引用 utils/point-task-form.js 的 CYCLE_OPTIONS：页面与契约共用同一份定义 */
+  const cycleTabs = CYCLE_OPTIONS
+
+  /** 当前一级标签下标（0..3，与 level 1..4 一一对应） */
+  const activeIndex = ref(0)
+  const activeStatus = ref('pending')
+
+  /** 各周期各状态数据缓存：4 个桶，下标即周期序号 */
+  const buckets = ref([
+    { pending: [], done: [] },
+    { pending: [], done: [] },
+    { pending: [], done: [] },
+    { pending: [], done: [] }
+  ])
+  const loading = ref(false)
+  /** 取数请求序号：只有「最后一次发起」的那个请求才允许写回 buckets / 复位 loading */
+  let pointRequestKey = 0
+  /** 已真正拉取过的周期（未拉过的周期不能用空数组当"0 项"） */
+  const loaded = ref([false, false, false, false])
+  /** 未拉取周期的「待巡」条数探针（只取条数，不落列表）。null = 取数失败 */
+  const probes = ref([null, null, null, null])
+
+  /** 当前滑开的卡片 id（'' = 全部收起） */
+  const swipeOpenKey = ref('')
+  /** 正在删除的列表项 id（'' = 空闲） */
+  const removingId = ref('')
+
+  function bucketOf(index) {
+    return buckets.value[index] || { pending: [], done: [] }
+  }
+
+  function listOf(index, status) {
+    const bucket = buckets.value[index]
+    if (!bucket) return []
+    return status === 'pending' ? bucket.pending : bucket.done
+  }
+
+  function countOf(bucket, status) {
+    if (!bucket) return 0
+    const list = status === 'pending' ? bucket.pending : bucket.done
+    return Array.isArray(list) ? list.length : 0
+  }
+
+  const activeCycleKey = computed(() => {
+    const tab = cycleTabs[activeIndex.value]
+    return tab ? tab.key : ''
+  })
+
+  /**
+   * 四个一级标签的「待巡」角标。
+   * ★ 只对「真正拉过的周期」用本地长度：buckets 四个周期都预置了空数组，
+   *   直接读长度会把没点开过的周期显示成 0 项，与巡检概览的「共 N 项待巡」直接矛盾。
+   *   没拉过的周期用轻量探针（只取条数）的值；探针也没回来时是 null → 模板显示 --。
+   */
+  const counts = computed(() => {
+    const out = []
+    for (let i = 0; i < 4; i++) {
+      if (loaded.value[i]) {
+        out.push(countOf(buckets.value[i], 'pending'))
+      } else {
+        const probed = probes.value[i]
+        out.push(typeof probed === 'number' && Number.isFinite(probed) ? probed : null)
+      }
+    }
+    return out
+  })
+
+  const filteredList = computed(() => listOf(activeIndex.value, activeStatus.value))
+
+  const currentStatusName = computed(() => {
+    const tab = subTabs.find(t => t.key === activeStatus.value)
+    return tab ? tab.name : ''
+  })
+
+  /** 是否展示「正在加载…」占位 */
+  const showLoadingPlaceholder = computed(() => loading.value && !filteredList.value.length)
+
+  /** 滑动提示条：只在待巡栏且确有内容时出现（空列表已有空态文案，无需再提示左滑） */
+  const swipeHintVisible = computed(
+    () => activeStatus.value === 'pending' && filteredList.value.length > 0
+  )
+
+  const removeHint = computed(() => POINT_TASK_REMOVE_HINT)
+
+  /** 某个二级标签的条数（模板里按 sub.key 取，避免动态键索引） */
+  function statusCountOf(status) {
+    return countOf(bucketOf(activeIndex.value), status)
+  }
+
+  function canRemove(item) {
+    return canRemoveItem(item, activeStatus.value)
+  }
+
+  /** 把一个原始列表项归一成页面用的形状；原始字段全部保留（备份链路要用） */
+  function mapPointItem(raw, status, prefix, index) {
+    const item = {}
+    if (raw && typeof raw === 'object') {
+      Object.keys(raw).forEach(k => {
+        item[k] = raw[k]
+      })
+    }
+    item.id = raw && (raw.checkpointId || raw.id) ? raw.checkpointId || raw.id : prefix + '_' + index
+    item.name = (raw && (raw.pointName || raw.point_name)) || ''
+    item.purpose = (raw && (raw.pointDes || raw.point_des)) || ''
+    item.deptName = (raw && (raw.deptName || raw.dept_name)) || ''
+    item.status = status
+    return item
+  }
+
+  onLoad(options => {
+    const cycle = String((options && options.cycle) || '')
+    const index = CYCLE_OPTIONS.findIndex(item => item.key === cycle)
+    if (index >= 0) activeIndex.value = index
+  })
+
+  onShow(() => {
+    fetchPointList()
+    // 其余周期的待巡条数：只为了四个标签角标不互相打架（详见 counts）
+    loadCycleCounts()
+  })
+
+  async function fetchPointList() {
+    const index = activeIndex.value
+    const tab = cycleTabs[index]
+    if (!tab) return
+    const level = tab.level
+    pointRequestKey = pointRequestKey + 1
+    const requestKey = pointRequestKey
+    loading.value = true
+    try {
+      const results = await Promise.all([
+        getLedgerPointList(level, false),
+        getLedgerPointList(level, true)
+      ])
+      if (requestKey !== pointRequestKey) return
+
+      const pendingList = normalizePointList(results[0]).map((item, i) => mapPointItem(item, 'pending', 'p', i))
+      const doneList = normalizePointList(results[1]).map((item, i) => mapPointItem(item, 'done', 'd', i))
+
+      buckets.value[index] = { pending: pendingList, done: doneList }
+      const nextLoaded = loaded.value.slice()
+      nextLoaded[index] = true
+      loaded.value = nextLoaded
+      // 列表被整体替换后，原先滑开的卡片可能已不存在；不清掉会留下一个
+      // 「swipeOpenKey 指向已消失项」的孤儿状态，表现为某张新卡片莫名是滑开的。
+      swipeOpenKey.value = ''
+    } catch (e) {
+      if (requestKey !== pointRequestKey) return
+      console.error('获取周期巡检列表失败', e)
+    } finally {
+      if (requestKey === pointRequestKey) loading.value = false
+    }
+  }
+
+  /**
+   * 未打开过的周期：只探「待巡」条数，供一级标签角标使用。
+   * 与列表同一个接口、同一个 level，成本每周期 1 个请求（列表本身是 2 个）。
+   * 失败置 null（标签显示 --），不拿 0 冒充「本周期没有待巡」。
+   */
+  async function loadCycleCounts() {
+    const targets = []
+    for (let i = 0; i < cycleTabs.length; i++) {
+      if (!loaded.value[i]) targets.push(i)
+    }
+    if (!targets.length) return
+
+    await Promise.all(
+      targets.map(async index => {
+        const level = cycleTabs[index].level
+        if (level === undefined || level === null) return
+        let count
+        try {
+          const res = await getLedgerPointList(level, false, { silent: true })
+          count = normalizePointList(res).length
+        } catch (e) {
+          count = null
+        }
+        // ★ 只写自己这一格，**不能**在 await 前 `slice()` 一份快照再整体回写（审计 P1-4）：
+        //   Promise.all 里各任务在同一同步起点拿到同一份 [null,null,...] 快照，
+        //   最后完成者会用旧快照覆盖别人已经写好的结果 → 除最后一个周期外全显示 `--`。
+        //   这里在完成时刻基于**最新**数组做不可变替换，天然合并、无覆盖。
+        probes.value = probes.value.map((v, i) => (i === index ? count : v))
+      })
+    )
+  }
+
+  function switchCycle(index) {
+    activeIndex.value = index
+    activeStatus.value = 'pending'
+    // 切周期后列表整体换掉，原先滑开的卡片已不在视野里，窗口状态必须一并清掉
+    swipeOpenKey.value = ''
+    fetchPointList()
+  }
+
+  function switchStatus(key) {
+    activeStatus.value = key
+    // 同 switchCycle：两个栏目的列表内容不同，不能把上一栏的滑动状态带过来
+    swipeOpenKey.value = ''
+  }
+
+  function goTaskDetail(item) {
+    // 已完成项不跳转
+    if (item.status === 'done') return
+    // ★ 有卡片处于「已滑开」状态时，这一次点击只用于收起滑动面板。
+    //   否则用户想收起面板却直接跳进了详情页；返回后滑动仍是打开的，来回很别扭。
+    if (swipeOpenKey.value) {
+      swipeOpenKey.value = ''
+      return
+    }
+    // 作为「带检查点进入发布页」的一次性载荷（publishtask 的 consumeStartupPayload 消费）
+    const checkpointData = {}
+    Object.keys(item).forEach(k => {
+      if (k === 'status') return
+      checkpointData[k] = item[k]
+    })
+    checkpointData.checkpointId = item.checkpointId || item.id
+    uni.setStorageSync('publish_task_startup_scan_result', JSON.stringify(checkpointData))
+    uni.navigateTo({ url: '/pages/work/publishtask/publishtask' })
+  }
+
+  // ---- 左滑删除 ----
+  function onSwipeOpen(item) {
+    swipeOpenKey.value = item && item.id ? item.id : ''
+  }
+
+  function onSwipeClose(item) {
+    // 只有当前这张卡是自己滑开的那一张时才清，避免关掉别的卡把状态误清
+    if (!item || swipeOpenKey.value === item.id) swipeOpenKey.value = ''
+  }
+
+  /** 删除一条待巡任务。 */
+  async function removeTask(item) {
+    // 防重复：删除在途时忽略后续动作（removingId 同时用于禁用滑动）
+    if (removingId.value) return
+    // 可删性复核。不只靠 UI 上的隐藏 —— 它只管得住手势，管不住
+    // 「列表项在别处已完成、本地列表还是旧数据」这种情况。
+    if (!canRemoveItem(item, activeStatus.value)) {
+      swipeOpenKey.value = ''
+      return
+    }
+
+    // ★ 起手就把 index / level 固化为局部量，与 fetchPointList 同一个理由：
+    //   若在 await 之后再读 activeIndex，拿到的可能是用户已切过去的新周期，
+    //   于是把删除结果写进了错误的周期槽位。
+    const index = activeIndex.value
+    const tab = cycleTabs[index]
+    const level = tab ? tab.level : 0
+    const payload = buildRemovePayload(item, level)
+    if (!payload) {
+      // 走到这里说明列表项没有可用的检查点主键（见 utils/point-task-remove.js#itemKeyOf）
+      uni.showToast({ title: '该任务缺少检查点信息，无法删除', icon: 'none' })
+      swipeOpenKey.value = ''
+      return
+    }
+
+    const confirmed = await confirmDialog(buildRemoveConfirm(item))
+    if (!confirmed) {
+      // 取消：只收起滑动面板，不发请求、不动列表
+      swipeOpenKey.value = ''
+      return
+    }
+
+    removingId.value = item.id
+    try {
+      await removePointTask(payload)
+      uni.showToast({ title: POINT_TASK_REMOVE_SUCCESS_HINT, icon: 'success' })
+      // 成功后本地摘除，不重新拉整页：拉取期间列表会先空再回来（闪一下），
+      // 而删除结果是确定的（该检查点本周期不再属于我的待巡），不存在与服务端的分歧。
+      const bucket = buckets.value[index]
+      if (bucket) {
+        bucket.pending = removeItemFromList(bucket.pending, item)
+        // 触发一次整体替换，保证列表重算
+        buckets.value = buckets.value.slice()
+      }
+      swipeOpenKey.value = ''
+    } catch (error) {
+      // 失败提示已由 utils/request.js 统一弹出（本接口非 silent），此处不重复 toast。
+      // ★ 关键：**不做任何本地改动** —— 请求没成功，任务就还在，列表必须如实反映。
+      console.error('[CycleInspection] 删除待巡任务失败:', error)
+    } finally {
+      removingId.value = ''
+    }
+  }
+</script>
+
+<style lang="scss">
+  /* min-height 不接受 vh；flex:1 撑满页面（下游 .task-container 的 flex:1 才有确定高度可算） */
+  .cycle-page {
+    flex: 1;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ===== 一级标签栏 ===== */
+  .primary-tabs {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 84rpx;
+    background-color: #ffffff;
+    border-bottom: 1rpx solid #edf1f7;
+  }
+
+  /* gap: 8rpx 不支持 → 计数徽标自带左边距 */
+  .primary-tab-item {
+    flex: 1;
+    height: 84rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+
+  .primary-tab-text {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 600;
+  }
+
+  .primary-tab-text--active {
+    color: #1d6df2;
+  }
+
+  /* 选中下划线：原来是 ::after（App 端不支持伪元素），改成真元素 + 居中 */
+  .primary-tab-underline {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    width: 96rpx;
+    height: 6rpx;
+    margin-left: -48rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+  }
+
+  .primary-count {
+    margin-left: 8rpx;
+    min-width: 30rpx;
+    height: 30rpx;
+    padding: 0 8rpx;
+    border-radius: 999rpx;
+    background-color: #2f80d8;
+    color: #ffffff;
+    font-size: 20rpx;
+    line-height: 30rpx;
+    text-align: center;
+  }
+
+  /* ===== 二级标签栏 ===== */
+  .secondary-tabs {
+    display: flex;
+    flex-direction: row;
+    padding: 32rpx 24rpx;
+    border-bottom: 1rpx solid #edf1f7;
+    background-color: #ffffff;
+  }
+
+  .secondary-tab-item {
+    flex: 1;
+    min-width: 0rpx;
+    height: 62rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border: 1rpx solid #e5eaf3;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+  }
+
+  /* gap: 18rpx 不支持 → 第二个标签自带左边距 */
+  .secondary-tab-item--gap {
+    margin-left: 18rpx;
+  }
+
+  .secondary-tab-item--active {
+    border: 1rpx solid #1d6df2;
+    background-color: #1d6df2;
+    box-shadow: 0 8rpx 18rpx rgba(31, 111, 234, 0.18);
+  }
+
+  .secondary-tab-text {
+    color: #1f2533;
+    font-size: 28rpx;
+  }
+
+  .secondary-tab-text--active {
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .status-count {
+    margin-left: 8rpx;
+    min-width: 30rpx;
+    height: 30rpx;
+    padding: 0 8rpx;
+    border-radius: 999rpx;
+    color: #ffffff;
+    background-color: #1d6df2;
+    font-size: 20rpx;
+    line-height: 30rpx;
+    text-align: center;
+    flex-shrink: 0;
+  }
+
+  /* 原来是 `.secondary-tab-item.active .status-count.normal`（后代选择器），平铺成自己的类 */
+  .status-count--on-active {
+    color: #1d6df2;
+    background-color: #ffffff;
+  }
+
+  /* ===== 任务列表 ===== */
+  .task-container {
+    flex: 1;
+    padding: 24rpx;
+    background-color: #f5f6fa;
+  }
+
+  /* 左滑可发现性提示条（放在滚动容器内，会随列表滚走：一次性引导，不需要常驻占位） */
+  .swipe-hint {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 24rpx;
+    padding: 16rpx 22rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+  }
+
+  .swipe-hint__text {
+    flex: 1;
+    min-width: 0rpx;
+    margin-left: 8rpx;
+    color: #9aa3b1;
+    font-size: 22rpx;
+    line-height: 32rpx;
+  }
+
+  /* gap: 20rpx → 每张卡片自带下边距 */
+  .task-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .task-swipe {
+    margin-bottom: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .task-card {
+    padding: 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+  }
+
+  .task-card-top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16rpx;
+  }
+
+  /* 删除在途标记：慢网络下给出即时的本地反馈，避免"点了没反应"的错觉 */
+  .task-card-removing {
+    color: #9aa3b1;
+    font-size: 22rpx;
+  }
+
+  .task-type-tag {
+    padding: 4rpx 16rpx;
+    border-radius: 8rpx;
+  }
+
+  .task-type-tag-text {
+    font-size: 22rpx;
+    font-weight: 600;
+  }
+
+  .task-type-tag-text--pending {
+    color: #ffffff;
+  }
+
+  .task-type-tag-text--done {
+    color: #41c76d;
+  }
+
+  /* 待巡标签按周期换色；文字统一走白字（容器给底色，文字给白色） */
+  .tag-pending-daily {
+    background-color: #ef4444;
+  }
+
+  .tag-pending-weekly {
+    background-color: #fb923c;
+  }
+
+  .tag-pending-monthly {
+    background-color: #3b82f6;
+  }
+
+  .tag-pending-quarterly {
+    background-color: #22c55e;
+  }
+
+  .tag-done {
+    background-color: #ecfff4;
+  }
+
+  .task-name {
+    font-size: 28rpx;
+    font-weight: 700;
+    color: #1f2533;
+    margin-bottom: 16rpx;
+    line-height: 40rpx;
+  }
+
+  .task-card-bottom {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .task-purpose {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .task-dept-label {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* ===== 空态 / 加载占位（同尺寸，避免数据回来时布局跳动） ===== */
+  .task-empty {
+    padding: 120rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .task-empty-text {
+    color: #9aa3b1;
+    font-size: 28rpx;
+  }
+
+  .task-loading {
+    padding: 120rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .task-loading__text {
+    color: #9aa3b1;
+    font-size: 28rpx;
+  }
+</style>

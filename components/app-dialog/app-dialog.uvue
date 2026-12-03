@@ -1,0 +1,287 @@
+<template>
+  <!--
+    统一弹窗组件 · 替代老工程 components/AppDialog（选项式）
+
+    设计变更：不再通过 $refs 暴露 open()，而是订阅 utils/app-dialog.js 的共享状态。
+    页面只需在模板里放一个 <app-dialog />，然后在任意位置 import 函数调用即可。
+
+    ucss 注意：
+    - 老样式用了 flex gap 与 max-height: min(...)，两者 ucss 都不支持，改为 margin 与固定值
+    - 遮罩用 position: fixed（App 端支持与否见 README「待验证」清单，若不支持改用 page-container）
+  -->
+  <!-- 启动门禁：启动页播放期间 finished=false，Dialog 卡片一律不渲染。
+       以前本组件 z-index 9990 高于页面内浮层式启动页，会直接盖在上面；
+       现在启动页是独立首屏，本组件根本不会被创建，这里再兜一层。 -->
+  <view v-if="state.visible && appReady" class="dlg">
+    <view class="dlg__mask" @click="onMaskTap" @touchmove.stop.prevent="noop"></view>
+
+    <view class="dlg__card" @click.stop>
+      <view class="dlg__accent" :class="accentClass"></view>
+
+      <text class="dlg__title">{{ state.title }}</text>
+
+      <view v-if="state.content" class="dlg__body">
+        <text class="dlg__content">{{ state.content }}</text>
+      </view>
+
+      <view v-if="state.editable" class="dlg__field">
+        <textarea
+          class="dlg__input"
+          :value="state.inputValue"
+          :maxlength="state.maxlength"
+          :placeholder="state.placeholder"
+          placeholder-class="dlg__placeholder"
+          :auto-height="false"
+          :show-confirm-bar="false"
+          @input="onInput"
+        />
+        <view class="dlg__meta">
+          <text v-if="state.required" class="dlg__required">必填</text>
+          <text class="dlg__counter">{{ inputLength }}/{{ state.maxlength }}</text>
+        </view>
+      </view>
+
+      <view class="dlg__actions">
+        <view v-if="state.showCancel" class="dlg__btn dlg__btn--cancel" @click="onCancel">
+          <text class="dlg__btn-text dlg__btn-text--cancel">{{ state.cancelText }}</text>
+        </view>
+        <view class="dlg__btn dlg__btn--confirm" :class="confirmDisabled ? 'dlg__btn--disabled' : ''" @click="onConfirm">
+          <text class="dlg__btn-text dlg__btn-text--confirm">{{ state.confirmText }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed, onUnmounted } from 'vue'
+  import {
+    dialogState,
+    closeDialog,
+    registerDialogHost,
+    unregisterDialogHost
+  } from '@/utils/app-dialog'
+  import { splashSession } from '@/utils/splash-session'
+
+  /** 启动页播完才允许渲染弹窗（reactive，门禁打开后自动变为 true） */
+  const appReady = computed(() => splashSession.finished)
+
+  // 宿主登记：openDialog 靠它判断"当前页有没有自绘弹窗可渲染"，没有就降级原生 showModal，
+  // 避免调用方永久 await（审计 P0-3 根因收口）。
+  // 路由在组件创建时捕获一次：卸载时栈顶可能已经变了，必须传同一个 key 才能配平。
+  const hostRoute = (() => {
+    try {
+      if (typeof getCurrentPages !== 'function') return ''
+      const pages = getCurrentPages()
+      if (!pages || !pages.length) return ''
+      const top = pages[pages.length - 1]
+      return String((top && (top.route || top.__route__)) || '')
+    } catch (error) {
+      return ''
+    }
+  })()
+  registerDialogHost(hostRoute)
+  onUnmounted(() => {
+    unregisterDialogHost(hostRoute)
+  })
+
+  const state = dialogState
+
+  const inputLength = computed(() => String(state.inputValue || '').length)
+
+  const confirmDisabled = computed(() => {
+    if (!state.editable || !state.required) return false
+    return String(state.inputValue || '').trim() === ''
+  })
+
+  const accentClass = computed(() => {
+    if (state.tone === 'danger') return 'dlg__accent--danger'
+    if (state.tone === 'success') return 'dlg__accent--success'
+    if (state.tone === 'warning') return 'dlg__accent--warning'
+    return 'dlg__accent--primary'
+  })
+
+  function onInput(e) {
+    state.inputValue = e.detail.value
+  }
+
+  function onConfirm() {
+    if (confirmDisabled.value) return
+    if (state.editable) {
+      closeDialog({ confirm: true, cancel: false, content: state.inputValue })
+      return
+    }
+    closeDialog({ confirm: true, cancel: false, content: '' })
+  }
+
+  function onCancel() {
+    closeDialog({ confirm: false, cancel: true, content: '' })
+  }
+
+  function onMaskTap() {
+    if (!state.maskClosable) return
+    onCancel()
+  }
+
+  function noop() {}
+</script>
+
+<style lang="scss">
+  .dlg {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9990;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dlg__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.55);
+  }
+
+  .dlg__card {
+    position: relative;
+    width: 600rpx;
+    padding: 40rpx 24rpx 32rpx;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 24rpx 68rpx rgba(17, 24, 39, 0.24);
+    overflow: hidden;
+  }
+
+  .dlg__accent {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 8rpx;
+  }
+
+  .dlg__accent--primary {
+    background-color: #1d6df2;
+  }
+
+  .dlg__accent--danger {
+    background-color: #d93b33;
+  }
+
+  .dlg__accent--success {
+    background-color: #41c76d;
+  }
+
+  .dlg__accent--warning {
+    background-color: #f2762c;
+  }
+
+  .dlg__title {
+    margin-top: 12rpx;
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+    text-align: center;
+  }
+
+  .dlg__body {
+    margin-top: 24rpx;
+    max-height: 520rpx;
+    overflow: hidden;
+  }
+
+  .dlg__content {
+    font-size: 28rpx;
+    color: #5f6b7d;
+    line-height: 48rpx;
+    text-align: center;
+  }
+
+  .dlg__field {
+    margin-top: 24rpx;
+    background-color: #f5f6f8;
+    border-radius: 16rpx;
+    padding: 20rpx 24rpx;
+  }
+
+  .dlg__input {
+    width: 100%;
+    height: 180rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    line-height: 44rpx;
+  }
+
+  .dlg__placeholder {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .dlg__meta {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8rpx;
+  }
+
+  .dlg__required {
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .dlg__counter {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .dlg__actions {
+    margin-top: 32rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .dlg__btn {
+    flex: 1;
+    height: 88rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 16rpx;
+  }
+
+  .dlg__btn--cancel {
+    background-color: #f1f3f8;
+    margin-right: 20rpx;
+  }
+
+  .dlg__btn--confirm {
+    background-color: #1d6df2;
+  }
+
+  .dlg__btn--disabled {
+    opacity: 0.5;
+  }
+
+  .dlg__btn-text {
+    font-size: 28rpx;
+  }
+
+  .dlg__btn-text--cancel {
+    color: #5f6b7d;
+  }
+
+  .dlg__btn-text--confirm {
+    color: #ffffff;
+  }
+</style>

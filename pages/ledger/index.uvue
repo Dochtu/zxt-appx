@@ -1,0 +1,627 @@
+<template>
+  <!--
+    我发起的任务台账 · 迁移自 pages/ledger/index.vue（537 行）
+
+    迁移点：
+    1. 选项式 → <script setup>
+    2. uni-icons calendar → 文本符号
+    3. scss 嵌套 + gap → 平铺 + margin
+    4. `min-height: 100vh` → flex:1
+    5. `refresher-enabled` 等下拉属性保留（uni-app x scroll-view 支持）
+
+    逻辑全部保留，特别是这两处：
+    - `relation: 'creator'`：台账只看自己发布的，用默认 'mine' 会把别人派给自己的任务混进来
+    - loadSeq 请求序号：refresh 与在途分页会撞车，旧实现被 loading 闸门挡住导致列表停在「暂无」
+  -->
+  <view class="lg">
+    <!-- pages.json 里本页为 navigationStyle: custom，必须让出状态栏高度，
+         否则头像/姓名会和系统时间、电量叠在一起 -->
+    <app-header :inset-status-bar="true" />
+
+    <view class="lg__filter">
+      <scroll-view class="lg__status-scroll" direction="horizontal">
+        <view class="lg__status-list">
+          <view
+            v-for="t in statusTabs"
+            :key="t.key || 'all'"
+            class="lg__chip"
+            :class="currentStatus === t.key ? 'lg__chip--on' : ''"
+            @click="switchStatus(t.key)"
+          >
+            <text class="lg__chip-text" :class="currentStatus === t.key ? 'lg__chip-text--on' : ''">{{ t.label }}</text>
+          </view>
+        </view>
+      </scroll-view>
+
+      <view class="lg__filter-row">
+        <view class="lg__date-picker" @click="showDatePicker = true">
+          <text class="lg__date-icon">▾</text>
+          <text class="lg__date-value">{{ dateRangeLabel }}</text>
+        </view>
+      </view>
+    </view>
+
+    <scroll-view
+      class="lg__list"
+      direction="vertical"
+      :refresher-enabled="true"
+      refresher-background="#f5f6fa"
+      :refresher-triggered="isRefreshing"
+      :lower-threshold="80"
+      @refresherrefresh="onRefresh"
+      @scrolltolower="loadMore"
+    >
+      <view v-if="loading && !rows.length" class="lg__status">
+        <text class="lg__status-text">加载中…</text>
+      </view>
+
+      <!-- ★ 失败 ≠ 空：取数失败必须与「真的没有任务」区分开 -->
+      <view v-else-if="loadError && !rows.length" class="lg__status" @click="refresh">
+        <text class="lg__status-text lg__status-text--error">加载失败，点击重试</text>
+      </view>
+
+      <view v-else-if="!rows.length" class="lg__status">
+        <text class="lg__status-text">{{ emptyText }}</text>
+      </view>
+
+      <view v-for="item in rows" :key="item.issueId" class="lg__card" @click="openDetail(item)">
+        <view class="lg__card-head">
+          <text class="lg__card-title">{{ item.pointName || item.buildingName }}</text>
+          <view class="lg__badge" :class="'lg__badge--' + item.statusKey">
+            <text class="lg__badge-text">{{ item.statusText }}</text>
+          </view>
+        </view>
+
+        <text v-if="item.issueDesc" class="lg__card-desc">{{ item.issueDesc }}</text>
+
+        <view class="lg__card-meta">
+          <view class="lg__meta-item">
+            <text class="lg__meta-label">等级</text>
+            <text class="lg__meta-value" :class="'lg__meta-value--level-' + item.issueLevel">{{ item.levelText }}</text>
+          </view>
+          <view class="lg__meta-item">
+            <text class="lg__meta-label">类别</text>
+            <text class="lg__meta-value">{{ item.issueCategory }}</text>
+          </view>
+          <view class="lg__meta-item">
+            <text class="lg__meta-label">发现人</text>
+            <text class="lg__meta-value">{{ item.discoverUserName }}</text>
+          </view>
+        </view>
+
+        <view class="lg__card-foot">
+          <text class="lg__foot-time">发现：{{ item.time }}</text>
+          <text v-if="item.deadline" class="lg__foot-time">截止：{{ item.deadline }}</text>
+        </view>
+      </view>
+
+      <view v-if="!hasMore && rows.length" class="lg__status">
+        <text class="lg__status-text">没有更多了</text>
+      </view>
+    </scroll-view>
+
+    <view v-if="showDatePicker" class="lg__picker-mask" @click="showDatePicker = false">
+      <view class="lg__picker-panel" @click.stop>
+        <text class="lg__picker-title">选择时间范围</text>
+
+        <view class="lg__picker-quick">
+          <view class="lg__quick-btn" :class="isAllTime ? 'lg__quick-btn--on' : ''" @click="pickAllTime">
+            <text class="lg__quick-text" :class="isAllTime ? 'lg__quick-text--on' : ''">全部时间</text>
+          </view>
+          <view class="lg__quick-btn" :class="dateRange.preset === 'week' ? 'lg__quick-btn--on' : ''" @click="pickPreset('week')">
+            <text class="lg__quick-text" :class="dateRange.preset === 'week' ? 'lg__quick-text--on' : ''">近 7 天</text>
+          </view>
+          <view class="lg__quick-btn" :class="dateRange.preset === 'month' ? 'lg__quick-btn--on' : ''" @click="pickPreset('month')">
+            <text class="lg__quick-text" :class="dateRange.preset === 'month' ? 'lg__quick-text--on' : ''">近 30 天</text>
+          </view>
+        </view>
+
+        <view class="lg__picker-row">
+          <text class="lg__picker-label">开始日期</text>
+          <picker mode="date" :value="dateRange.beginDate" @change="onBeginDate">
+            <text class="lg__picker-value">{{ dateRange.beginDate || '不限' }}</text>
+          </picker>
+        </view>
+
+        <view class="lg__picker-row">
+          <text class="lg__picker-label">结束日期</text>
+          <picker mode="date" :value="dateRange.endDate" @change="onEndDate">
+            <text class="lg__picker-value">{{ dateRange.endDate || '不限' }}</text>
+          </picker>
+        </view>
+
+        <view class="lg__picker-actions">
+          <view class="lg__picker-btn" @click="showDatePicker = false">
+            <text class="lg__picker-btn-text">取消</text>
+          </view>
+          <view class="lg__picker-btn lg__picker-btn--confirm" @click="confirmDate">
+            <text class="lg__picker-btn-text lg__picker-btn-text--confirm">确定</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, reactive, computed } from 'vue'
+  import { PAGE_SIZE, appendUniqueTasks, fetchTaskPage, resolveHasMore } from '@/utils/task-list'
+  import { buildTimeFilterParams } from '@/utils/task-stats'
+
+  const STATUS_TABS = [
+    { key: '', label: '全部' },
+    { key: 'unprocessed', label: '未处理' },
+    { key: 'pending', label: '待审核' },
+    { key: 'completed', label: '已完成' },
+    { key: 'overdue', label: '超时' }
+  ]
+
+  function pad(value) {
+    return String(value).padStart(2, '0')
+  }
+
+  function todayStr() {
+    const d = new Date()
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+  }
+
+  function offsetDate(days) {
+    const d = new Date()
+    d.setDate(d.getDate() - days)
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+  }
+
+  const statusTabs = STATUS_TABS
+  /** '' = 全部；其余为 type 入参 */
+  const currentStatus = ref('')
+  const rows = ref([])
+  const pageNum = ref(1)
+  const hasMore = ref(true)
+  const loading = ref(false)
+  const isRefreshing = ref(false)
+  /** 请求序号：refresh 与在途分页会撞车，只有最后一次发起的请求能写回列表 */
+  let loadSeq = 0
+  const loadError = ref(false)
+  const showDatePicker = ref(false)
+
+  const dateRange = reactive({
+    beginDate: '',
+    endDate: '',
+    preset: ''
+  })
+
+  const isAllTime = computed(() => !dateRange.beginDate && !dateRange.endDate)
+
+  const dateRangeLabel = computed(() => {
+    if (isAllTime.value) return '全部时间'
+    return (dateRange.beginDate || '不限') + ' ~ ' + (dateRange.endDate || '不限')
+  })
+
+  const emptyText = computed(() => {
+    const current = statusTabs.find(t => t.key === currentStatus.value)
+    return current && current.key ? '暂无' + current.label + '的任务' : '暂无我发布的任务'
+  })
+
+  function switchStatus(key) {
+    if (currentStatus.value === key) return
+    currentStatus.value = key
+    refresh()
+  }
+
+  function pickAllTime() {
+    dateRange.beginDate = ''
+    dateRange.endDate = ''
+    dateRange.preset = ''
+  }
+
+  function pickPreset(key) {
+    if (key === 'week') {
+      dateRange.beginDate = offsetDate(7)
+      dateRange.endDate = todayStr()
+      dateRange.preset = 'week'
+    } else if (key === 'month') {
+      dateRange.beginDate = offsetDate(30)
+      dateRange.endDate = todayStr()
+      dateRange.preset = 'month'
+    }
+  }
+
+  function onBeginDate(e) {
+    dateRange.beginDate = e.detail.value
+    dateRange.preset = ''
+  }
+
+  function onEndDate(e) {
+    dateRange.endDate = e.detail.value
+    dateRange.preset = ''
+  }
+
+  function confirmDate() {
+    showDatePicker.value = false
+    refresh()
+  }
+
+  /** 时间筛选参数：唯一构造入口是共享层的 buildTimeFilterParams（含日期合法性校验） */
+  function timeParams() {
+    return buildTimeFilterParams({
+      startDate: dateRange.beginDate,
+      endDate: dateRange.endDate,
+      isAllTime: isAllTime.value
+    })
+  }
+
+  function refresh() {
+    pageNum.value = 1
+    rows.value = []
+    hasMore.value = true
+    return load()
+  }
+
+  async function onRefresh() {
+    isRefreshing.value = true
+    try {
+      await refresh()
+    } finally {
+      isRefreshing.value = false
+    }
+  }
+
+  function loadMore() {
+    if (!hasMore.value || loading.value) return
+    return load(true)
+  }
+
+  /**
+   * 取一页「我发布的任务」。
+   * 不用 `if (loading) return` 当闸门：那会让「返回本页/切筛选」的刷新被在途分页吃掉，
+   * 列表被清空后永远停在「暂无…」。改为序号作废。
+   */
+  async function load(append = false) {
+    const seq = ++loadSeq
+    loading.value = true
+    const targetPage = append ? pageNum.value + 1 : 1
+
+    try {
+      const page = await fetchTaskPage({
+        // ★ 台账 = 我发布的任务，必须收窄到 creator
+        relation: 'creator',
+        status: currentStatus.value,
+        params: timeParams(),
+        pageNum: targetPage,
+        pageSize: PAGE_SIZE,
+        startIndex: append ? rows.value.length : 0
+      })
+      if (seq !== loadSeq) return // 已被更新的请求取代
+
+      const merged = append
+        ? appendUniqueTasks(rows.value, page.list)
+        : { list: page.list, added: page.list.length }
+      rows.value = merged.list
+      pageNum.value = targetPage
+      hasMore.value = resolveHasMore({
+        total: page.total,
+        loadedCount: merged.list.length,
+        addedCount: merged.added,
+        append
+      })
+      loadError.value = false
+    } catch (error) {
+      if (seq !== loadSeq) return
+      console.error('[ledger] 我发布的任务取数失败:', error)
+      hasMore.value = false
+      if (!append) loadError.value = true
+    } finally {
+      if (seq === loadSeq) loading.value = false
+    }
+  }
+
+  function openDetail(item) {
+    uni.navigateTo({ url: '/pages/taskView/index?issueId=' + item.issueId })
+  }
+
+  onShow(() => {
+    refresh()
+  })
+</script>
+
+<style lang="scss">
+  .lg {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+  }
+
+  .lg__filter {
+    padding: 16rpx 24rpx 12rpx;
+    background-color: #ffffff;
+    border-bottom: 1rpx solid #eef0f4;
+  }
+
+  .lg__status-scroll {
+    width: 100%;
+  }
+
+  .lg__status-list {
+    display: flex;
+    flex-direction: row;
+    padding: 6rpx 0;
+  }
+
+  .lg__chip {
+    padding: 12rpx 24rpx;
+    margin-right: 16rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+  }
+
+  .lg__chip--on {
+    background-color: #1d6df2;
+  }
+
+  .lg__chip-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 30rpx;
+  }
+
+  .lg__chip-text--on {
+    color: #ffffff;
+  }
+
+  .lg__filter-row {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .lg__date-picker {
+    height: 60rpx;
+    padding: 0 20rpx;
+    border-radius: 999rpx;
+    background-color: #f2f6ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .lg__date-icon {
+    font-size: 20rpx;
+    color: #1d6df2;
+    margin-right: 8rpx;
+  }
+
+  .lg__date-value {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .lg__list {
+    flex: 1;
+    padding: 16rpx 24rpx 0;
+  }
+
+  .lg__status {
+    padding: 60rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .lg__status-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .lg__status-text--error {
+    color: #d93b33;
+  }
+
+  .lg__card {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .lg__card-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .lg__card-title {
+    flex: 1;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .lg__badge {
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+  }
+
+  .lg__badge-text {
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .lg__badge--unprocessed {
+    background-color: #fdeceb;
+  }
+
+  .lg__badge--pending {
+    background-color: #fdf0e8;
+  }
+
+  .lg__badge--completed {
+    background-color: #eaf7ee;
+  }
+
+  .lg__badge--overdue {
+    background-color: #f2f4f7;
+  }
+
+  .lg__card-desc {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 40rpx;
+  }
+
+  .lg__card-meta {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .lg__meta-item {
+    margin-right: 32rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .lg__meta-label {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .lg__meta-value {
+    margin-top: 4rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .lg__meta-value--level-high {
+    color: #d93b33;
+  }
+
+  .lg__meta-value--level-mid {
+    color: #f2762c;
+  }
+
+  .lg__card-foot {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+  }
+
+  .lg__foot-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .lg__picker-mask {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9960;
+    background-color: rgba(17, 24, 39, 0.45);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .lg__picker-panel {
+    background-color: #ffffff;
+    border-top-left-radius: 24rpx;
+    border-top-right-radius: 24rpx;
+    padding: 24rpx 24rpx 32rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .lg__picker-title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    text-align: center;
+  }
+
+  .lg__picker-quick {
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .lg__quick-btn {
+    margin-right: 16rpx;
+    padding: 12rpx 24rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+  }
+
+  .lg__quick-btn--on {
+    background-color: #1d6df2;
+  }
+
+  .lg__quick-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .lg__quick-text--on {
+    color: #ffffff;
+  }
+
+  .lg__picker-row {
+    margin-top: 24rpx;
+    min-height: 88rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1rpx solid #f2f4f7;
+  }
+
+  .lg__picker-label {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .lg__picker-value {
+    font-size: 28rpx;
+    color: #1d6df2;
+  }
+
+  .lg__picker-actions {
+    margin-top: 32rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .lg__picker-btn {
+    flex: 1;
+    height: 88rpx;
+    margin-right: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lg__picker-btn--confirm {
+    background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .lg__picker-btn-text {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .lg__picker-btn-text--confirm {
+    color: #ffffff;
+  }
+</style>

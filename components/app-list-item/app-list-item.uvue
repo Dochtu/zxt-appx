@@ -1,0 +1,106 @@
+<template>
+  <!--
+    列表行 · 替代 uni-list / uni-list-item（uni-ui x 中无对应组件）
+
+    老工程用了 7 处：pages/mine/info/index.vue（整页信息行）
+    原 uni-list-item 依赖 ::after 画 1px 分割线、依赖后代选择器控制布局，
+    App 端均不可用，这里用真实 border + flex 重做。
+  -->
+  <view class="app-list-item" :class="hovering ? 'app-list-item--hover' : ''" @click="onClick" @touchstart="onTouchStart" @touchend="onTouchEnd">
+    <view class="app-list-item__left">
+      <app-icon v-if="icon" :name="icon" :size="34" :color="iconColor" />
+      <text class="app-list-item__title">{{ title }}</text>
+    </view>
+    <view class="app-list-item__right">
+      <slot name="right">
+        <text v-if="value" class="app-list-item__value">{{ value }}</text>
+        <app-icon v-if="arrow" name="right" :size="24" color="#c2c6cf" />
+      </slot>
+    </view>
+    <view v-if="divider" class="app-list-item__divider"></view>
+  </view>
+</template>
+
+<script setup>
+  import { ref } from 'vue'
+
+  const props = defineProps({
+    title: { type: String, default: '' },
+    value: { type: String, default: '' },
+    icon: { type: String, default: '' },
+    iconColor: { type: String, default: '#1d6df2' },
+    arrow: { type: Boolean, default: true },
+    divider: { type: Boolean, default: true }
+  })
+
+  const emit = defineEmits(['click'])
+
+  const hovering = ref(false)
+
+  function onClick() {
+    emit('click')
+  }
+
+  function onTouchStart() {
+    hovering.value = true
+  }
+
+  function onTouchEnd() {
+    hovering.value = false
+  }
+</script>
+
+<style lang="scss">
+  .app-list-item {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 104rpx;
+    padding: 0 24rpx;
+    background-color: #ffffff;
+  }
+
+  .app-list-item--hover {
+    background-color: #f5f6fa;
+  }
+
+  .app-list-item__left {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex: 1;
+  }
+
+  .app-list-item__title {
+    font-size: 28rpx;
+    color: #1f2533;
+    margin-left: 16rpx;
+  }
+
+  .app-list-item__right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .app-list-item__value {
+    font-size: 28rpx;
+    color: #9aa3b1;
+    margin-right: 8rpx;
+    max-width: 380rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .app-list-item__divider {
+    position: absolute;
+    left: 30rpx;
+    right: 0;
+    bottom: 0;
+    height: 1rpx;
+    background-color: #eef0f5;
+  }
+</style>

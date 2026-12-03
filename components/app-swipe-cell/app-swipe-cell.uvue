@@ -1,0 +1,183 @@
+<template>
+  <!--
+    侧滑单元格 · 替代 uni-swipe-action / uni-swipe-action-item（uni-ui x 中无对应组件）
+
+    老工程用了 2 处：pages/cycleInspection/index.vue
+    原组件在 App 端靠 transform + 原生手势实现，这里用 touch 事件重做：
+    左滑露出右侧操作区，右滑或点击内容区收回。
+
+    ★ 操作区**不用具名插槽**，改由组件自己渲染一个按钮（actionText + @action 事件）。
+      原因：具名插槽在 uni-app 系里是"能写但表现不稳"的一档（简写 #xxx 在多平台不一致，
+      nvue 干脆只支持默认插槽），而本组件的唯一消费者正是靠它承载「删除」这个唯一操作 ——
+      一旦插槽不生效，删除功能会**静默消失**，页面上看不出任何异常。
+      默认插槽（放卡片内容）是确定可用的（app-time-wheel-picker 已在用），保留。
+      将来若确实需要多个操作，再在这里扩成 actionList，而不是把渲染权交回给页面。
+  -->
+  <view class="app-swipe" @touchstart="onTouchStart" @touchmove="onTouchMove" @touchend="onTouchEnd">
+    <view class="app-swipe__content" :style="contentStyle" @click="onContentClick">
+      <slot />
+    </view>
+    <view class="app-swipe__actions" :style="actionsStyle">
+      <view v-if="actionText" class="app-swipe__action" :style="actionStyle" @click="onActionTap">
+        <text class="app-swipe__action-text" :style="'color:' + actionTextColor">{{ actionText }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch } from 'vue'
+  import { rpx2px } from '@/utils/rpx'
+
+  const props = defineProps({
+    // 右侧操作区宽度（rpx）
+    actionWidth: { type: Number, default: 200 },
+    // 内容区最小高度（rpx），保证空态也有可滑动区域
+    minHeight: { type: Number, default: 120 },
+    // 禁用侧滑：该行没有可执行的操作时用（否则能滑出一块空白操作区，
+    // 用户以为"滑不出来是卡了"，实际是没东西可放）
+    disabled: { type: Boolean, default: false },
+    /** 操作按钮文案；空串 = 不渲染按钮（等价于无可操作项） */
+    actionText: { type: String, default: '' },
+    /** 操作按钮底色（默认与页面既有警示红同源 #f04438） */
+    actionColor: { type: String, default: '#f04438' },
+    /** 操作按钮文字色 */
+    actionTextColor: { type: String, default: '#ffffff' }
+  })
+
+  const emit = defineEmits(['open', 'close', 'action'])
+
+  // 注意：uni-app x 没有 uni.upx2px，必须走兼容封装（见 utils/rpx.js）
+  const actionPx = rpx2px(props.actionWidth)
+  const offset = ref(0)
+  const dragging = ref(false)
+  let startX = 0
+  let startOffset = 0
+  let movedX = 0
+
+  const contentStyle = computed(() => {
+    return 'transform: translateX(' + offset.value + 'px);'
+  })
+
+  const actionsStyle = computed(() => {
+    return 'width: ' + actionPx + 'px; height: 100%;'
+  })
+
+  const actionStyle = computed(() => {
+    return 'background-color:' + props.actionColor + ';'
+  })
+
+  function pointX(e) {
+    const touches = (e && e.touches) || (e && e.changedTouches) || []
+    if (!touches.length) return 0
+    const t = touches[0]
+    if (typeof t.clientX === 'number') return t.clientX
+    if (typeof t.pageX === 'number') return t.pageX
+    return 0
+  }
+
+  function onTouchStart(e) {
+    if (props.disabled) return
+    dragging.value = true
+    startX = pointX(e)
+    startOffset = offset.value
+    movedX = 0
+  }
+
+  function onTouchMove(e) {
+    if (props.disabled || !dragging.value) return
+    const dx = pointX(e) - startX
+    movedX = dx
+    let next = startOffset + dx
+    // 只允许左滑（负数），右滑超过原位时做阻尼
+    if (next > 0) {
+      next = next / 3
+    }
+    if (next < -actionPx * 1.2) {
+      next = -actionPx * 1.2
+    }
+    offset.value = next
+  }
+
+  function onTouchEnd() {
+    dragging.value = false
+    // 位移超过 30% 即吸附打开，否则回弹关闭
+    if (offset.value < -actionPx * 0.3) {
+      offset.value = -actionPx
+      emit('open')
+    } else {
+      offset.value = 0
+      emit('close')
+    }
+  }
+
+  /** 点操作区：先收回再抛事件，避免页面在处理动作时卡片还停在全开状态 */
+  function onActionTap() {
+    if (props.disabled) return
+    offset.value = 0
+    emit('close')
+    emit('action')
+  }
+
+  function onContentClick() {
+    // 打开状态下点击内容区只做收回，不触发条目点击，避免误操作
+    if (offset.value !== 0) {
+      offset.value = 0
+      emit('close')
+      return
+    }
+    if (Math.abs(movedX) > 6) return
+  }
+
+  watch(
+    () => props.disabled,
+    value => {
+      if (value && offset.value !== 0) {
+        offset.value = 0
+        emit('close')
+      }
+    }
+  )
+
+  defineExpose({
+    close() {
+      offset.value = 0
+    }
+  })
+</script>
+
+<style lang="scss">
+  .app-swipe {
+    position: relative;
+    overflow: hidden;
+    background-color: #ffffff;
+  }
+
+  .app-swipe__content {
+    position: relative;
+    z-index: 1;
+    background-color: #ffffff;
+  }
+
+  .app-swipe__actions {
+    position: absolute;
+    top: 0;
+    right: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .app-swipe__action {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .app-swipe__action-text {
+    font-size: 28rpx;
+  }
+</style>

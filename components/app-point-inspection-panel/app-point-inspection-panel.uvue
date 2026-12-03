@@ -1,0 +1,241 @@
+<template>
+  <!--
+    待巡检面板 · 迁移自 components/PointInspectionPanel/PointInspectionPanel.vue（113 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；props 语义不变（stats / loading），emits 不变（open / retry）
+    2. uni-icons loop / right → 文本符号
+    3. scoped + 外置 pointInspectionPanel.scss → 内联平铺
+    4. `class="{ a: x, b: y }"` 对象绑定保留（uvue 支持对象绑定）
+
+    保留的三态区分（原注释强调过）：
+    - showLoading：四个周期都没回来且正在取数 → 显示进度提示，而不是先闪「获取失败」
+    - showError：取数已结束却一个周期都没拿到 → 行内错误态 + 点击重试，不静默隐藏
+    - 周期取数失败时该胶囊不可点：跳过去只会看到空列表，反而让人以为「确实空」
+  -->
+  <view class="pit" :class="isIdle ? 'pit--idle' : ''">
+    <view class="pit__head" @click="handleOpen('')">
+      <view class="pit__head-left">
+        <view class="pit__icon">
+          <text class="pit__icon-text">◎</text>
+        </view>
+        <view class="pit__title-box">
+          <text class="pit__title">待巡检</text>
+          <text class="pit__sub">{{ summary.subtitle }}</text>
+        </view>
+      </view>
+      <view class="pit__head-right">
+        <text v-if="summary.totalText" class="pit__total">{{ summary.totalText }}</text>
+        <text class="pit__arrow">›</text>
+      </view>
+    </view>
+
+    <view v-if="showLoading" class="pit__state">
+      <text class="pit__state-text">正在获取待巡检数据...</text>
+    </view>
+
+    <view v-else-if="showError" class="pit__state" @click="handleRetry">
+      <text class="pit__state-text pit__state-text--error">{{ summary.subtitle }}</text>
+    </view>
+
+    <view v-else class="pit__cycles">
+      <view
+        v-for="item in cycleItems"
+        :key="item.key"
+        class="pit__cycle"
+        :class="[item.active ? 'pit__cycle--active' : '', item.failed ? 'pit__cycle--failed' : '']"
+        @click="handleOpen(item.key)"
+      >
+        <text class="pit__cycle-name">{{ item.name }}</text>
+        <text class="pit__cycle-count">{{ item.badge }}</text>
+      </view>
+    </view>
+
+    <!-- 口径说明常驻：待巡检不随时间筛选变化，不写这句用户会误判为缺陷 -->
+    <text class="pit__hint">{{ summary.hint }}</text>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+  import { buildPointCycleItems, createEmptyPointStats, summarizePointStats } from '@/utils/point-stats'
+
+  const props = defineProps({
+    /** getPointStats 的结果；父级未取到数前传空统计即可 */
+    stats: { type: Object, default: () => createEmptyPointStats() },
+    /** 取数在途。仅用于区分「首次加载」与「失败」，不用于禁用交互 */
+    loading: { type: Boolean, default: false }
+  })
+
+  const emit = defineEmits(['open', 'retry'])
+
+  const summary = computed(() => summarizePointStats(props.stats))
+  const cycleItems = computed(() => buildPointCycleItems(props.stats))
+
+  /** 空闲态：四个周期都取到数且总数 0 → 本周期确实无需巡检 */
+  const isIdle = computed(() => summary.value.state === 'idle')
+
+  /** 首次加载中：四个周期都没回来，且正在取数 */
+  const showLoading = computed(() => props.loading && summary.value.state === 'failedAll')
+
+  /** 真的失败了：取数已结束却一个周期都没拿到 */
+  const showError = computed(() => !props.loading && summary.value.state === 'failedAll')
+
+  /** @param {string} cycleKey '' = 打开周期巡检页默认标签；否则直达该周期 */
+  function handleOpen(cycleKey) {
+    // 该周期取数失败时不给跳转：跳过去只会看到空列表，反而让人以为「确实空」
+    if (cycleKey) {
+      const item = cycleItems.value.find(entry => entry.key === cycleKey)
+      if (item && item.failed) return
+    }
+    emit('open', cycleKey)
+  }
+
+  function handleRetry() {
+    emit('retry')
+  }
+</script>
+
+<style lang="scss">
+  .pit {
+    margin: 0 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .pit--idle {
+    background-color: #fafbfd;
+  }
+
+  .pit__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .pit__head-left {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .pit__icon {
+    width: 64rpx;
+    height: 64rpx;
+    border-radius: 24rpx;
+    background-color: #41c76d;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pit__icon-text {
+    font-size: 32rpx;
+    color: #ffffff;
+  }
+
+  .pit__title-box {
+    margin-left: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pit__title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .pit__sub {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .pit__head-right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .pit__total {
+    font-size: 28rpx;
+    color: #41c76d;
+    font-weight: 500;
+    margin-right: 8rpx;
+  }
+
+  .pit__arrow {
+    font-size: 32rpx;
+    color: #9aa3b1;
+  }
+
+  .pit__state {
+    margin-top: 16rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f7f9fc;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .pit__state-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .pit__state-text--error {
+    color: #d93b33;
+  }
+
+  .pit__cycles {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .pit__cycle {
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    padding: 10rpx 20rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .pit__cycle--active {
+    background-color: #eaf7ee;
+  }
+
+  .pit__cycle--failed {
+    opacity: 0.5;
+  }
+
+  .pit__cycle-name {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .pit__cycle-count {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #41c76d;
+    font-weight: 500;
+  }
+
+  .pit__hint {
+    margin-top: 8rpx;
+    font-size: 20rpx;
+    color: #9aa3b1;
+    line-height: 30rpx;
+  }
+</style>

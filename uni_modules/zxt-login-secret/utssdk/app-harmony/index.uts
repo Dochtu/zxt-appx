@@ -1,0 +1,44 @@
+import { asset } from '@kit.AssetStoreKit'
+import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
+
+function loginSecretQuery(): asset.AssetMap {
+  const query: asset.AssetMap = new Map()
+  const alias = new util.TextEncoder().encodeInto('zxt.remembered-login.v1')
+  query.set(asset.Tag.ALIAS, alias)
+  return query
+}
+
+export function readLoginSecret(): string {
+  try {
+    const query = loginSecretQuery()
+    query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL)
+    const results = asset.querySync(query)
+    const secret = results[0].get(asset.Tag.SECRET) as Uint8Array
+    return util.TextDecoder.create('utf-8').decodeToString(secret)
+  } catch (error) {
+    return ''
+  }
+}
+
+export function writeLoginSecret(secret: string): boolean {
+  try {
+    const entry = loginSecretQuery()
+    entry.set(asset.Tag.SECRET, new util.TextEncoder().encodeInto(secret))
+    entry.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED)
+    entry.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE)
+    asset.addSync(entry)
+    return true
+  } catch (error) {
+    return false
+  }
+}
+
+export function removeLoginSecret(): boolean {
+  try {
+    asset.removeSync(loginSecretQuery())
+    return true
+  } catch (error) {
+    return (error as BusinessError).code === 24000002
+  }
+}

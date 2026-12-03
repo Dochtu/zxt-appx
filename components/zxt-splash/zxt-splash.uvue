@@ -1,0 +1,342 @@
+<template>
+  <!--
+    智巡通 · 启动页视觉层（uni-app x / uvue）
+
+    【它是「真正的启动页」的视图，不再是页面内浮层】
+      宿主是 pages/splash/index.uvue。首页和登录页在动画结束后才创建，
+      已登录用户需要重新确认协议时，本页会在动画结束后显示协议引导。
+
+    【为什么还是 fixed + 最高 z-index】
+      双保险：即便将来有人往本页误加了浮层，或者某些平台把系统级
+      弹窗画在页面层级里，启动页也始终置顶。z-index 必须高于
+      app-agreement-guide 的 9995，否则协议卡片会压在启动页上
+      （这正是上一版被截图反馈的问题）。
+
+    【只有一个启动界面的实现口径】
+      三端原生启动层只显示品牌底色：iOS storyboard 不含标识、
+      Android / 鸿蒙启动图标是纯 #061321 色块（等同不可见）。
+      标识 / 名称 / 标语 / 进度全部由本组件呈现，不会出现「先一个图标页、
+      再一个动态页」的两段式启动。
+
+    【退场时机】
+      auto = true（默认）：播满 hold 后自动淡出，淡出结束 emit('finish')，
+      由启动页决定落地页。maxWait 限制淡出前的等待，淡出另计 380ms。
+
+    属性
+      hold        {Number}  展示时长（ms），默认 1200
+      auto        {Boolean} 到时自动关闭，默认 true
+      maxWait     {Number}  最迟开始淡出（ms，从启动起算），默认 6000
+      reveal      {Boolean} 内容淡入，默认 true
+      hideTabBar  {Boolean} 展示期间隐藏原生 tabBar，默认 false
+                            （启动页不是 tabBar 页，不需要；保留是为兼容旧调用）
+    事件
+      finish      淡出结束、可以离开启动页时触发
+
+    uvue 兼容要点（改样式务必遵守）：
+      1. 只用 class 选择器，不用后代 / 标签 / id 选择器
+      2. animation / transition 只能拆成 longhand 写，不能写简写
+      3. 文字样式必须写在 <text> 上，view 上的文字样式不继承
+      4. 进度条由 JS 推进宽度，不依赖 @keyframes（uvue 的动画支持不完整）
+  -->
+  <view v-if="visible" class="zxt-splash" :class="{ 'zxt-splash--out': leaving }">
+    <image class="zxt-splash__bg" src="/static/splash/launch-bg.png" mode="aspectFill"></image>
+
+    <view class="zxt-splash__content">
+      <image class="zxt-splash__logo" :class="{ 'zxt-splash__logo--in': shown }"
+             src="/static/splash/logo.png" mode="aspectFit"></image>
+
+      <text class="zxt-splash__name" :class="{ 'zxt-splash__name--in': shown }">智巡通</text>
+      <text class="zxt-splash__tag" :class="{ 'zxt-splash__tag--in': shown }">智慧安全 · “码”上守护</text>
+
+      <view class="zxt-splash__track" :class="{ 'zxt-splash__track--in': shown }">
+        <view class="zxt-splash__bar" :style="barStyle"></view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, onUnmounted } from 'vue'
+  import { splashSession } from '@/utils/splash-session'
+
+  const props = defineProps({
+    hold: { type: Number, default: 1200 },
+    auto: { type: Boolean, default: true },
+    maxWait: { type: Number, default: 6000 },
+    reveal: { type: Boolean, default: true },
+    hideTabBar: { type: Boolean, default: false }
+  })
+
+  const emit = defineEmits(['finish'])
+
+  // 启动门禁由 pages/splash/index.uvue 在 setup 里 beginSplash() 关闭；
+  // 这里只负责播放与计时，不修改门禁状态，避免职责分散。
+  const startedAt = splashSession.startedAt || Date.now()
+
+  const visible = ref(true)
+  const leaving = ref(false)
+  const revealed = ref(false)
+  const done = ref(false)
+
+  /** 内容是否已就位；关闭 reveal 时立即显示 */
+  const shown = computed(() => (!props.reveal ? true : revealed.value))
+
+  /** 加载进度 0~1，由定时器推进宽度 */
+  const progress = ref(0.06)
+  const barStyle = computed(() => 'width: ' + (progress.value * 100).toFixed(1) + '%;')
+  let tickTimer = 0
+
+  let timers = []
+  let pendingFinish = false
+  let tabBarHidden = false
+
+  function later(fn, delay) {
+    const id = setTimeout(fn, delay)
+    timers.push(id)
+    return id
+  }
+
+  function clearTimers() {
+    timers.forEach((id) => clearTimeout(id))
+    timers = []
+  }
+
+  function hideTab() {
+    if (!props.hideTabBar || tabBarHidden) return
+    tabBarHidden = true
+    try {
+      uni.hideTabBar({ animation: false })
+    } catch (e) {
+      // 非 tabBar 页面调用会失败，忽略即可
+    }
+  }
+
+  function restoreTab() {
+    if (!tabBarHidden) return
+    tabBarHidden = false
+    try {
+      uni.showTabBar({ animation: false })
+    } catch (e) {
+      // 页面可能已销毁，忽略
+    }
+  }
+
+  function stopProgress() {
+    if (tickTimer) {
+      clearTimeout(tickTimer)
+      tickTimer = 0
+    }
+  }
+
+  function startProgress(since) {
+    const loop = () => {
+      if (!visible.value || leaving.value) return
+      const p = (Date.now() - since) / Math.max(props.hold, 1)
+      // 未结束前最多走到 94%，把最后一段留给 close()，避免"条满了却还没进去"
+      progress.value = p >= 0.94 ? 0.94 : Math.max(0.06, p)
+      tickTimer = setTimeout(loop, 16)
+    }
+    loop()
+  }
+
+  function close() {
+    if (done.value) return
+    done.value = true
+    stopProgress()
+    progress.value = 1
+    clearTimers()
+    leaving.value = true
+    later(() => {
+      visible.value = false
+      restoreTab()
+      // 淡出结束才通知启动页跳转，此时下层是同色品牌底，不会露白
+      emit('finish')
+    }, 380)
+  }
+
+  /**
+   * 关闭启动页。早于 hold 调用时推迟到 hold，保证最短展示时长。
+   * 通过 ref 暴露，供将来接入「启动页等待首屏数据」的增强方案使用。
+   */
+  function finish() {
+    if (done.value || leaving.value) return
+    const remain = props.hold - (Date.now() - startedAt)
+    if (remain > 8) {
+      if (!pendingFinish) {
+        pendingFinish = true
+        later(() => {
+          pendingFinish = false
+          finish()
+        }, remain)
+      }
+      return
+    }
+    close()
+  }
+
+  const elapsed = Date.now() - startedAt
+  const remain = props.hold - elapsed
+
+  hideTab()
+
+  if (props.reveal) {
+    later(() => {
+      revealed.value = true
+    }, 50)
+  }
+
+  // 超时直接淡出，不受 finish() 的最短展示时长限制。
+  const hardStop = props.maxWait - elapsed
+  later(close, Math.max(hardStop, 0))
+  startProgress(startedAt)
+
+  if (props.auto) {
+    if (remain > 0) {
+      later(() => finish(), remain)
+    } else {
+      finish()
+    }
+  }
+
+  onUnmounted(() => {
+    clearTimers()
+    stopProgress()
+    restoreTab()
+  })
+
+  defineExpose({ finish })
+</script>
+
+<style>
+  /* ---------- 容器 ----------
+     固定全屏 + 最高层级：必须高于 app-agreement-guide(9995) 与 app-dialog(9990)，
+     否则协议卡片会浮在启动页上面。三端原生层只给品牌底色，本层是唯一可见启动界面。 */
+  .zxt-splash {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 99999;
+    /* 位图未就绪时也保持品牌底色，避免露出页面底色 */
+    background-color: #061321;
+    opacity: 1;
+  }
+
+  .zxt-splash--out {
+    opacity: 0;
+    transition-property: opacity;
+    transition-duration: 380ms;
+    transition-timing-function: ease;
+  }
+
+  /* ---------- 背景 ---------- */
+  .zxt-splash__bg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* ---------- 内容块 ----------
+     标识正对屏幕中心：容器顶端落在 50% - 112rpx（标识 224rpx 的一半） */
+  .zxt-splash__content {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    margin-top: -112rpx;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  /* ---------- 标识 ---------- */
+  .zxt-splash__logo {
+    width: 224rpx;
+    height: 224rpx;
+    opacity: 0;
+    transition-property: opacity;
+    transition-duration: 480ms;
+    transition-timing-function: ease-out;
+  }
+
+  .zxt-splash__logo--in {
+    opacity: 1;
+  }
+
+  /* ---------- 项目名 ---------- */
+  .zxt-splash__name {
+    margin-top: 48rpx;
+    font-size: 68rpx;
+    line-height: 82rpx;
+    font-weight: 600;
+    letter-spacing: 4rpx;
+    color: #FFFFFF;
+    text-align: center;
+    opacity: 0;
+    transform: translateY(6px);
+    transition-property: opacity, transform;
+    transition-duration: 500ms;
+    transition-delay: 80ms;
+    transition-timing-function: ease-out;
+  }
+
+  .zxt-splash__name--in {
+    opacity: 1;
+    transform: translateY(0px);
+  }
+
+  /* ---------- 标语 ---------- */
+  .zxt-splash__tag {
+    margin-top: 20rpx;
+    font-size: 30rpx;
+    line-height: 42rpx;
+    letter-spacing: 1rpx;
+    color: #9FB0C2;
+    text-align: center;
+    opacity: 0;
+    transform: translateY(6px);
+    transition-property: opacity, transform;
+    transition-duration: 500ms;
+    transition-delay: 160ms;
+    transition-timing-function: ease-out;
+  }
+
+  .zxt-splash__tag--in {
+    opacity: 1;
+    transform: translateY(0px);
+  }
+
+  /* ---------- 加载指示：无定值进度条 ---------- */
+  .zxt-splash__track {
+    margin-top: 64rpx;
+    width: 200rpx;
+    height: 8rpx;
+    border-radius: 4rpx;
+    background-color: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+    opacity: 0;
+    transition-property: opacity;
+    transition-duration: 400ms;
+    transition-delay: 300ms;
+    transition-timing-function: ease;
+  }
+
+  .zxt-splash__track--in {
+    opacity: 1;
+  }
+
+  /* 宽度由 JS 驱动（见 barStyle）；background-color 作为渐变不被支持时的兜底 */
+  .zxt-splash__bar {
+    height: 8rpx;
+    border-radius: 4rpx;
+    background-color: #2DB1F9;
+    /* ★ ucss 的 linear-gradient 只认「方向关键字 + 两个色标」：
+       角度 90deg、以及 #4CC6F5 55% 这种中间色标都会被判非法 → 整条 background-image 被丢弃
+       （编译期报 WARNING: Invalid linear-gradient value: 90deg），只剩上面的纯色兜底。
+       8rpx 高的细条上那道浅蓝过渡本来也看不出来，直接用两端色。
+       同类结论见 app-header / pages/college / pages/mine。 */
+    background-image: linear-gradient(to right, #2DB1F9, #0DC799);
+  }
+</style>

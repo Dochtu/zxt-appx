@@ -1,0 +1,117 @@
+{
+	"name": "智巡通",
+	"appid": "__UNI__A2BDC73",
+	"description": "校园安全巡检 · uni-app x 蒸汽模式",
+	"versionName": "2.0.2",
+	"versionCode": "209",
+	"uni-app-x": {
+		"vapor": true,
+		"styleIsolationVersion": "2",
+		"vapor-render-target": "bytecode",
+		"vapor-default-script-lang": "js"
+	},
+	"vueVersion": "3",
+	"app": {
+		"distribute": {
+			"modules": {
+				"uni-push": {}
+			}
+		}
+	},
+	"app-android": {
+		"distribute": {
+			"packagename": "com.campussafety",
+			"minSdkVersion": 23,
+			"targetSdkVersion": 35,
+			"abiFilters": [
+				"arm64-v8a",
+				"armeabi-v7a"
+			],
+			"permissions": [
+				"<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>",
+				"<uses-permission android:name=\"com.oplus.notification.permission.BADGE_DIGITAL\"/>",
+				"<uses-permission android:name=\"com.oppo.launcher.permission.READ_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.oppo.launcher.permission.WRITE_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.vivo.notification.permission.BADGE_ICON\"/>",
+				"<uses-permission android:name=\"com.huawei.android.launcher.permission.CHANGE_BADGE\"/>",
+				"<uses-permission android:name=\"com.huawei.android.launcher.permission.READ_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.huawei.android.launcher.permission.WRITE_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.hihonor.android.launcher.permission.CHANGE_BADGE\"/>",
+				"<uses-permission android:name=\"com.hihonor.android.launcher.permission.READ_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.hihonor.android.launcher.permission.WRITE_SETTINGS\"/>",
+				"<uses-permission android:name=\"com.sec.android.provider.badge.permission.READ\"/>",
+				"<uses-permission android:name=\"com.sec.android.provider.badge.permission.WRITE\"/>",
+				"<uses-permission android:name=\"android.permission.CHANGE_NETWORK_STATE\"/>",
+				"<uses-permission android:name=\"android.permission.VIBRATE\"/>",
+				"<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>",
+				"<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>",
+				"<uses-permission android:name=\"android.permission.CAMERA\"/>",
+				"<uses-permission android:name=\"android.permission.CHANGE_WIFI_STATE\"/>",
+				"<uses-permission android:name=\"android.permission.WAKE_LOCK\"/>",
+				"<uses-feature android:name=\"android.hardware.camera\"/>",
+				"<uses-feature android:name=\"android.hardware.camera.autofocus\"/>",
+				"<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>",
+				"<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>"
+			],
+			"icons": {
+				"hdpi": "static/icons/72x72.png",
+				"xhdpi": "static/icons/96x96.png",
+				"xxhdpi": "static/icons/144x144.png",
+				"xxxhdpi": "static/icons/192x192.png"
+			},
+			"modules": {
+				"uni-push": {
+					"oppo": {}
+				}
+			},
+			"splashScreens": {
+				"background": "#061321",
+				"background@night": "#061321",
+				"icon": {
+					"xhdpi": "static/splash/splash-480.png",
+					"xxhdpi": "static/splash/splash-720.png",
+					"xxxhdpi": "static/splash/splash-960.png"
+				}
+			}
+		}
+	},
+	"app-ios": {
+		"distribute": {
+			"splashScreens": {
+				"storyboard": "LaunchScreen.zip"
+			},
+			"devices": "iphone",
+			"icons": {
+				"appstore": "static/icons/1024x1024-ios.png"
+			},
+			"modules": {
+				"uni-push": {}
+			},
+			"privacyDescription": {
+				"NSPhotoLibraryUsageDescription": "需要访问相册以选择头像与上传问题现场照片",
+				"NSCameraUsageDescription": "需要使用相机拍摄检查点问题现场与头像",
+				"NSPhotoLibraryAddUsageDescription": "需要保存拍摄的照片到相册"
+			}
+		}
+	},
+	"app-harmony": {
+		"distribute": {
+			"bundleName": "com.campussafety.hy",
+			"icons": {
+				"foreground": "static/icons/1024x1024.png",
+				"background": "static/icons/1024x1024.png"
+			},
+			"modules": {
+				"uni-push": {}
+			}
+		}
+	},
+	"web": {
+		"router": {
+			"mode": ""
+		},
+		"unipush": {
+			"enable": true
+		}
+	}
+}

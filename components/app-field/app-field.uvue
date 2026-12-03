@@ -1,0 +1,129 @@
+<template>
+  <!--
+    输入框 · 替代 uni-easyinput（uni-ui x 中无对应组件）
+
+    老工程用了 6 处：pages/mine/info/edit.vue（3）、pages/mine/pwd/index.vue（3）
+    uni-easyinput 是选项式组件，蒸汽模式不可用，且它的边框/校验提示依赖伪元素，
+    这里用原生 input + 自绘下划线重做，视觉与老工程保持一致（下划线式）。
+  -->
+  <view class="app-field">
+    <view class="app-field__main">
+      <text v-if="label" class="app-field__label">{{ label }}</text>
+      <input
+        class="app-field__input"
+        :value="modelValue"
+        :password="password"
+        :disabled="disabled"
+        :maxlength="maxlength"
+        :placeholder="placeholder"
+        placeholder-class="app-field__placeholder"
+        :style="inputStyle"
+        @input="onInput"
+        @blur="onBlur"
+        @confirm="onConfirm"
+      />
+      <view v-if="clearable && modelValue" class="app-field__clear" @click="onClear">
+        <text class="app-field__clear-text">×</text>
+      </view>
+    </view>
+    <view v-if="error" class="app-field__error">
+      <text class="app-field__error-text">{{ error }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  const props = defineProps({
+    label: { type: String, default: '' },
+    modelValue: { type: String, default: '' },
+    placeholder: { type: String, default: '请输入' },
+    password: { type: Boolean, default: false },
+    disabled: { type: Boolean, default: false },
+    clearable: { type: Boolean, default: false },
+    maxlength: { type: Number, default: 140 },
+    error: { type: String, default: '' },
+    align: { type: String, default: 'left' }
+  })
+
+  const emit = defineEmits(['update:modelValue', 'input', 'blur', 'confirm'])
+
+  const inputStyle = 'text-align:' + (props.align === 'right' ? 'right' : 'left') + ';'
+
+  function onInput(e) {
+    const value = e.detail.value
+    emit('update:modelValue', value)
+    emit('input', value)
+  }
+
+  function onBlur(e) {
+    emit('blur', e.detail.value)
+  }
+
+  function onConfirm(e) {
+    emit('confirm', e.detail.value)
+  }
+
+  function onClear() {
+    emit('update:modelValue', '')
+    emit('input', '')
+  }
+</script>
+
+<style lang="scss">
+  .app-field {
+    display: flex;
+    flex-direction: column;
+    padding: 24rpx 0;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  .app-field__main {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 64rpx;
+  }
+
+  .app-field__label {
+    width: 170rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    flex-shrink: 0;
+  }
+
+  .app-field__input {
+    flex: 1;
+    height: 64rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  /* 组件内需自带 placeholder 样式：全局 class 无法穿透 isolated 作用域 */
+  .app-field__placeholder {
+    font-size: 28rpx;
+    color: #c2c6cf;
+  }
+
+  .app-field__clear {
+    width: 48rpx;
+    height: 48rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .app-field__clear-text {
+    font-size: 38rpx;
+    color: #c2c6cf;
+  }
+
+  .app-field__error {
+    padding-top: 8rpx;
+  }
+
+  .app-field__error-text {
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+</style>

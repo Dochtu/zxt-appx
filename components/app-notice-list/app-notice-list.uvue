@@ -1,0 +1,616 @@
+<template>
+  <!--
+    通知列表 · 迁移自 pages/notice/index.vue（535 行）
+
+    为什么拆成组件 + 页面壳：
+      老工程这个文件既是页面（pages/notice/index）又被 work/index 当组件用（<NoticeList>）。
+      如果保持单文件，搬 work/index 时只能整份复制，逻辑会出现两份。拆开后两边共用一份。
+
+    迁移点：
+    1. 选项式 → <script setup>；props 语义不变（active / beginTime / endTime / embedded）
+    2. uni-icons info → 文本占位
+    3. scoped + 外置 notice.scss → 内联平铺
+    4. `:class="{ x: y }"` 对象绑定保留（uvue 支持对象绑定，只有数组绑定受限）
+
+    逻辑全部保留，尤其：
+    - requestKey 请求序号：防止 reloadList 被 loading 闸门挡掉后列表清空却不再发请求（永久空白）
+    - 加载更多按主键去重：后端忽略 pageNum 反复返回同一页时会得到空结果并终止翻页
+    - 一键已读必须走数据层扫全量，不能只处理 this.list（列表只加载了一页）
+    - 检查表流转通知与问题台账通知是两条展示/跳转分支，不能混
+  -->
+  <view class="nl" :class="embedded ? 'nl--embedded' : ''">
+    <view v-if="list.length > 0" class="nl__toolbar">
+      <view
+        class="nl__mark-all"
+        :class="markingAll ? 'nl__mark-all--busy' : (unreadCount === 0 ? 'nl__mark-all--done' : '')"
+        @click="handleMarkAllRead"
+      >
+        <text class="nl__mark-all-text" :class="unreadCount === 0 ? 'nl__mark-all-text--done' : ''">{{ markingAll ? '处理中...' : '全部已读' }}</text>
+      </view>
+    </view>
+
+    <view v-if="list.length > 0" class="nl__list">
+      <view
+        v-for="(item, index) in list"
+        :key="item.noticeId || item.id || index"
+        class="nl__item"
+        @click="handleClick(item)"
+      >
+        <view class="nl__left">
+          <view class="nl__dot" :class="!item.isRead ? 'nl__dot--on' : ''"></view>
+          <view class="nl__info">
+            <view class="nl__header">
+              <text class="nl__title">{{ noticeTitle(item) }}</text>
+              <text class="nl__tag">{{ noticeTag(item) }}</text>
+            </view>
+            <view class="nl__risk">
+              <text class="nl__risk-label">{{ noticeBodyLabel(item) }}</text>
+              <text class="nl__risk-text">{{ noticeBodyText(item) }}</text>
+            </view>
+          </view>
+        </view>
+
+        <text class="nl__time">{{ formatTime(item.createTime || item.pushTime) }}</text>
+        <!-- 截止日期只对问题台账通知有意义：检查表流转没有这个属性 -->
+        <text v-if="!item.isInspectionForm" class="nl__deadline">{{ item.deadline || '暂无截止日期' }}</text>
+      </view>
+    </view>
+
+    <view v-if="list.length === 0 && !loading" class="nl__empty">
+      <text class="nl__empty-text">暂无消息通知</text>
+    </view>
+
+    <view v-if="list.length" class="nl__more" @click="loadMore">
+      <text class="nl__more-text" :class="canLoadMore ? 'nl__more-text--on' : ''">{{ loadMoreText }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch } from 'vue'
+  import { getNoticeList } from '@/api/notice'
+  import { getIssueDetail } from '@/api/issue'
+  import { cacheTaskDetail } from '@/utils/task-detail'
+  import { getPushTargetUrl, parsePayload, pickValue } from '@/utils/push'
+  import { isNoticeRead, markNoticeRead } from '@/utils/notice-read'
+  import { markAllNoticesRead } from '@/utils/notice-batch'
+  import { extractRows, extractTotal, getNoticeKey } from '@/utils/notice-payload'
+  import { hazardLevelDisplay } from '@/utils/safety-forms'
+  import {
+    FORM_KEY_TABS,
+    getFlowActionName,
+    getFormKeyLabel,
+    isValidFormKey
+  } from '@/utils/inspection-constant'
+
+  const props = defineProps({
+    active: { type: Boolean, default: true },
+    beginTime: { type: String, default: '' },
+    endTime: { type: String, default: '' },
+    embedded: { type: Boolean, default: false }
+  })
+
+  const PAGE_SIZE = 10
+  /** 分页诊断开关：真机上「后端少返」与「闸门误判」表现相同，打开可区分 */
+  const NOTICE_DEBUG = false
+
+  function formatDateTime(value) {
+    if (!value) return ''
+    return String(value).replace('T', ' ').split('.')[0]
+  }
+
+  /** 表类型短标签（日检表 / 周巡表 / 月调度表），找不到返回 '' */
+  function shortFormLabel(formKey) {
+    const matched = FORM_KEY_TABS.find(tab => tab.key === formKey)
+    return matched ? matched.label : ''
+  }
+
+  /** 是否检查表流转通知：多信号判定 */
+  function detectInspectionNotice(payload, item, formId, formKey) {
+    const bizRaw = pickValue(
+      payload.bizType, payload.biz_type, payload.noticeType, payload.notice_type,
+      item.bizType, item.noticeType
+    )
+    // 归一成纯小写字母数字再比：inspectionForm / inspection_form / INSPECTION-FORM 都能命中
+    const bizKey = String(bizRaw || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (bizKey && bizKey.indexOf('inspectionform') !== -1) return true
+
+    if (formId) return true
+    if (isValidFormKey(formKey)) return true
+
+    const page = pickValue(
+      payload.page, payload.targetPage, payload.url, payload.path,
+      item.page, item.targetPage
+    )
+    return String(page || '').indexOf('/pages/safety/') === 0
+  }
+
+  /** 检查表通知的标题与说明 */
+  function buildInspectionNoticeText(payload, item, formId, formKey) {
+    const shortLabel = shortFormLabel(formKey)
+    const fullLabel = pickValue(payload.formTitle, item.formTitle, getFormKeyLabel(formKey))
+    const tag = shortLabel || fullLabel || '检查表'
+
+    const action = pickValue(payload.action, payload.flowAction, item.action)
+    const actionName = action ? getFlowActionName(action) : ''
+    const who = pickValue(
+      payload.submitUserName, payload.confirmUserName, payload.rejectUserName,
+      payload.userName, payload.operatorName, item.submitUserName
+    )
+
+    let title = ''
+    if (who && actionName) {
+      title = who + actionName + '了' + tag
+    } else if (actionName) {
+      title = tag + actionName + '通知'
+    }
+    if (!title) title = pickValue(item.title, item.noticeTitle, shortLabel, fullLabel, '检查表流转通知')
+
+    const desc = pickValue(
+      payload.remark, payload.message, payload.desc, payload.content,
+      payload.nextStepTip, item.content, item.title
+    )
+
+    return {
+      isInspectionForm: true,
+      inspectionTag: tag,
+      inspectionTitle: String(title),
+      inspectionDesc: desc ? String(desc) : '点击查看该表单的当前状态',
+      inspectionUrl: formId
+        ? '/pages/safety/formDetail/index?formId=' + encodeURIComponent(formId)
+        : getPushTargetUrl(Object.assign({}, payload, { issueId: '', taskId: '' }))
+    }
+  }
+
+  function normalizeNotice(item) {
+    const data = item || {}
+    const payload = parsePayload(data.payload || data.params)
+    const buildingName = pickValue(data.bcName, data.bCName, data.buildingName)
+    const pointName = pickValue(data.checkpointName, data.checkPointName, data.pointName)
+    const checkpointName = pickValue(
+      data.buildingCheckpointName,
+      data.checkpointFullName,
+      [buildingName, pointName].filter(Boolean).join(' '),
+      pointName,
+      data.checkpointLocation,
+      data.location
+    )
+
+    const formId = pickValue(data.formId, data.form_id, payload.formId, payload.form_id)
+    const formKey = pickValue(data.formKey, data.form_key, payload.formKey, payload.form_key)
+    const isInspection = detectInspectionNotice(payload, data, formId, formKey)
+
+    const notice = Object.assign({}, data, {
+      payload,
+      issueId: pickValue(
+        data.issueId, data.issue_id, data.taskId, data.task_id,
+        payload.issueId, payload.issue_id, payload.taskId, payload.task_id
+      ),
+      checkpointName,
+      // 以码值为准（levelText 可能是旧措辞，仅作兜底）
+      riskLevel: hazardLevelDisplay(
+        pickValue(data.issueLevel, data.issue_level, payload.issueLevel, payload.issue_level),
+        pickValue(data.issueLevelDesc, data.levelText, data.riskLevel, data.severity, data.risk_level)
+      ),
+      deadline: formatDateTime(pickValue(data.deadline, data.deadlineTime, data.dueTime, data.endTime)),
+      riskContent: pickValue(
+        data.issueDesc, data.description, data.content, data.issueTitle,
+        data.riskContent, data.risk_content, data.title
+      )
+    }, isInspection ? buildInspectionNoticeText(payload, data, formId, formKey) : {})
+
+    notice.isRead = isNoticeRead(notice)
+    return notice
+  }
+
+  const list = ref([])
+  const page = ref(1)
+  const total = ref(0)
+  const loading = ref(false)
+  const hasMore = ref(true)
+  const markingAll = ref(false)
+  /** 请求序号：让后发起的请求作废在途的旧请求 */
+  let requestKey = 0
+
+  const unreadCount = computed(() => list.value.filter(item => !item.isRead).length)
+
+  const loadMoreText = computed(() => {
+    if (loading.value) return '加载中...'
+    return hasMore.value ? '点击加载更多' : '没有更多了'
+  })
+
+  const canLoadMore = computed(() => hasMore.value === true && loading.value === false)
+
+  function reloadList(reason) {
+    page.value = 1
+    hasMore.value = true
+    list.value = []
+    return loadList()
+  }
+
+  function loadList(isLoadMore, { keepOnError = false } = {}) {
+    const key = ++requestKey
+    loading.value = true
+    const pageNum = isLoadMore ? page.value + 1 : 1
+    const params = { pageNum, pageSize: PAGE_SIZE }
+    if (props.beginTime) params.beginTime = props.beginTime
+    if (props.endTime) params.endTime = props.endTime
+
+    return getNoticeList(params).then(res => {
+      if (key !== requestKey) return // 已被更新的请求取代
+      const rows = extractRows(res)
+      const totalValue = extractTotal(res)
+      const normalizedRows = rows.map(item => normalizeNotice(item))
+      let appendedCount = normalizedRows.length
+
+      if (NOTICE_DEBUG) {
+        console.log('[notice] loadList', { pageNum, rowsLength: rows.length, total: totalValue, isLoadMore })
+      }
+
+      // 0 仅表示「总数未知」，不参与翻页判定
+      total.value = totalValue === null ? 0 : totalValue
+
+      if (isLoadMore) {
+        // 按主键去重后追加：后端若忽略 pageNum 反复返回同一页，会得到空结果并触发终止
+        const seen = {}
+        list.value.forEach(item => {
+          const k = getNoticeKey(item)
+          if (k) seen[k] = true
+        })
+        const appended = normalizedRows.filter(item => {
+          const k = getNoticeKey(item)
+          if (!k) return true
+          if (seen[k]) return false
+          seen[k] = true
+          return true
+        })
+        appendedCount = appended.length
+        if (appendedCount) {
+          list.value = list.value.concat(appended)
+          page.value = pageNum
+        }
+      } else {
+        list.value = normalizedRows
+        page.value = pageNum
+      }
+
+      if (isLoadMore && !appendedCount) {
+        hasMore.value = false
+      } else if (totalValue !== null) {
+        hasMore.value = list.value.length < totalValue
+      } else {
+        hasMore.value = rows.length > 0
+      }
+    }).catch(e => {
+      if (key !== requestKey) return
+      console.error('[notice] loadList 出错:', e)
+      // 批量已读后回查失败时保留现有列表，让用户仍能重试。
+      if (!isLoadMore && !keepOnError) {
+        list.value = []
+        hasMore.value = false
+      }
+    }).then(() => {
+      if (key === requestKey) loading.value = false
+    })
+  }
+
+  function loadMore() {
+    if (loading.value || !hasMore.value) return
+    loadList(true)
+  }
+
+  function handleClick(item) {
+    markNoticeRead(item)
+    item.isRead = true
+    navigateByNotice(item)
+  }
+
+  /**
+   * 一键全部已读。
+   * 批量接口存在时一次请求解决；不存在时自动降级为逐页扫未读 + 限并发逐条已读。
+   * 列表只加载了一页，因此**不能**只处理 list —— 必须走数据层扫全量。
+   */
+  function handleMarkAllRead() {
+    if (markingAll.value) return
+    if (unreadCount.value === 0 && list.value.length > 0 && !hasMore.value) {
+      uni.showToast({ title: '当前列表已全部读', icon: 'none' })
+      return
+    }
+    markingAll.value = true
+    uni.showLoading({ title: '处理中...', mask: true })
+
+    return markAllNoticesRead({
+      beginTime: props.beginTime,
+      endTime: props.endTime
+    }).then(async res => {
+      if (res.failed > 0 || res.capped) {
+        const readKeys = new Set(res.readKeys)
+        list.value.forEach(item => {
+          if (readKeys.has(getNoticeKey(item))) item.isRead = true
+        })
+        await loadList(false, { keepOnError: true })
+      } else {
+        list.value.forEach(item => {
+          item.isRead = true
+        })
+      }
+      uni.hideLoading()
+      if (res.failed > 0) {
+        uni.showToast({ title: '已读 ' + res.done + ' 条，' + res.failed + ' 条未同步，请稍后重试', icon: 'none' })
+      } else if (!res.total) {
+        uni.showToast({ title: '没有未读通知', icon: 'none' })
+      } else if (res.capped) {
+        uni.showToast({ title: '已标记 ' + res.done + ' 条，剩余请再点一次', icon: 'none' })
+      } else {
+        uni.showToast({ title: '已全部标为已读', icon: 'success' })
+      }
+    }).catch(error => {
+      uni.hideLoading()
+      // 鉴权失效已由会话层统一处理，这里只兜普通失败
+      if (!(error && error.authFailReason)) {
+        uni.showToast({ title: '操作失败，请重试', icon: 'none' })
+      }
+    }).then(() => {
+      markingAll.value = false
+    })
+  }
+
+  function navigateByNotice(item) {
+    // 检查表流转通知没有 issueId，必须走自己的分支
+    if (item.isInspectionForm) {
+      const url = item.inspectionUrl
+      if (!url) {
+        uni.showToast({ title: '该通知缺少跳转信息，无法打开', icon: 'none' })
+        return
+      }
+      uni.navigateTo({ url, fail: () => uni.reLaunch({ url }) })
+      return
+    }
+
+    const issueId = item.issueId
+    const targetUrl = getPushTargetUrl(Object.assign({}, item.payload, { issueId, taskId: issueId }))
+
+    if (issueId) {
+      const finalUrl = targetUrl || ('/pages/taskView/index?issueId=' + encodeURIComponent(issueId))
+      uni.showLoading({ title: '加载中...', mask: true })
+      // 详情预加载：非关键请求，失败只记日志、不影响跳转
+      getIssueDetail(issueId, { silent: true }).then(res => {
+        const detail = res && res.data ? res.data : res
+        if (detail) cacheTaskDetail(detail)
+      }).catch(e => {
+        console.warn('[notice] 详情预加载失败(已忽略):', e)
+      }).then(() => {
+        uni.hideLoading()
+        uni.navigateTo({ url: finalUrl, fail: () => uni.reLaunch({ url: finalUrl }) })
+      })
+      return
+    }
+
+    if (targetUrl) {
+      uni.navigateTo({ url: targetUrl, fail: () => uni.reLaunch({ url: targetUrl }) })
+      return
+    }
+    uni.showToast({ title: '缺少任务ID，无法打开详情', icon: 'none' })
+  }
+
+  // ---- 通知展示分流（模板只取字段，不写判断）----
+
+  function noticeTitle(item) {
+    if (item && item.isInspectionForm) return item.inspectionTitle || '检查表流转通知'
+    return (item && item.checkpointName) || '检查点未命名'
+  }
+
+  function noticeTag(item) {
+    if (item && item.isInspectionForm) return item.inspectionTag || '检查表'
+    return (item && item.riskLevel) || '暂无'
+  }
+
+  function noticeBodyLabel(item) {
+    return item && item.isInspectionForm ? '事项' : '风险内容'
+  }
+
+  function noticeBodyText(item) {
+    if (item && item.isInspectionForm) return item.inspectionDesc || '点击查看该表单的当前状态'
+    return (item && item.riskContent) || '暂无风险内容'
+  }
+
+  function formatTime(timeStr) {
+    if (!timeStr) return ''
+    const date = new Date(String(timeStr).replace(/-/g, '/'))
+    if (isNaN(date.getTime())) return ''
+    const now = new Date()
+    const diff = now.getTime() - date.getTime()
+    const minute = 60 * 1000
+    const hour = 60 * minute
+    const day = 24 * hour
+    if (diff < minute) return '刚刚'
+    if (diff < hour) return Math.floor(diff / minute) + '分钟前'
+    if (diff < day) return Math.floor(diff / hour) + '小时前'
+    const year = date.getFullYear()
+    const month = String(date.getMonth() + 1).padStart(2, '0')
+    const d = String(date.getDate()).padStart(2, '0')
+    if (year === now.getFullYear()) return month + '-' + d
+    return year + '-' + month + '-' + d
+  }
+
+  // 切到通知 Tab：属于明确的用户意图，此时重置首屏是预期行为
+  watch(() => props.active, (val) => {
+    if (val) reloadList('tab-activate')
+  }, { immediate: true })
+
+  defineExpose({ reloadList, loadList })
+</script>
+
+<style lang="scss">
+  .nl {
+    /* 与全工程页面根容器同一口径：flex:1（= 1 1 0%）的 basis 0 会让高度锁死在父容器，
+       列表超出一屏时既不撑高宿主也不触发滚动 —— 通知页「滑不动」就是这个原因。
+       两个宿主都要这句：notice 页（页面滚动，父高度 auto）与任务中心（scroll-view 内滚）。 */
+    flex-grow: 1;
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+
+  .nl--embedded {
+    background-color: transparent;
+  }
+
+  .nl__toolbar {
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+    padding: 16rpx 24rpx 4rpx;
+  }
+
+  .nl__mark-all {
+    padding: 10rpx 24rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+  }
+
+  .nl__mark-all--busy {
+    opacity: 0.6;
+  }
+
+  /* 已全部读：置灰但保留可点（后端可能仍有跨端未同步的条目） */
+  .nl__mark-all--done {
+    background-color: #f2f4f7;
+  }
+
+  .nl__mark-all-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+    line-height: 32rpx;
+  }
+
+  .nl__mark-all-text--done {
+    color: #9aa3b1;
+  }
+
+  .nl__list {
+    padding: 0 24rpx;
+  }
+
+  .nl__item {
+    padding: 24rpx 0;
+    border-bottom: 1rpx solid #eef0f4;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  .nl__left {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .nl__dot {
+    width: 14rpx;
+    height: 14rpx;
+    margin-top: 12rpx;
+    margin-right: 12rpx;
+    border-radius: 999rpx;
+    background-color: transparent;
+  }
+
+  .nl__dot--on {
+    background-color: #d93b33;
+  }
+
+  .nl__info {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .nl__header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nl__title {
+    flex: 1;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    max-width: 420rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .nl__tag {
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #fdeceb;
+    color: #d93b33;
+    font-size: 20rpx;
+  }
+
+  .nl__risk {
+    margin-top: 10rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .nl__risk-label {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    margin-right: 12rpx;
+  }
+
+  .nl__risk-text {
+    flex: 1;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+  }
+
+  .nl__time {
+    margin-left: 16rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .nl__deadline {
+    width: 100%;
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .nl__empty {
+    padding: 100rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .nl__empty-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .nl__more {
+    padding: 24rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .nl__more-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .nl__more-text--on {
+    color: #1d6df2;
+  }
+</style>

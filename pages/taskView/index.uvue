@@ -1,0 +1,553 @@
+<template>
+  <!--
+    任务详情 · 迁移自 pages/taskView/index.vue（479 行）
+
+    页面职责只有三件事：拉详情 + 判定「当前账号能对这个任务做什么」+ 底部操作条。
+    展示部分交给 app-task-detail（合并了老工程三个展示组件）。
+
+    迁移点：
+    1. 选项式 → <script setup>；onLoad / onShow 用全局自动导入
+    2. confirmDialog(this, {...}) → confirmDialog({...})
+    3. `<button>` + loading/disabled → view 自绘
+    4. uni-icons spinner/info → 文本
+
+    业务判定全部**委托共享模块**，页面不自行推导：
+    - 能否审核：resolveCardReviewer + isReviewTask
+    - 能否整改：canCompleteTask
+    - 能否填表：resolveLinkageGate
+    这是原代码的硬约定（注释里写了「门禁唯一真源」），迁移时必须保留——
+    一旦页面自己写条件，就会出现「列表能点、详情不能点」这类无报错的不一致。
+  -->
+  <view class="tv">
+    <view v-if="task" class="tv__content">
+      <app-task-detail :task="task" />
+
+      <view v-if="canVerifyTask" class="tv__card">
+        <text class="tv__section">{{ reviewTitle }}</text>
+        <text class="tv__hint">{{ reviewHint }}</text>
+        <textarea
+          class="tv__textarea"
+          :value="verifyRemark"
+          :maxlength="200"
+          placeholder="请输入审核意见"
+          placeholder-class="tv__placeholder"
+          @input="onRemarkInput"
+        />
+        <view class="tv__verify-actions">
+          <view
+            v-for="action in verifyActions"
+            :key="action.result"
+            class="tv__verify-btn"
+            :class="[action.className, verifying ? 'tv__verify-btn--disabled' : '']"
+            @click="submitVerify(action.result)"
+          >
+            <text class="tv__verify-text" :class="action.textClass">{{ verifyingResult === action.result ? '提交中...' : action.text }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view v-if="reviewBlockedHint" class="tv__card">
+        <text class="tv__hint">{{ reviewBlockedHint }}</text>
+      </view>
+    </view>
+
+    <view v-else-if="loading" class="tv__empty">
+      <text class="tv__empty-text">加载中...</text>
+    </view>
+
+    <view v-else class="tv__empty">
+      <text class="tv__empty-text">未找到任务详情</text>
+    </view>
+
+    <view v-if="showCompleteAction || showFillFormAction" class="tv__bar">
+      <text class="tv__bar-tip">{{ bottomActionTip }}</text>
+      <view v-if="showFillFormAction" class="tv__bar-btn" @click="onFillFormTap">
+        <text class="tv__bar-btn-text">{{ navigating ? '打开中...' : fillActionText }}</text>
+      </view>
+      <view v-else class="tv__bar-btn" @click="onCompleteTap">
+        <text class="tv__bar-btn-text">{{ navigating ? '打开中...' : '去完成' }}</text>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getIssueDetail } from '@/api/issue'
+  import { updateBadgeCount } from '@/utils/badge'
+  import {
+    cacheTaskDetail,
+    getCachedTaskDetail,
+    normalizeTaskDetail,
+    canCompleteTask
+  } from '@/utils/task-detail'
+  import { useUserStore } from '@/store'
+  import { confirmDialog } from '@/utils/app-dialog'
+  import {
+    resolveLinkageGate,
+    resolveCardReviewer,
+    VERIFY_MODE,
+    resolveVerifyMode
+  } from '@/utils/task-form-linkage'
+  import {
+    VERIFY_LABEL,
+    VERIFY_PASS,
+    VERIFY_REJECT,
+    applyVerifyResult,
+    isReviewTask,
+    submitVerify as requestVerify
+  } from '@/utils/task-verify'
+
+  /** 码值、文案、状态迁移全部取自 utils/task-verify.js，与列表内联审核共用同一份定义 */
+  const VERIFY_ACTIONS = [
+    { result: VERIFY_REJECT, text: VERIFY_LABEL[VERIFY_REJECT], className: 'tv__verify-btn--reject', textClass: 'tv__verify-text--reject' },
+    { result: VERIFY_PASS, text: VERIFY_LABEL[VERIFY_PASS], className: 'tv__verify-btn--pass', textClass: 'tv__verify-text--pass' }
+  ]
+
+  const taskId = ref('')
+  const task = ref(null)
+  const loading = ref(true)
+  const verifyMode = ref(false)
+  const verifyRemark = ref('')
+  const verifying = ref(false)
+  const verifyingResult = ref('')
+  /** 「去完成」跳转在途：置灰按钮、防连点 */
+  const navigating = ref(false)
+  /** onShow 首帧与 onLoad 几乎同时到达，此时详情还在拉取，跳过第一次 */
+  let isFirstShow = true
+
+  // ---- 身份 ----
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  const currentUser = computed(() => {
+    // 与 accountRoleKey 一致：store 未安装/未就绪时 computed 抛错会让整页渲染失败
+    // （冷启动深链直达本页时真机上出现过空白页，审计 P2-12）
+    try {
+      const store = useUserStore()
+      return { userId: store.id, userName: store.name, accountRoleKey: accountRoleKey.value }
+    } catch (e) {
+      return { userId: '', userName: '', accountRoleKey: '' }
+    }
+  })
+
+  const issueId = computed(() => {
+    const t = task.value
+    return (t && (t.issueId || t.taskId)) || taskId.value
+  })
+
+  // ---- 审核判定 ----
+  const reviewEligibility = computed(() => {
+    if (!task.value) return null
+    let roles = []
+    try {
+      roles = useUserStore().roles || []
+    } catch (e) {
+      roles = []
+    }
+    return resolveCardReviewer(task.value, {
+      accountRoleKey: accountRoleKey.value,
+      roles,
+      // ★ 必须带 userId：审核权已收窄到「发起人本人」，只传角色会被误判
+      userId: currentUser.value.userId
+    })
+  })
+
+  const canVerifyTask = computed(() => {
+    if (!task.value) return false
+    if (!isReviewTask(task.value)) return false
+    if (typeof task.value.canVerify === 'boolean') return task.value.canVerify
+    const review = reviewEligibility.value
+    if (review && review.applicable) return review.allowed === true
+    return verifyMode.value
+  })
+
+  /** 审核区不出现时的原因（'' = 无需说明，整块不渲染）。 */
+  const reviewBlockedHint = computed(() => {
+    if (!verifyMode.value || !task.value) return ''
+    if (canVerifyTask.value) return ''
+    const review = reviewEligibility.value
+    if (review && review.applicable) return review.reason || '只有任务发起人可以审核本条任务'
+    // 「按钮消失必须配原因」是项目铁律，不能静默
+    return '只有任务发起人可以审核本条任务'
+  })
+
+  const verifyActions = VERIFY_ACTIONS
+
+  const reviewTitle = computed(() => {
+    const mode = reviewEligibility.value && reviewEligibility.value.mode
+    return mode === 'supervisor' ? '上级审核' : '发起人审核'
+  })
+
+  const reviewHint = computed(() => {
+    const mode = reviewEligibility.value && reviewEligibility.value.mode
+    if (mode === 'supervisor') {
+      return '发起人与处理人相同，不能自审自批，本条由你作为直接上级审核。'
+    }
+    return '你是本条任务的发起人。请核对处理人提交的整改说明与照片。'
+  })
+
+  // ---- 操作条判定 ----
+  const showCompleteAction = computed(() => {
+    if (verifyMode.value) return false
+    if (loading.value || !task.value) return false
+    return canCompleteTask(task.value, currentUser.value)
+  })
+
+  /** 本任务提交后是否没有审核环节（发起人 == 处理人） */
+  const selfDispatchNoVerify = computed(() => resolveVerifyMode(task.value) === VERIFY_MODE.NONE)
+
+  const completeTip = computed(() => {
+    const tail = selfDispatchNoVerify.value ? '提交后任务直接完成' : '提交后转发起人审核'
+    return '需填整改说明并拍照留证，' + tail
+  })
+
+  /** 「任务 → 检查表」联动的门禁结论 —— 本页唯一的填表状态来源 */
+  const linkageGate = computed(() => {
+    if (!task.value) return null
+    return resolveLinkageGate(task.value, {
+      accountRoleKey: accountRoleKey.value,
+      form: task.value.inspectionForm,
+      currentUser: currentUser.value
+    })
+  })
+
+  const showFillFormAction = computed(() => {
+    if (loading.value || !task.value) return false
+    return linkageGate.value ? linkageGate.value.canSubmitForm === true : false
+  })
+
+  const fillActionText = computed(() => {
+    return (linkageGate.value && linkageGate.value.actionText) || '去填写检查表'
+  })
+
+  /** 底部说明跟随当前实际出现的那个动作 */
+  const bottomActionTip = computed(() => {
+    if (showFillFormAction.value) {
+      return (linkageGate.value && linkageGate.value.reason) || '请填写并提交检查表'
+    }
+    return completeTip.value
+  })
+
+  // ---- 数据加载 ----
+  function applyDetail(detail) {
+    const cachedTaskId = cacheTaskDetail(detail)
+    task.value = normalizeTaskDetail(detail)
+    if (cachedTaskId && cachedTaskId !== taskId.value) {
+      taskId.value = cachedTaskId
+    }
+  }
+
+  function loadTask() {
+    if (!taskId.value) {
+      loading.value = false
+      return Promise.resolve()
+    }
+    loading.value = true
+    task.value = null
+
+    // 优先读缓存（通知列表点击时已预加载）
+    const cached = getCachedTaskDetail(taskId.value)
+    if (cached) {
+      task.value = cached
+      loading.value = false
+      silentRefresh()
+      return Promise.resolve()
+    }
+
+    return getIssueDetail(taskId.value).then(res => {
+      const detail = res && res.data ? res.data : res
+      applyDetail(detail)
+    }).catch(() => {
+      if (!task.value) {
+        uni.showToast({ title: '获取任务详情失败', icon: 'none' })
+      }
+    }).then(() => {
+      loading.value = false
+    })
+  }
+
+  function silentRefresh() {
+    return getIssueDetail(taskId.value).then(res => {
+      const detail = res && res.data ? res.data : res
+      applyDetail(detail)
+    }).catch(() => {
+      // 静默刷新失败不影响已有展示
+    })
+  }
+
+  /** 返回本页时的刷新：先吃本地缓存再对齐服务端 */
+  function refreshOnReturn() {
+    const cached = getCachedTaskDetail(taskId.value)
+    if (cached) task.value = cached
+    silentRefresh()
+  }
+
+  // ---- 交互 ----
+  function onRemarkInput(e) {
+    verifyRemark.value = e.detail.value
+  }
+
+  function onCompleteTap() {
+    if (navigating.value) return
+    // 详情可能来自缓存或推送直达：没有 ID 就没有整改对象
+    if (!issueId.value) {
+      uni.showToast({ title: '缺少任务ID', icon: 'none' })
+      return
+    }
+
+    confirmDialog({
+      title: '去完成整改',
+      content: completeTip.value,
+      tone: 'primary',
+      confirmText: '去完成',
+      cancelText: '再看看'
+    }).then(go => {
+      if (go) navigateToComplete()
+    })
+  }
+
+  function navigateToComplete() {
+    navigating.value = true
+    // 再写一次缓存：整改页 onLoad 先读缓存，能省掉一次白屏
+    cacheTaskDetail(task.value)
+    uni.navigateTo({
+      url: '/pages/taskReply/index?issueId=' + encodeURIComponent(issueId.value),
+      fail: () => {
+        uni.showToast({ title: '打开整改页失败，请重试', icon: 'none' })
+      },
+      complete: () => {
+        navigating.value = false
+      }
+    })
+  }
+
+  function onFillFormTap() {
+    if (navigating.value) return
+    const url = (linkageGate.value && linkageGate.value.actionUrl) || ''
+    if (!url) {
+      // 门禁说能填却没给 URL（理论不可达）→ 明确报错，不静默
+      uni.showToast({ title: '暂无可填写的检查表', icon: 'none' })
+      return
+    }
+    navigating.value = true
+    cacheTaskDetail(task.value)
+    uni.navigateTo({
+      url,
+      fail: () => {
+        uni.showToast({ title: '打开填写页失败，请重试', icon: 'none' })
+      },
+      complete: () => {
+        navigating.value = false
+      }
+    })
+  }
+
+  function submitVerify(verifyResult) {
+    if (verifying.value || !task.value) return
+    if (!issueId.value) {
+      uni.showToast({ title: '缺少问题ID', icon: 'none' })
+      return
+    }
+
+    verifying.value = true
+    verifyingResult.value = verifyResult
+
+    // 审核意见归一在共享出口内完成，本页不自行拼装载荷
+    requestVerify({
+      issueId: issueId.value,
+      verifyResult,
+      remark: verifyRemark.value
+    }).then(() => {
+      updateVerifiedTask(verifyResult, verifyRemark.value)
+      uni.showToast({ title: '审核已提交', icon: 'success' })
+      // 审核使未处理数变化，force=true 绕过 10s 节流立即刷新（否则要等 60s 定时器）
+      updateBadgeCount(true)
+    }).catch(error => {
+      uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
+    }).then(() => {
+      verifying.value = false
+      verifyingResult.value = ''
+    })
+  }
+
+  function updateVerifiedTask(verifyResult, remark) {
+    // 状态迁移 + 意见归一都在共享模块内完成 → 与列表内联审核写入的缓存完全一致
+    const updatedTask = applyVerifyResult(task.value, verifyResult, remark)
+    const cachedTaskId = cacheTaskDetail(updatedTask)
+    task.value = normalizeTaskDetail(updatedTask)
+    if (cachedTaskId && cachedTaskId !== taskId.value) {
+      taskId.value = cachedTaskId
+    }
+  }
+
+  onLoad((options) => {
+    const opts = options || {}
+    const rawId = opts.issueId || opts.taskId || ''
+    try {
+      taskId.value = decodeURIComponent(rawId)
+    } catch (e) {
+      taskId.value = rawId
+    }
+    verifyMode.value = opts.mode === 'verify' || opts.verify === '1'
+    loadTask()
+  })
+
+  onShow(() => {
+    // 首次 onShow 紧随 onLoad，详情正在加载，跳过；之后每次返回本页都刷新一次
+    if (isFirstShow) {
+      isFirstShow = false
+      return
+    }
+    if (taskId.value) refreshOnReturn()
+  })
+</script>
+
+<style lang="scss">
+  .tv {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding: 24rpx 24rpx 180rpx;
+  }
+
+  .tv__content {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tv__card {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .tv__section {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .tv__hint {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 36rpx;
+  }
+
+  .tv__textarea {
+    margin-top: 16rpx;
+    width: 100%;
+    height: 160rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f5f6f8;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .tv__placeholder {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .tv__verify-actions {
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .tv__verify-btn {
+    flex: 1;
+    height: 80rpx;
+    margin-right: 16rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tv__verify-btn--reject {
+    background-color: #fdeceb;
+  }
+
+  .tv__verify-btn--pass {
+    background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .tv__verify-btn--disabled {
+    opacity: 0.6;
+  }
+
+  .tv__verify-text {
+    font-size: 28rpx;
+  }
+
+  .tv__verify-text--reject {
+    color: #d93b33;
+  }
+
+  .tv__verify-text--pass {
+    color: #ffffff;
+  }
+
+  .tv__empty {
+    padding: 120rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .tv__empty-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .tv__bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 20rpx 24rpx 32rpx;
+    background-color: #ffffff;
+    box-shadow: 0 -6rpx 24rpx rgba(34, 44, 70, 0.06);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tv__bar-tip {
+    font-size: 22rpx;
+    color: #9aa3b1;
+    text-align: center;
+    margin-bottom: 12rpx;
+  }
+
+  .tv__bar-btn {
+    height: 88rpx;
+    border-radius: 16rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tv__bar-btn-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+</style>

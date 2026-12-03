@@ -1,0 +1,57 @@
+<template>
+  <view class="aua" :style="avatarStyle">
+    <image v-if="showImage" class="aua__image" :src="src" mode="aspectFill" @error="handleImageError" />
+    <text v-else class="aua__name" :style="nameStyle">{{ layout.text }}</text>
+  </view>
+</template>
+
+<script setup>
+  import { computed, ref } from 'vue'
+  import { getNameAvatarLayout, isDefaultAvatar } from '@/utils/avatar'
+
+  const props = defineProps({
+    src: { type: String, default: '' },
+    name: { type: String, default: '' },
+    size: { type: Number, default: 88 },
+    unit: { type: String, default: 'rpx' },
+    radius: { type: Number, default: -1 }
+  })
+  const failedSrc = ref('')
+  const showImage = computed(() => !isDefaultAvatar(props.src) && props.src !== failedSrc.value)
+  const layout = computed(() => getNameAvatarLayout(props.name))
+  const avatarStyle = computed(() => {
+    const radius = props.radius < 0 ? props.size / 2 : props.radius
+    return 'width:' + props.size + props.unit + ';height:' + props.size + props.unit +
+      ';border-radius:' + radius + props.unit + ';'
+  })
+  const nameStyle = computed(() => {
+    const fontSize = props.size * layout.value.fontScale
+    return 'font-size:' + fontSize + props.unit + ';line-height:' + (fontSize * 1.2) + props.unit + ';'
+  })
+
+  function handleImageError() {
+    failedSrc.value = props.src
+  }
+</script>
+
+<style lang="scss">
+  .aua {
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background-color: #eaf2ff;
+  }
+
+  .aua__image {
+    width: 100%;
+    height: 100%;
+  }
+
+  .aua__name {
+    width: 88%;
+    text-align: center;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+</style>

@@ -1,0 +1,335 @@
+<template>
+  <!--
+    检查表填写落地页 · 迁移自 pages/safety/fill/index.vue（343 行）
+    它是「任务 → 检查表」联动的**唯一录入口**。
+
+    迁移点：
+    1. 选项式 → <script setup>；SafetyRoleForm → app-safety-role-form
+    2. `<button>` → view；uni-icons → 文本符号
+    3. `loadTask` 的 async/try → Promise 链（保持「静默刷新失败不清数据」的语义）
+    4. scoped + 外置 safetyRole.scss → 内联平铺
+
+    保留的三态区分：
+    - 首屏加载中：只显示「加载中...」
+    - 取数失败：显示「加载失败，点击重试」，**绝不显示「未找到任务」**
+      （混同后用户无法判断是任务真没了还是没取到，后者只需再点一次，渲染成前者会让人直接放弃）
+    - 门禁未开：锁态卡必须显式说明为什么不能填，否则用户面对空白页会以为 App 坏了
+  -->
+  <view class="sfp">
+    <view v-if="task" class="sfp__brief">
+      <view class="sfp__brief-head">
+        <text class="sfp__brief-title">{{ task.title }}</text>
+        <text class="sfp__brief-status">{{ task.statusText }}</text>
+      </view>
+      <text v-if="task.locationText" class="sfp__brief-meta">{{ task.locationText }}</text>
+    </view>
+
+    <view v-if="loading && !task" class="sfp__state">
+      <text class="sfp__state-text">加载中...</text>
+    </view>
+
+    <view v-else-if="loadError" class="sfp__state" @click="reload">
+      <text class="sfp__state-text sfp__state-text--error">加载失败，点击重试</text>
+    </view>
+
+    <view v-else-if="!task" class="sfp__state">
+      <text class="sfp__state-title">未找到任务</text>
+      <text class="sfp__state-desc">请从「我的任务」重新进入</text>
+    </view>
+
+    <view v-else>
+      <view v-if="canSubmitForm" class="sfp__form">
+        <app-safety-role-form
+          :role-key="accountRoleKey"
+          :task-id="taskId"
+          :task-form-key="gate.formKey"
+        />
+      </view>
+
+      <view v-else class="sfp__gate">
+        <view class="sfp__gate-head">
+          <text class="sfp__gate-icon" :style="'color:' + gateColor">{{ gateIconText }}</text>
+          <text class="sfp__gate-title" :style="'color:' + gateColor">{{ gateTitle }}</text>
+        </view>
+        <text class="sfp__gate-reason">{{ gate.reason }}</text>
+
+        <!-- 主操作：可办理 → 去完成；已提交/已确认 → 查看检查表；
+             其余无对应动作，此时不渲染按钮比渲染一个灰按钮好懂 -->
+        <view v-if="gate.actionText && gate.actionUrl" class="sfp__gate-actions">
+          <view class="sfp__gate-btn" @click="openAction">
+            <text class="sfp__gate-btn-text">{{ gate.actionText }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getIssueDetail } from '@/api/issue'
+  import { cacheTaskDetail, getCachedTaskDetail, normalizeTaskDetail } from '@/utils/task-detail'
+  import { LINKAGE_GATE, resolveLinkageGate } from '@/utils/task-form-linkage'
+  import { useUserStore } from '@/store'
+
+  /** 门禁枚举 → 锁态卡的标题与视觉基调 */
+  const GATE_PRESENTATION = {
+    [LINKAGE_GATE.CAN_HANDLE]: { title: '任务待办理', icon: '!', color: '#db6d36' },
+    [LINKAGE_GATE.AWAIT_VERIFY]: { title: '等待发起人审核', icon: '…', color: '#1d6df2' },
+    [LINKAGE_GATE.FORM_DONE]: { title: '检查表已流转', icon: '✓', color: '#2f8f5b' },
+    [LINKAGE_GATE.BLOCKED]: { title: '暂不可填写', icon: 'i', color: '#9aa0aa' }
+  }
+  const GATE_FALLBACK = { title: '暂不可填写', icon: 'i', color: '#9aa0aa' }
+
+  const taskId = ref('')
+  const task = ref(null)
+  const loading = ref(true)
+  const loadError = ref(false)
+
+  /** 当前身份 —— 表由身份决定，不由本页决定 */
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  /** 当前登录用户，交给门禁做待办人归属比对（与 taskView 同口径） */
+  const currentUser = computed(() => {
+    try {
+      const store = useUserStore()
+      return { userId: store.id, userName: store.name, accountRoleKey: accountRoleKey.value }
+    } catch (e) {
+      return {}
+    }
+  })
+
+  /** 门禁结论 —— 本页唯一的状态来源 */
+  const gate = computed(() => {
+    if (!task.value) return null
+    return resolveLinkageGate(task.value, {
+      accountRoleKey: accountRoleKey.value,
+      form: task.value.inspectionForm,
+      currentUser: currentUser.value
+    })
+  })
+
+  const canSubmitForm = computed(() => !!(gate.value && gate.value.canSubmitForm))
+
+  const gatePresentation = computed(() => {
+    const key = gate.value && gate.value.gate
+    return GATE_PRESENTATION[key] || GATE_FALLBACK
+  })
+
+  const gateTitle = computed(() => gatePresentation.value.title)
+  const gateIconText = computed(() => gatePresentation.value.icon)
+  const gateColor = computed(() => gatePresentation.value.color)
+
+  function reload() {
+    loadTask()
+  }
+
+  /**
+   * 取任务详情。
+   * @param {Object} [options] { silent } silent=true 时不显示 loading 态（用于返回后的静默刷新）
+   */
+  function loadTask(options) {
+    const opts = options || {}
+    if (!taskId.value) {
+      loading.value = false
+      loadError.value = false
+      return Promise.resolve()
+    }
+
+    const silent = opts.silent === true
+    if (!silent) loading.value = true
+    loadError.value = false
+
+    // 先吃本地缓存：详情页写过缓存时首帧就能渲染出任务卡，不白屏
+    if (!task.value) {
+      const cached = getCachedTaskDetail(taskId.value)
+      if (cached) task.value = cached
+    }
+
+    return getIssueDetail(taskId.value, { silent }).then(res => {
+      const detail = res && res.data ? res.data : res
+      cacheTaskDetail(detail)
+      task.value = normalizeTaskDetail(detail)
+    }).catch(() => {
+      // ★ 静默刷新失败时保留已有数据，只标记错误（有数据还显示「加载失败」是误导）
+      if (!task.value) loadError.value = true
+    }).then(() => {
+      loading.value = false
+    })
+  }
+
+  /** 执行门禁给的主操作（去完成 / 查看检查表） */
+  function openAction() {
+    const url = gate.value && gate.value.actionUrl
+    if (!url) return
+    uni.navigateTo({
+      url,
+      fail: () => {
+        uni.showToast({ title: '打开失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  onLoad((options) => {
+    const opts = options || {}
+    const raw = opts.taskId || opts.issueId || ''
+    try {
+      taskId.value = decodeURIComponent(raw)
+    } catch (e) {
+      taskId.value = raw
+    }
+    loadTask()
+  })
+
+  onShow(() => {
+    // 首帧 onShow 紧随 onLoad，详情还在路上——跳过；之后每次返回都重新判定门禁
+    if (task.value) loadTask({ silent: true })
+  })
+</script>
+
+<style lang="scss">
+  .sfp {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding-bottom: 40rpx;
+  }
+
+  .sfp__brief {
+    margin: 24rpx 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sfp__brief-head {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+
+  .sfp__brief-title {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .sfp__brief-status {
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .sfp__brief-meta {
+    margin-top: 10rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .sfp__state {
+    padding: 100rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .sfp__state-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .sfp__state-text--error {
+    color: #d93b33;
+  }
+
+  .sfp__state-title {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .sfp__state-desc {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .sfp__form {
+    margin-top: 16rpx;
+  }
+
+  .sfp__gate {
+    margin: 24rpx 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sfp__gate-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sfp__gate-icon {
+    width: 40rpx;
+    height: 40rpx;
+    margin-right: 12rpx;
+    border-radius: 999rpx;
+    background-color: #f4f6fa;
+    font-size: 24rpx;
+    text-align: center;
+  }
+
+  .sfp__gate-title {
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .sfp__gate-reason {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 42rpx;
+  }
+
+  .sfp__gate-actions {
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .sfp__gate-btn {
+    height: 80rpx;
+    padding: 0 40rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sfp__gate-btn-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+</style>

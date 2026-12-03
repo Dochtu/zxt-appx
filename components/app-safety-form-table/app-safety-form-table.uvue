@@ -1,0 +1,1516 @@
+<template>
+  <!--
+    安全检查表单渲染器 · 迁移自 components/SafetyFormTable/SafetyFormTable.vue（877 行）
+
+    按 schema 顺序渲染 8 种块：section / caption / table / metrics / textarea / fields / check / sign（+ spacer）。
+
+    迁移点：
+    1. 选项式 → <script setup>；`created`/`beforeUnmount` → setup 内注册 + onUnmounted
+    2. SignaturePad → app-signature-pad；TimeWheelPicker → app-time-wheel-picker
+    3. `this.$emit('change', ...)` → emit；`model` 仍按引用就地改写（不重新赋值 prop）
+    4. scoped + 外置样式 → 内联平铺
+    5. 记录块/自动行/状态徽章等判定全部委托 utils/safety-forms 与 utils/safety-check-rows
+
+    保留的三处关键设计（原注释标注过）：
+    - `rowKeyOf` 用 recordId 而非行号：自动行按时间倒序重排时，用行号做 key 会让整表重绘
+    - `displayColumns` 只在**展示层**把「状态」列提到序号后；导出仍走 block.columns，纸面版式不变
+    - 自动行不给删除，只给「查看」：它是任务链路的事实，删了下次进页还会回来
+  -->
+  <view class="sf" :class="(formKey === 'weekly' || formKey === 'daily') ? 'sf--uniform' : ''">
+    <view class="sf__head" :class="isDailyForm ? 'sf__head--daily' : ''">
+      <view class="sf__head-main">
+        <text class="sf__title">{{ form.name || form.title }}</text>
+        <text v-if="form.name" class="sf__subtitle">{{ form.title }}</text>
+      </view>
+      <view v-if="showOneKeyFill" class="sf__fillbtn" :class="fillLoading ? 'sf__fillbtn--busy' : ''" @click="onOneKeyFill">
+        <app-icon name="refresh" :size="28" color="#1d6df2" />
+        <text class="sf__fillbtn-text">{{ fillLoading ? '同步中' : '同步记录' }}</text>
+      </view>
+    </view>
+
+    <view v-if="form.headerFields && form.headerFields.length" class="sf__header-fields">
+      <view
+        v-for="field in form.headerFields"
+        :key="field.key"
+        class="sf-field"
+        :class="field.full ? 'sf-field--full' : ''"
+      >
+        <text v-if="!field.labelHidden" class="sf-field__label">{{ field.label }}</text>
+        <text v-else class="sf-field__label sf-field__label--inline">{{ field.label }}</text>
+        <view class="sf-field__control">
+          <input
+            v-if="field.inputType === 'text' || field.inputType === 'sign'"
+            class="sf-input"
+            :disabled="readonly"
+            :value="text(model[field.key])"
+            :placeholder="field.placeholder || '请输入'"
+            placeholder-class="sf-ph"
+            @input="onFieldInput(field.key, $event)"
+          />
+          <picker
+            v-else-if="field.inputType === 'date'"
+            mode="date"
+            :disabled="readonly"
+            :value="text(model[field.key])"
+            @change="onFieldInput(field.key, $event)"
+          >
+            <view class="sf-picker" :class="text(model[field.key]) ? '' : 'sf-picker--empty'">
+              <text class="sf-picker-text">{{ text(model[field.key]) || (field.placeholder || '请选择日期') }}</text>
+            </view>
+          </picker>
+          <app-time-wheel-picker
+            v-else-if="field.inputType === 'time'"
+            :disabled="readonly"
+            :value="text(model[field.key])"
+            @change="onFieldInput(field.key, $event)"
+          >
+            <view class="sf-picker" :class="text(model[field.key]) ? '' : 'sf-picker--empty'">
+              <text class="sf-picker-text">{{ text(model[field.key]) || (field.placeholder || '请选择时间') }}</text>
+            </view>
+          </app-time-wheel-picker>
+          <input
+            v-else
+            class="sf-input"
+            :disabled="readonly"
+            :value="text(model[field.key])"
+            :placeholder="field.placeholder || '请输入'"
+            placeholder-class="sf-ph"
+            @input="onFieldInput(field.key, $event)"
+          />
+        </view>
+      </view>
+    </view>
+
+    <view v-for="(block, blockIndex) in form.blocks" :key="'block-' + blockIndex">
+      <view v-if="block.type === 'section'" class="sf-section">
+        <text class="sf-section__text">{{ block.text }}</text>
+      </view>
+
+      <view v-else-if="block.type === 'caption'" class="sf-caption">
+        <text class="sf-caption__text">{{ block.text }}</text>
+      </view>
+
+      <view v-else-if="block.type === 'table'" class="sf-table-wrap" :class="isRecordBlock(block) ? 'sf-table-wrap--record' : ''">
+        <view v-if="isRecordBlock(block)" class="sf-recbar">
+          <view class="sf-recbar__main">
+            <text class="sf-recbar__title">{{ block.title || '检查记录' }}</text>
+            <text class="sf-recbar__desc">{{ recordDesc }}</text>
+          </view>
+          <view v-if="canEditRows" class="sf-recbar__btn" @click="goSafetyCheck">
+            <text class="sf-recbar__btn-text">＋ {{ block.actionLabel || '安全检查' }}</text>
+          </view>
+        </view>
+
+        <view v-if="isRecordBlock(block) && checkError" class="sf-recbar__state" @click="loadCheckRows">
+          <text class="sf-recbar__state-text sf-recbar__state-text--error">检查记录未能加载，点击重试</text>
+        </view>
+        <view v-else-if="isRecordBlock(block) && checkLoading" class="sf-recbar__state">
+          <text class="sf-recbar__state-text">正在加载检查记录...</text>
+        </view>
+
+        <!-- ★ 记录块空数据时也要渲染表头（见下方空行提示），不再整表隐藏 -->
+        <scroll-view v-if="showTable(block)" class="sf-table-scroll" direction="horizontal">
+          <view class="sf-table" :style="'width:' + tableWidth(block)">
+            <view class="sf-table__row sf-table__row--head">
+              <!-- ★ 每个表头单元格都用 view 包 text，不能直接把 <text> 当单元格：
+                   <text> 自身不是 flex 容器，align-items 对它内部的文字无效，
+                   行被 86rpx 行高撑起后文字停在顶部（padding 之后），
+                   而序号这种 view+text 的结构是居中 —— 两者并排就是「序号偏低、其它偏高」 -->
+              <view class="sf-table__cell sf-table__th sf-table__cell--idx">
+                <text class="sf-table__th-text">序号</text>
+              </view>
+              <view
+                v-for="col in displayColumns(block)"
+                :key="col.key"
+                class="sf-table__cell sf-table__th"
+                :style="'width:' + columnWidth(col) + 'rpx;'"
+              >
+                <text class="sf-table__th-text">{{ col.label }}</text>
+              </view>
+              <view v-if="canEditRows" class="sf-table__cell sf-table__th sf-table__cell--op">
+                <text class="sf-table__th-text">操作</text>
+              </view>
+            </view>
+
+            <view
+              v-for="(row, rowIndex) in rowsOf(block)"
+              :key="rowKeyOf(row, blockIndex, rowIndex)"
+              class="sf-table__row"
+              :class="[isAutoRow(row) ? 'sf-table__row--auto' : '', rowIndex % 2 === 1 ? 'sf-table__row--stripe' : '', isFreshRow(row) ? 'sf-table__row--fresh' : '', isUpdatedRow(row) ? 'sf-table__row--updated' : '']"
+            >
+              <view class="sf-table__cell sf-table__cell--idx">
+                <text class="sf-table__idx-text">{{ rowIndex + 1 }}</text>
+              </view>
+
+              <view
+                v-for="col in displayColumns(block)"
+                :key="col.key"
+                class="sf-table__cell"
+                :style="'width:' + columnWidth(col) + 'rpx;'"
+              >
+                <view v-if="readonly || cellLocked(row, col)">
+                  <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + checkStatusTone(row[col.key])">{{ cellText(col, row) || '—' }}</text>
+                  <text v-else class="sf-celltext">{{ cellText(col, row) || '—' }}</text>
+                </view>
+
+                <picker
+                  v-else-if="col.inputType === 'select'"
+                  mode="selector"
+                  :disabled="readonly"
+                  :range="col.options"
+                  range-key="label"
+                  :value="selectIndex(col, row[col.key])"
+                  @change="onCellSelect(block.key, rowIndex, col.key, col, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ selectOptionLabel(col, row[col.key]) || '请选择' }}</text>
+                  </view>
+                </picker>
+
+                <picker
+                  v-else-if="col.inputType === 'date'"
+                  mode="date"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  @change="onCellInput(block.key, rowIndex, col.key, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ text(row[col.key]) || '选择日期' }}</text>
+                  </view>
+                </picker>
+
+                <app-time-wheel-picker
+                  v-else-if="col.inputType === 'time'"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  @change="onCellInput(block.key, rowIndex, col.key, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ text(row[col.key]) || '选择时间' }}</text>
+                  </view>
+                </app-time-wheel-picker>
+
+                <textarea
+                  v-else-if="col.inputType === 'textarea'"
+                  class="sf-textarea"
+                  :disabled="readonly"
+                  :maxlength="600"
+                  :value="text(row[col.key])"
+                  placeholder="请输入"
+                  placeholder-class="sf-ph"
+                  @input="onCellInput(block.key, rowIndex, col.key, $event)"
+                />
+
+                <input
+                  v-else
+                  class="sf-input sf-input--cell"
+                  :type="col.inputType === 'number' ? 'number' : 'text'"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  placeholder="请输入"
+                  placeholder-class="sf-ph"
+                  @input="onCellInput(block.key, rowIndex, col.key, $event)"
+                />
+              </view>
+
+              <view v-if="canEditRows" class="sf-table__cell sf-table__cell--op">
+                <!-- 自动行不给删：它是任务链路的事实，删了下次进页还会回来 -->
+                <text v-if="isAutoRow(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
+                <text v-else class="sf-rowbtn sf-rowbtn--danger" @click="onRemoveRow(block, rowIndex)">删除</text>
+              </view>
+            </view>
+          </view>
+        </scroll-view>
+
+        <!-- 表头和数据行共用横向滚动区域，空表也可以左右查看列名。 -->
+        <view v-if="showTable(block) && tableOverflows(block)" class="sf-table-scrollhint">
+          <text class="sf-table-scrollhint__text">← 左右滑动查看全部列 →</text>
+        </view>
+
+        <!-- 一行都没有时：表头照常显示（看得出列结构），提示放在表格外按屏宽居中。
+             ★ 不能塞进表体 —— 这张表总宽约 1630rpx，竖屏下居中文字会落到屏幕外 -->
+        <view v-if="showTable(block) && !rowsOf(block).length && (!isRecordBlock(block) || (!checkLoading && !checkError))" class="sf-table-empty">
+          <text class="sf-table-empty__text">{{ emptyRowText(block) }}</text>
+        </view>
+
+        <view v-if="canEditRows" class="sf-addrow" :class="isRecordBlock(block) ? 'sf-addrow--record' : ''">
+          <view class="sf-addrow__btn" @click="onAddRow(block)">
+            <text class="sf-addrow__text">{{ isRecordBlock(block) ? '＋ 手动补录' : '＋ 新增一行' }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view v-else-if="block.type === 'metrics'" class="sf-metrics">
+        <view v-for="item in block.items" :key="item.key" class="sf-metric">
+          <text class="sf-metric__label">{{ item.label }}</text>
+          <view class="sf-metric__control">
+            <text v-if="item.inputType === 'computed'" class="sf-metric__computed">{{ computedValue(item.key) === '' ? '—' : computedValue(item.key) }}</text>
+            <input
+              v-else
+              class="sf-input sf-input--metric"
+              :type="item.inputType === 'number' ? 'number' : 'text'"
+              :disabled="readonly"
+              :value="text(model[item.key])"
+              placeholder="—"
+              placeholder-class="sf-ph"
+              @input="onFieldInput(item.key, $event)"
+            />
+            <text class="sf-metric__unit">{{ item.unit }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view v-else-if="block.type === 'textarea'" class="sf-textblock">
+        <textarea
+          class="sf-textblock__input"
+          :disabled="readonly"
+          :maxlength="2000"
+          :value="text(model[block.key])"
+          placeholder="请填写"
+          placeholder-class="sf-ph"
+          @input="onFieldInput(block.key, $event)"
+        />
+      </view>
+
+      <view v-else-if="block.type === 'fields'" class="sf-fields">
+        <view v-for="field in block.fields" :key="field.key" class="sf-field" :class="field.full ? 'sf-field--full' : ''">
+          <text class="sf-field__label">{{ field.label }}</text>
+          <view class="sf-field__control">
+            <picker
+              v-if="field.inputType === 'date'"
+              mode="date"
+              :disabled="readonly"
+              :value="text(model[field.key])"
+              @change="onFieldInput(field.key, $event)"
+            >
+              <view class="sf-picker" :class="text(model[field.key]) ? '' : 'sf-picker--empty'">
+                <text class="sf-picker-text">{{ text(model[field.key]) || '请选择日期' }}</text>
+              </view>
+            </picker>
+            <input
+              v-else
+              class="sf-input"
+              :disabled="readonly"
+              :value="text(model[field.key])"
+              :placeholder="field.placeholder || '请输入'"
+              placeholder-class="sf-ph"
+              @input="onFieldInput(field.key, $event)"
+            />
+          </view>
+        </view>
+      </view>
+
+      <view
+        v-else-if="block.type === 'check'"
+        class="sf-check"
+        :class="model[block.key] ? 'sf-check--selected' : (readonly ? 'sf-check--readonly' : '')"
+        @click="onToggleCheck(block.key)"
+      >
+        <view class="sf-check__indicator" :class="model[block.key] ? 'sf-check__indicator--on' : ''">
+          <text v-if="model[block.key]" class="sf-check__tick">✓</text>
+        </view>
+        <view class="sf-check__copy">
+          <text class="sf-check__label">{{ readonly ? block.label : (block.title || block.label) }}</text>
+          <text v-if="!readonly && block.hint" class="sf-check__hint">{{ model[block.key] ? '已选择，点击可取消' : block.hint }}</text>
+        </view>
+      </view>
+
+      <view v-else-if="block.type === 'sign'" class="sf-signs" :class="isDailyForm ? 'sf-signs--daily' : ''">
+        <view
+          v-for="field in visibleFields(block.fields)"
+          :key="field.key"
+          class="sf-sign"
+          :class="field.inputType === 'sign' ? 'sf-sign--pad' : ''"
+        >
+          <view v-if="field.inputType === 'sign'" class="sf-sign__stack">
+            <text class="sf-sign__label">{{ field.label }}</text>
+            <app-signature-pad
+              :canvas-id="signCanvasId(field.key)"
+              :value="text(model[field.key])"
+              :readonly="readonly"
+              :placeholder="field.placeholder || '在此手写签名'"
+              @change="onSignChange(field.key, $event)"
+            />
+          </view>
+
+          <view v-else class="sf-sign__row">
+            <text class="sf-sign__label">{{ field.label }}</text>
+            <picker
+              v-if="field.inputType === 'date'"
+              mode="date"
+              :disabled="readonly"
+              :value="text(model[field.key])"
+              @change="onFieldInput(field.key, $event)"
+            >
+              <view class="sf-picker sf-picker--sign" :class="text(model[field.key]) ? '' : 'sf-picker--empty'">
+                <text class="sf-picker-text">{{ text(model[field.key]) || '请选择日期' }}</text>
+              </view>
+            </picker>
+            <input
+              v-else
+              class="sf-input sf-input--sign"
+              :disabled="readonly"
+              :value="text(model[field.key])"
+              :placeholder="field.placeholder || '请输入'"
+              placeholder-class="sf-ph"
+              @input="onFieldInput(field.key, $event)"
+            />
+          </view>
+
+          <text v-if="field.hint" class="sf-sign__hint">{{ field.hint }}</text>
+        </view>
+      </view>
+
+      <view v-else-if="block.type === 'spacer'" class="sf-spacer" :style="'height:' + ((block.count || 1) * 12) + 'px;'"></view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch, onUnmounted } from 'vue'
+  import {
+    getSafetyForm,
+    addTableRow,
+    removeTableRow,
+    computeFieldMap,
+    selectOptionLabel,
+    isRecordBlock,
+    normalizeCheckRecordStatus,
+    visibleTableColumns,
+    CHECK_RECORD_STATUS
+  } from '@/utils/safety-forms'
+  import {
+    CHECK_ROWS_REFRESH_EVENT,
+    fetchCheckRows,
+    mergeCheckRows,
+    upsertCheckRows,
+    isAutoRow,
+    checkStatusTone,
+    todayDate,
+    nowTime
+  } from '@/utils/safety-check-rows'
+  import { dayKey, dayRange } from '@/utils/safety-form-period'
+
+  /** 「安全检查」发布页：本组件只负责跳过去，不复制它的表单 */
+  const SAFETY_CHECK_URL = '/pages/work/publishtask/publishtask'
+
+  const IDX_COL_WIDTH = 70
+  const OP_COL_WIDTH = 110
+  /** 列未声明 width 时的兜底宽度：表头与数据行共用，杜绝塌列 */
+  const DEFAULT_COL_WIDTH = 180
+
+  /** 组件实例序号：同页面多个签名位不能共用画布 */
+  let SIGN_PAD_SEQ = 0
+
+  const props = defineProps({
+    /** 表单类型：daily | weekly | monthly */
+    formKey: { type: String, required: true },
+    /** createSafetyFormModel() 的结果；组件就地改写其字段（对象引用），不重新赋值 prop */
+    model: { type: Object, required: true },
+    /** 只读模式（查看已提交与汇总预览） */
+    readonly: { type: Boolean, default: false },
+    /** 是否允许增删行（汇总类页面通常只读） */
+    editableRows: { type: Boolean, default: true },
+    /** 草稿恢复的记录在后台同步缺少对应行时继续保留。 */
+    preserveRecords: { type: Boolean, default: false },
+    /** 签字块里不渲染的字段 key */
+    hiddenFieldKeys: { type: Array, default: () => [] }
+  })
+
+  const emit = defineEmits(['change'])
+
+  const signUid = (SIGN_PAD_SEQ += 1)
+  const checkLoading = ref(false)
+  /** 检查记录取数失败——必须显式提示，不能静默当成「今天没有检查」 */
+  const checkError = ref(false)
+  const fillLoading = ref(false)
+  /** 刚被「一键填充」补进来的行（recordId 列表），用于 2 秒高亮 */
+  const freshIds = ref([])
+  const updatedIds = ref([])
+  let freshTimer = null
+
+  const form = computed(() => {
+    return getSafetyForm(props.formKey) || {
+      key: props.formKey,
+      attachment: '',
+      title: '',
+      name: '',
+      moduleName: '',
+      roleBar: '',
+      desc: '',
+      headerFields: [],
+      blocks: []
+    }
+  })
+
+  const isDailyForm = computed(() => props.formKey === 'daily')
+
+  const canEditRows = computed(() => !props.readonly && props.editableRows)
+
+  /** 本表的记录驱动块（日检表才有；其它表恒为 null） */
+  const recordBlock = computed(() => {
+    const blocks = form.value.blocks || []
+    return blocks.find(block => isRecordBlock(block)) || null
+  })
+
+  /** 是否显示「一键填充」：日检表 / 有记录块 / 可编辑，三者缺一不可 */
+  const showOneKeyFill = computed(() => isDailyForm.value && !!recordBlock.value && canEditRows.value)
+
+  /** 是否「实时」加载检查记录 */
+  const checkLive = computed(() => !!recordBlock.value && canEditRows.value)
+
+  /** 记录驱动块的说明条文案（数字优先） */
+  const recordDesc = computed(() => {
+    const rb = recordBlock.value
+    const rows = (rb && props.model[rb.key]) || []
+    if (!rows.length) return '共 0 条'
+    const auto = rows.filter(isAutoRow).length
+    const unprocessed = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.UNPROCESSED).length
+    const review = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.REVIEWING).length
+    const parts = [(props.readonly ? '共 ' : '今日 ') + rows.length + ' 条']
+    if (unprocessed) parts.push('未处理 ' + unprocessed)
+    if (review) parts.push('待审核 ' + review)
+    if (!unprocessed && !review && auto) parts.push('已同步')
+    if (auto < rows.length) parts.push('补录 ' + (rows.length - auto))
+    return parts.join(' · ')
+  })
+
+  function text(value) {
+    return value === undefined || value === null ? '' : String(value)
+  }
+
+  /**
+   * 表格行的 v-for key。
+   * ★ 不能用行号：自动填充行按时间倒序重排，一条新记录会让每行序号平移，
+   *   用行号做 key 会让 Vue 认为「还是第 N 行」而逐格更新，整表重绘。
+   */
+  function rowKeyOf(row, blockIndex, rowIndex) {
+    const id = row && row.recordId ? String(row.recordId).trim() : ''
+    return id ? 'r-' + blockIndex + '-' + id : 'r-' + blockIndex + '-i' + rowIndex
+  }
+
+  /** 该单元格是否只能看不能改 */
+  function cellLocked(row, col) {
+    if (col && col.readonly) return true
+    return !!recordBlock.value && isAutoRow(row)
+  }
+
+  /** 单元格展示文本（下拉按列自带 options 取 label） */
+  function cellText(col, row) {
+    if (!col || !row) return ''
+    return col.inputType === 'select' ? selectOptionLabel(col, row[col.key]) : text(row[col.key])
+  }
+
+  /**
+   * 是否渲染这张表。
+   * ★ 记录块空数据时**也要渲染**：原来整表藏起来只留一条标题栏，
+   *   用户看不出这是表格、也不知道有哪些列（日检表「检查记录」的实际反馈）。
+   *   空数据由表体里的一行提示承担，而不是让表格整个消失。
+   */
+  function showTable(block) {
+    return !!block
+  }
+
+  /** 表格当前行数据（模板多处复用，统一走这里，避免 undefined 判断散落） */
+  function rowsOf(block) {
+    if (!block) return []
+    const rows = props.model ? props.model[block.key] : null
+    return Array.isArray(rows) ? rows : []
+  }
+
+  /** 空表提示：记录块用它自己的 emptyText，其它表给通用文案 */
+  function emptyRowText(block) {
+    if (block && isRecordBlock(block)) {
+      return block.emptyText || '暂时还没有记录'
+    }
+    return '暂无数据'
+  }
+
+  function goSafetyCheck() {
+    uni.navigateTo({
+      url: SAFETY_CHECK_URL,
+      fail: () => uni.showToast({ title: '打开安全检查失败，请重试', icon: 'none' })
+    })
+  }
+
+  /** 自动行「查看」→ 任务详情（审核入口在那里，不在台账里重复实现） */
+  function openSourceTask(row) {
+    const id = row && String(row.recordId || '').trim()
+    if (!id) return
+    uni.navigateTo({
+      url: '/pages/taskView/index?taskId=' + encodeURIComponent(id),
+      fail: () => uni.showToast({ title: '打开任务详情失败，请重试', icon: 'none' })
+    })
+  }
+
+  function emitChange() {
+    emit('change', { formKey: props.formKey, model: props.model })
+  }
+
+  /** 拉取「已办理」的安全检查任务并合并成表格行 */
+  function loadCheckRows() {
+    const block = recordBlock.value
+    if (!block || checkLoading.value) return Promise.resolve()
+
+    checkLoading.value = true
+    checkError.value = false
+    const targetModel = props.model
+
+    // ★ 只取「今天」的记录：日检表是按天的台账，不限定时间窗会把历史检查全铺进来
+    return fetchCheckRows({ range: dayRange(dayKey()) }).then(result => {
+      if (!checkLive.value || targetModel !== props.model) return
+      checkError.value = result.error === true
+      const current = props.model[block.key]
+      const merged = mergeCheckRows(current, result.rows, { preserveMissing: props.preserveRecords || checkError.value })
+      if (!Array.isArray(current) || merged.changed) {
+        props.model[block.key] = merged.rows
+        emitChange()
+      }
+    }).catch(error => {
+      // 走到这里说明是归一化/合并层抛错，与网络失败分开记日志
+      console.error('[SafetyFormTable] 检查记录加载失败:', error)
+      checkError.value = true
+    }).then(() => {
+      checkLoading.value = false
+      if (targetModel !== props.model && checkLive.value) return loadCheckRows()
+    })
+  }
+
+  function onOneKeyFill() {
+    if (fillLoading.value) return Promise.resolve()
+    if (!canEditRows.value) return Promise.resolve()
+    const block = recordBlock.value
+    if (!block) return Promise.resolve()
+
+    fillLoading.value = true
+
+    return fetchCheckRows({ range: dayRange(dayKey()) }).then(result => {
+      const incoming = Array.isArray(result.rows) ? result.rows : []
+      const current = Array.isArray(props.model[block.key]) ? props.model[block.key] : []
+      const merged = upsertCheckRows(current, incoming)
+
+      if (merged.added > 0 || merged.updated > 0) {
+        props.model[block.key] = merged.rows
+        flashRows(merged.addedRows, merged.updatedRows)
+        // ★ 必须落草稿：填充结果是用户的操作成果，不落盘则切页后凭空消失
+        emitChange()
+        checkError.value = false
+        uni.showToast({ title: fillToastTitle(merged, result.error), icon: 'none' })
+        return
+      }
+
+      if (result.error) {
+        // 让记录块顶部那条「点击重试」出现，不能只闪一个 toast
+        checkError.value = true
+        uni.showToast({ title: '未能读取今日任务，请稍后重试', icon: 'none' })
+        return
+      }
+
+      uni.showToast({
+        title: incoming.length ? '今日 ' + incoming.length + ' 条任务均已入表' : '今日暂无可填充的任务',
+        icon: 'none'
+      })
+    }).catch(error => {
+      console.error('[SafetyFormTable] 一键填充失败:', error)
+      checkError.value = true
+      uni.showToast({ title: '一键填充失败，请重试', icon: 'none' })
+    }).then(() => {
+      fillLoading.value = false
+    })
+  }
+
+  /** 填充结果文案（与高亮颜色一一对应：蓝=补、琥珀=改） */
+  function fillToastTitle(merged, hasError) {
+    const added = merged.added || 0
+    const updated = merged.updated || 0
+    if (hasError) return '已补 ' + added + ' 条、更新 ' + updated + ' 条，部分未取到'
+    if (added && updated) return '补充 ' + added + ' 条，更新 ' + updated + ' 条'
+    if (added) return '已填充 ' + added + ' 条今日任务'
+    return '已更新 ' + updated + ' 条任务状态'
+  }
+
+  function isFreshRow(row) {
+    return matchFlashId(row, freshIds.value)
+  }
+
+  function isUpdatedRow(row) {
+    return matchFlashId(row, updatedIds.value)
+  }
+
+  /** 行是否命中给定的 recordId 集合（两侧都归一成 trim 后的字符串） */
+  function matchFlashId(row, ids) {
+    if (!row || !ids.length) return false
+    const key = String(row.recordId || '').trim()
+    return !!key && ids.indexOf(key) > -1
+  }
+
+  function flashRows(addedRows, updatedRows) {
+    const toIds = (rows) => (Array.isArray(rows) ? rows : [])
+      .map(row => String(row && row.recordId ? row.recordId : '').trim())
+      .filter(Boolean)
+    clearFreshRows()
+    const fresh = toIds(addedRows)
+    const updated = toIds(updatedRows)
+    if (!fresh.length && !updated.length) return
+    freshIds.value = fresh
+    updatedIds.value = updated
+    freshTimer = setTimeout(() => {
+      freshIds.value = []
+      updatedIds.value = []
+      freshTimer = null
+    }, 2000)
+  }
+
+  /** 清高亮与定时器（换表 / 卸载 / 再次填充时调用） */
+  function clearFreshRows() {
+    if (freshTimer) {
+      clearTimeout(freshTimer)
+      freshTimer = null
+    }
+    freshIds.value = []
+    updatedIds.value = []
+  }
+
+  /** 签字块字段：剔除宿主声明隐藏的 key */
+  function visibleFields(fields) {
+    const hidden = props.hiddenFieldKeys || []
+    if (!hidden.length) return fields || []
+    return (fields || []).filter(field => hidden.indexOf(field.key) === -1)
+  }
+
+  /** 签名画布 id：实例序号 + 字段名，保证同页面多个签名位各画各的 */
+  function signCanvasId(fieldKey) {
+    return 'safety-sign-' + signUid + '-' + fieldKey
+  }
+
+  /** 签名板回传 PNG data URL（清除时为空串），直接落到模型上 */
+  function onSignChange(fieldKey, value) {
+    if (props.readonly) return
+    props.model[fieldKey] = value
+    emitChange()
+  }
+
+  /**
+   * 展示用的列顺序：只在 App 展示层把「状态」列提到序号之后
+   * （schema 里它排最后是纸面版式要求，导出仍走 block.columns）。
+   */
+  function displayColumns(block) {
+    // ★ 2026-11-17：先按当前数据过滤条件列 —— 日检表的「来源网格员」只在
+    //   安全员汇总过网格员记录之后才出现，未汇总的表仍按附件 1-1 的 9 列展示。
+    const cols = visibleTableColumns(block, rowsOf(block))
+    let statusIndex = -1
+    for (let i = 0; i < cols.length; i += 1) {
+      if (cols[i] && cols[i].key === 'status') {
+        statusIndex = i
+        break
+      }
+    }
+    if (statusIndex <= 0) return cols
+    const statusCol = cols[statusIndex]
+    const rest = cols.filter((col, index) => index !== statusIndex)
+    return [statusCol].concat(rest)
+  }
+
+  /** 列宽（rpx）——表头与数据行共用这一个入口 */
+  function columnWidth(col) {
+    const width = Number(col && col.width)
+    return Number.isFinite(width) && width > 0 ? width : DEFAULT_COL_WIDTH
+  }
+
+  /** 表格总宽（rpx 数值）：序号列 + 各列 + 操作列 */
+  function tableWidthRpx(block) {
+    // 用 displayColumns 而不是 block.columns：条件列没出现时不能把它的宽度也算进去
+    const cols = displayColumns(block).reduce((sum, col) => sum + columnWidth(col), 0)
+    return IDX_COL_WIDTH + cols + (canEditRows.value ? OP_COL_WIDTH : 0)
+  }
+
+  /** 表格总宽（带单位，供 style 用） */
+  function tableWidth(block) {
+    return tableWidthRpx(block) + 'rpx'
+  }
+
+  /**
+   * 表格是否超出可视宽度 → 需要横向滑动。
+   * 卡片内容区约 690rpx（750 屏宽减去页面与卡片内边距），超过就得滑。
+   * 日检表整表约 1810rpx，几乎是 3 屏宽，没有提示时用户会以为表头被截断了。
+   */
+  function tableOverflows(block) {
+    return tableWidthRpx(block) > 690
+  }
+
+  /** 取下拉当前项下标；识别不出返回 0 */
+  function selectIndex(col, value) {
+    const options = (col && col.options) || []
+    for (let i = 0; i < options.length; i += 1) {
+      if (options[i].key === value) return i
+    }
+    return 0
+  }
+
+  /** 统一取值：input 与 picker 的事件体不同，集中在这里拆 */
+  function readEventValue(event) {
+    if (!event) return ''
+    if (event.detail && event.detail.value !== undefined) return event.detail.value
+    return ''
+  }
+
+  function onFieldInput(key, event) {
+    if (props.readonly) return
+    props.model[key] = readEventValue(event)
+    emitChange()
+  }
+
+  function onCellInput(blockKey, rowIndex, colKey, event) {
+    if (props.readonly) return
+    const rows = props.model[blockKey]
+    const row = rows && rows[rowIndex]
+    if (!row) return
+    row[colKey] = readEventValue(event)
+    emitChange()
+  }
+
+  function onCellSelect(blockKey, rowIndex, colKey, col, event) {
+    if (props.readonly) return
+    const index = Number(readEventValue(event))
+    const option = (col.options || [])[index]
+    const rows = props.model[blockKey]
+    const row = rows && rows[rowIndex]
+    if (!row || !option) return
+    row[colKey] = option.key
+    emitChange()
+  }
+
+  function onToggleCheck(key) {
+    if (props.readonly) return
+    props.model[key] = !props.model[key]
+    emitChange()
+  }
+
+  function onAddRow(block) {
+    if (!canEditRows.value) return
+    const result = addTableRow(props.model, block.key, block)
+    if (!result.added) {
+      uni.showToast({ title: result.reason === 'max-rows' ? '已达最大行数' : '无法添加行', icon: 'none' })
+      return
+    }
+    // 记录驱动块的「新增一行」是补录：预填今天日期、当前时间与「已完成」
+    if (isRecordBlock(block)) {
+      const rows = props.model[block.key] || []
+      const row = rows[rows.length - 1]
+      if (row) {
+        if (!row.checkDate) row.checkDate = todayDate()
+        if (!row.checkTime) row.checkTime = nowTime()
+        if (!row.status) row.status = CHECK_RECORD_STATUS.COMPLETED
+      }
+    }
+    emitChange()
+  }
+
+  function onRemoveRow(block, rowIndex) {
+    if (!canEditRows.value) return
+    // 第 4 参是表块本身：记录驱动块的行数下限是 0
+    const result = removeTableRow(props.model, block.key, rowIndex, block)
+    if (!result.removed) {
+      uni.showToast({ title: result.reason === 'last-row' ? '至少保留一行' : '无法删除该行', icon: 'none' })
+      return
+    }
+    emitChange()
+  }
+
+  /** 计算列（整改完成率） */
+  function computedValue(key) {
+    return computeFieldMap(props.model)[key]
+  }
+
+  /** 角色切换 → 换表 → 记录块跟着换，必须按新表重新取数 */
+  watch(() => props.formKey, () => {
+    // 换表时清掉上一张表的高亮：那些 recordId 属于旧表
+    clearFreshRows()
+    if (checkLive.value) loadCheckRows()
+  })
+
+  /** 从「安全检查」发布页 / 任务详情返回后由页面广播刷新（组件拿不到页面级 onShow） */
+  const onCheckRowsRefresh = () => {
+    if (checkLive.value) loadCheckRows()
+  }
+  // 从已提交件新建下一张时，formKey 不变，但需要重取当天任务。
+  watch(checkLive, live => {
+    if (live) loadCheckRows()
+  })
+  if (typeof uni.$on === 'function') {
+    uni.$on(CHECK_ROWS_REFRESH_EVENT, onCheckRowsRefresh)
+  }
+  if (checkLive.value) loadCheckRows()
+
+  onUnmounted(() => {
+    if (typeof uni.$off === 'function') {
+      uni.$off(CHECK_ROWS_REFRESH_EVENT, onCheckRowsRefresh)
+    }
+    // 高亮定时器必须清掉：组件卸载后再改状态会报「实例已销毁」，且定时器本身泄漏
+    clearFreshRows()
+  })
+
+  defineExpose({ loadCheckRows })
+</script>
+
+<style lang="scss">
+  .sf__head-main {
+    flex: 1;
+    margin-right: 16rpx;
+  }
+
+  .sf__subtitle {
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    color: #7c8798;
+    line-height: 32rpx;
+  }
+
+  .sf {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8rpx 0 24rpx;
+  }
+
+  .sf__title {
+    font-size: 32rpx;
+    line-height: 44rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf__fillbtn {
+    height: 72rpx;
+    padding: 0 16rpx;
+    border-radius: 12rpx;
+    background-color: #eef4fe;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .sf__fillbtn--busy {
+    opacity: 0.6;
+  }
+
+  .sf__fillbtn-text {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .sf__header-fields {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sf-field {
+    width: 50%;
+    padding: 12rpx 8rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sf-field--full {
+    width: 100%;
+  }
+
+  .sf-field__label {
+    margin-bottom: 12rpx;
+    font-size: 24rpx;
+    line-height: 36rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-field__label--inline {
+    width: auto;
+    margin-right: 8rpx;
+  }
+
+  .sf-field__control {
+    width: 100%;
+  }
+
+  .sf-input {
+    width: 100%;
+    height: 74rpx;
+    padding: 0 18rpx;
+    background-color: #f7f9fc;
+    border: 1rpx solid #e8ecf3;
+    border-radius: 12rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .sf-input--cell {
+    /* 与老工程一致：表格单元格里是「带边框的输入框」，不是无边框裸输入。
+       原来把边框/底色/高度全部清掉，格子内看起来是纯文字，可编辑与只读分不出来 */
+    width: 100%;
+  }
+
+  .sf-input--metric {
+    flex: 1;
+    text-align: right;
+  }
+
+  .sf-input--sign {
+    flex: 1;
+  }
+
+  .sf-ph {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .sf-picker {
+    height: 74rpx;
+    padding: 0 18rpx;
+    background-color: #f7f9fc;
+    border: 1rpx solid #e8ecf3;
+    border-radius: 12rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+    overflow: hidden;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-picker--cell {
+    /* 同上：下拉/日期/时间在格子里也保持带边框外观 */
+    width: 100%;
+  }
+
+  .sf-picker--sign {
+    flex: 1;
+  }
+
+  .sf-picker--empty {
+    border-color: #f0f2f5;
+  }
+
+  /* 长文本（如点位名）在格子里单行截断，不撑破列宽 */
+  .sf-picker-text {
+    font-size: 24rpx;
+    color: #1f2533;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sf-section {
+    margin: 24rpx 0 8rpx;
+    padding: 16rpx;
+    border-radius: 12rpx;
+    background-color: #eef4fe;
+  }
+
+  .sf-section__text {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .sf-caption {
+    padding: 12rpx 0 8rpx;
+  }
+
+  .sf-caption__text {
+    font-size: 24rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .sf-table-wrap {
+    margin-top: 18rpx;
+  }
+
+  /* 记录条：老工程是浅蓝底圆角条 + 实心蓝按钮，
+     迁移时退化成了无底色的两行文字 + 浅蓝按钮，与其它区块混在一起没有辨识度 */
+  .sf-recbar {
+    padding-bottom: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-recbar__main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-recbar__title {
+    font-size: 28rpx;
+    line-height: 40rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-recbar__desc {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #7c8798;
+    line-height: 32rpx;
+  }
+
+  .sf-recbar__btn {
+    flex-shrink: 0;
+    height: 72rpx;
+    padding: 0 20rpx;
+    border: 1rpx solid #c9daf8;
+    border-radius: 12rpx;
+    justify-content: center;
+  }
+
+  .sf-recbar__btn-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .sf-recbar__state {
+    padding: 12rpx 0;
+  }
+
+  .sf-recbar__state-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .sf-recbar__state-text--error {
+    color: #d93b33;
+  }
+
+  /* 外框回到表格本体（老工程如此）：滚动容器只负责横向滚动，不画边框，
+     否则圆角与边框会被滚动区域裁切，右侧看起来缺一截 */
+  .sf-table-scroll {
+    width: 100%;
+  }
+
+  .sf-table {
+    display: flex;
+    flex-direction: column;
+    border: 1rpx solid #dfe6f0;
+    border-radius: 16rpx;
+    overflow: hidden;
+  }
+
+  .sf-table__row {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+  }
+
+  .sf-table__row--head {
+    background-color: #eaf1fe;
+  }
+
+  .sf-table__row--auto {
+    background-color: #ffffff;
+  }
+
+  .sf-table__row--stripe {
+    background-color: #f8fafc;
+  }
+
+  .sf-table__row--fresh {
+    background-color: #e4efff;
+  }
+
+  .sf-table__row--updated {
+    background-color: #fdf6ec;
+  }
+
+  /* 空表提示：表格下方、按屏宽居中（表格本身是横向滚动的定宽体，不能放在里面居中） */
+  .sf-table-empty {
+    padding: 20rpx 16rpx 4rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .sf-table-empty__text {
+    font-size: 24rpx;
+    color: #98a2b3;
+    text-align: center;
+  }
+
+  /* 横向滚动提示：整表约 1810rpx，屏宽只有 750rpx，
+     没有这句提示时用户看到表头在屏幕边缘被切断，会误以为排版坏了 */
+  .sf-table-scrollhint {
+    padding: 10rpx 4rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+
+  .sf-table-scrollhint__text {
+    font-size: 21rpx;
+    color: #9aa3b1;
+  }
+
+  /* 老工程的单元格基准：高 86rpx（控件 66 + 上下各 10 内边距）、字号 23rpx、内容居中。
+     只读行与可编辑行高度一致，两类行交错时才不会看起来"表格没对齐" */
+  .sf-table__cell {
+    flex-shrink: 0;
+    padding: 12rpx 10rpx;
+    min-height: 86rpx;
+    font-size: 23rpx;
+    color: #1f2533;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    border-right: 1rpx solid #e6ebf2;
+    border-bottom: 1rpx solid #e6ebf2;
+  }
+
+  /* 表头单元格只负责盒模型：垂直居中的职责交给 .sf-table__cell 的 flex 居中 */
+  .sf-table__th {
+    padding: 16rpx 10rpx;
+    /* 表头与表体之间给一条更实的线，行列再密也能一眼分出表头 */
+    border-bottom-color: #dfe6f0;
+  }
+
+  /* ★ 字号/颜色/字重必须写在 <text> 上：ucss 不继承，漏写会回落到默认 16px */
+  .sf-table__th-text {
+    font-size: 22rpx;
+    color: #35527c;
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: center;
+  }
+
+  .sf-table__cell--idx {
+    width: 70rpx;
+    justify-content: center;
+  }
+
+  /* 序号文字（仅数据行用；表头序号与其它表头统一走 .sf-table__th-text）
+     样式必须写在 text 上（ucss 不继承容器样式） */
+  .sf-table__idx-text {
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-table__cell--op {
+    width: 110rpx;
+    justify-content: center;
+  }
+
+  /* ★ 字号必须显式写：ucss 不把 `.sf-table__cell` 的 23rpx 继承给 <text>，
+     漏写就会回落到 App 默认 16px（≈32rpx），比表头 22rpx 大一大截，
+     「2026-11-03」这类值会被折成两行、整张表看起来像是放大了 */
+  .sf-celltext {
+    font-size: 23rpx;
+    color: #1f2533;
+    line-height: 1.45;
+    text-align: center;
+  }
+
+  /* ★ 必须给确定高度：uvue 的 textarea 默认高度远大于一行（约 200rpx），
+     表格里一个空的「问题描述」就能把整行撑到 200rpx+，
+     同一行其它单元格被垂直居中，表现为「序号顶在上面、其它格子在中间」的怪样子。
+     96rpx ≈ 两行（24rpx × 1.5 行高）＋上下内边距，超出内容在框内滚动 */
+  .sf-textarea {
+    width: 100%;
+    height: 96rpx;
+    min-height: 62rpx;
+    padding: 12rpx;
+    background-color: #ffffff;
+    border: 1rpx solid #eef1f6;
+    border-radius: 10rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+    line-height: 1.5;
+  }
+
+  .sf-badge {
+    font-size: 20rpx;
+    padding: 4rpx 12rpx;
+    border-radius: 999rpx;
+    white-space: nowrap;
+    background-color: #f2f4f7;
+    color: #5f6b7d;
+  }
+
+  .sf-badge--warn {
+    background-color: #fdf0e8;
+    color: #f2762c;
+  }
+
+  .sf-badge--danger {
+    background-color: #fdeceb;
+    color: #d93b33;
+  }
+
+  .sf-badge--success {
+    background-color: #eaf7ee;
+    color: #41c76d;
+  }
+
+  .sf-rowbtn {
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .sf-rowbtn--danger {
+    color: #d93b33;
+  }
+
+  .sf-addrow {
+    margin-top: 16rpx;
+    height: 72rpx;
+    border: 1rpx dashed #c3d2e8;
+    border-radius: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-addrow__btn {
+    padding: 0 24rpx;
+    height: 100%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-addrow__text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .sf-metrics {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sf-metric {
+    width: 100%;
+    padding: 16rpx 0;
+    border-bottom: 1rpx solid #eef0f5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-metric__label {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 24rpx;
+    line-height: 36rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-metric__control {
+    width: 180rpx;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-metric__computed {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1f2533;
+    text-align: right;
+  }
+
+  .sf-metric__unit {
+    margin-left: 8rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .sf-textblock {
+    padding: 8rpx 0;
+  }
+
+  .sf-textblock__input {
+    width: 100%;
+    min-height: 160rpx;
+    padding: 12rpx;
+    border: 1rpx solid #e3e8ef;
+    border-radius: 8rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+    background-color: #ffffff;
+  }
+
+  .sf-fields {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sf-check {
+    margin: 16rpx 0 0;
+    padding: 24rpx;
+    border: 1rpx solid #e6ebf2;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-check--selected {
+    border-color: #b8d1fa;
+    background-color: #eef4fe;
+  }
+
+  .sf-check--readonly {
+    border-color: #dfe4ec;
+    background-color: #f7f8fa;
+  }
+
+  .sf-check__indicator {
+    width: 40rpx;
+    height: 40rpx;
+    flex-shrink: 0;
+    margin-right: 16rpx;
+    border: 1rpx solid #aab7c9;
+    border-radius: 10rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-check__indicator--on {
+    background-color: #1d6df2;
+    border-color: #1d6df2;
+  }
+
+  .sf-check__tick {
+    font-size: 22rpx;
+    color: #ffffff;
+  }
+
+  .sf-check__copy {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-check__label {
+    font-size: 28rpx;
+    font-weight: 600;
+    color: #1f2533;
+  }
+
+  .sf-check__hint {
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    line-height: 34rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-signs {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sf-sign {
+    width: 50%;
+    padding: 8rpx 0;
+  }
+
+  .sf-sign--pad {
+    width: 100%;
+  }
+
+  .sf-sign__stack {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-sign__row {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-sign__label {
+    margin-bottom: 16rpx;
+    font-size: 28rpx;
+    font-weight: 500;
+    line-height: 40rpx;
+    color: #1f2533;
+  }
+
+  .sf-sign__hint {
+    margin-top: 6rpx;
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  .sf-spacer {
+    width: 100%;
+  }
+
+  .sf-addrow--record {
+    margin-top: 0;
+    border-width: 0;
+    border-top: 1rpx solid #eef0f5;
+    border-radius: 0;
+  }
+
+  .sf-signs--daily {
+    margin-top: 16rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+
+  .sf-badge--unprocessed {
+    background-color: #fdf1e8;
+    color: #a86a1f;
+  }
+
+  .sf-badge--reviewing {
+    background-color: #eaf1fe;
+    color: #1d6df2;
+  }
+
+  .sf-badge--completed {
+    background-color: #eaf7ee;
+    color: #2f8f5b;
+  }
+
+  .sf-badge--overdue {
+    background-color: #fdeceb;
+    color: #d93b33;
+  }
+
+  .sf__head--daily {
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+
+  .sf-table-wrap--record {
+    margin-top: 16rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+</style>

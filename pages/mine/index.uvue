@@ -1,0 +1,535 @@
+<template>
+  <!--
+    我的 · 迁移自 pages/mine/index.vue（446 行）
+
+    迁移点：
+    1. `linear-gradient` 头部：ucss 对 background-image 支持不确定，改为「纯色打底 + 渐变叠加」
+       —— 渐变若不生效则退化为品牌纯蓝，不会出现白块
+    2. `gap: 20rpx`（ucss 不支持）→ 子元素 margin-left
+    3. iconfont 伪元素 + uni-icons → <app-icon>
+    4. confirmDialog(appDialog.value, ...) → confirmDialog({...})（共享状态版，无需宿主 ref）
+    5. proxy.$tab.* → uni.navigateTo / uni.reLaunch
+    6. scoped 删除、嵌套拍平；页面底色由 pages.json 指定（老代码注释里已确认 page{} 在 scoped 下本就不生效）
+
+    业务逻辑保持不变：
+    - 姓名/头像用 computed 取 store（老代码注释记录过「快照不更新」的历史缺陷）
+    - 注销账号：二次确认 + 关键词校验 → 调后端 → 清登录态 → 回登录页
+    - 注销失败时不做任何本地清理（账号仍然存在）
+  -->
+  <view class="mine">
+    <view class="mine__header" :style="headerStyle">
+      <text class="mine__title">我的</text>
+      <view class="mine__glow mine__glow--left"></view>
+      <view class="mine__glow mine__glow--right"></view>
+    </view>
+
+    <view class="mine__content">
+      <view class="mine__profile">
+        <view class="mine__avatar-wrap" @click="signedIn ? handleToAvatar() : handleToLogin()">
+          <view class="mine__avatar">
+            <app-user-avatar :src="avatar" :name="name" :size="92" />
+          </view>
+          <view v-if="signedIn" class="mine__avatar-edit">
+            <view class="mine__avatar-camera">
+              <view class="mine__avatar-camera-top"></view>
+              <view class="mine__avatar-camera-lens"></view>
+            </view>
+          </view>
+        </view>
+
+        <view class="mine__profile-main" @click="signedIn ? handleToInfo() : handleToLogin()">
+          <text v-if="identityText" class="mine__profile-label">{{ identityText }}</text>
+          <view class="mine__profile-row">
+            <text class="mine__profile-name">{{ name || (signedIn ? '未设置昵称' : '点击登录') }}</text>
+            <text class="mine__profile-action">{{ signedIn ? '查看资料' : '立即登录' }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view class="mine__menu">
+        <text class="mine__section-title">常用设置</text>
+
+        <view class="mine__cell" @click="handleToPwd">
+          <view class="mine__cell-left">
+            <view class="mine__icon-box">
+              <app-icon name="password" :size="34" color="#1d6df2" />
+            </view>
+            <text class="mine__cell-title">修改密码</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+
+        <!-- 分割线：三行 96rpx 的白底格子，只靠左侧图标块区分行，扫视时是连成一片的。
+             缩进 94rpx = 图标块 72 + 间距 22，让线只出现在文字下方，与行内文字对齐 -->
+        <view class="mine__cell-sep"></view>
+
+        <view class="mine__cell" @click="handleWatermark">
+          <view class="mine__cell-left">
+            <view class="mine__icon-box">
+              <app-icon name="edit" :size="34" color="#1d6df2" />
+            </view>
+            <text class="mine__cell-title">水印设置</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+
+        <view class="mine__cell-sep"></view>
+
+        <view class="mine__cell" @click="handleToAbout">
+          <view class="mine__cell-left">
+            <view class="mine__icon-box">
+              <app-icon name="version" :size="34" color="#1d6df2" />
+            </view>
+            <text class="mine__cell-title">关于我们</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+      </view>
+
+      <view class="mine__logout" @click="handleLogout">
+        <text class="mine__logout-text">退出登录</text>
+      </view>
+
+      <view class="mine__cancel" @click="handleCancelAccount">
+        <text class="mine__cancel-text">注销账号</text>
+      </view>
+      <view class="mine__cancel-tip">
+        <text class="mine__cancel-tip-text">注销后账号将无法登录，且不可恢复</text>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  // 显式注册：蒸汽模式增量编译可能保留旧 easycom 表，导致头像原生节点为空。
+  import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
+  import { useUserStore } from '@/store'
+  import { getAccountRoleTitle } from '@/utils/safety-role'
+  import { toast } from '@/utils/common'
+  import { confirmDialog, promptDialog, alertDialog } from '@/utils/app-dialog'
+  import { buildStatusBarPaddingTop } from '@/utils/status-bar'
+
+  /**
+   * 本页 navigationStyle 是 custom：页面从屏幕顶端 y=0 开始画，原生不让状态栏。
+   * 顶部内边距 = 真实状态栏高度 + 24rpx 留白，按机型运行时算，不写死。
+   */
+  const headerStyle = computed(() => buildStatusBarPaddingTop(24))
+
+  /**
+   * ★ 必须用 computed：直接 `const name = useUserStore().name` 拿到的是 setup 那一刻的字符串快照，
+   *   之后登录/改昵称都不会更新（历史缺陷：改完昵称返回本页仍显示旧名字）。
+   */
+  const name = computed(() => useUserStore().name)
+  const avatar = computed(() => {
+    const store = useUserStore()
+    return store.avatarPreview || store.avatar
+  })
+  const signedIn = computed(() => !!useUserStore().token)
+
+  onShow(() => {
+    const store = useUserStore()
+    if (store.token) store.getInfo().catch(() => {})
+  })
+
+  /** 资料卡职称：与 AppHeader 左上角同口径；非三类负责人身份为空串 → 不渲染 */
+  const identityText = computed(() => {
+    const store = useUserStore()
+    return getAccountRoleTitle(store.roles || [])
+  })
+
+  function handleToInfo() {
+    uni.navigateTo({ url: '/pages/mine/info/index' })
+  }
+
+  function handleToLogin() {
+    uni.reLaunch({ url: '/pages/login/index' })
+  }
+
+  function handleToAvatar() {
+    uni.navigateTo({ url: '/pages/mine/avatar/index' })
+  }
+
+  function handleWatermark() {
+    uni.navigateTo({ url: '/pages/mine/watermark/index' })
+  }
+
+  function handleToPwd() {
+    uni.navigateTo({ url: '/pages/mine/pwd/index' })
+  }
+
+  function handleToAbout() {
+    uni.navigateTo({ url: '/pages/mine/about/index' })
+  }
+
+  /** 注销账号：二次确认（危险确认 + 关键词校验）→ 调后端 → 清登录态 → 回登录页 */
+  const CANCEL_KEYWORD = '注销'
+  const canceling = ref(false)
+
+  /** 校验用户输入是否等于确认关键词（忽略首尾空白） */
+  function isCancelKeywordConfirmed(input) {
+    return String(input || '').trim() === CANCEL_KEYWORD
+  }
+
+  async function handleCancelAccount() {
+    // 防重入：接口在途时再次点击会重复发起注销
+    if (canceling.value) return
+
+    const first = await confirmDialog({
+      title: '注销账号',
+      content: '注销后账号将无法登录，个人资料与业务记录按《用户隐私协议》第 5.2 条处理，且无法恢复。\n如你只是暂时离开，请改用「退出登录」。',
+      tone: 'danger',
+      confirmText: '继续注销'
+    })
+    if (!first) return
+
+    const second = await promptDialog({
+      title: '确认注销',
+      content: `请输入「${CANCEL_KEYWORD}」两个字以确认本次操作`,
+      placeholder: `请输入：${CANCEL_KEYWORD}`,
+      required: true,
+      maxlength: 4,
+      tone: 'danger',
+      confirmText: '确认注销'
+    })
+    if (!second.confirm) return
+    if (!isCancelKeywordConfirmed(second.content)) {
+      toast('输入内容不匹配，已取消注销')
+      return
+    }
+
+    canceling.value = true
+    uni.showLoading({ title: '注销中', mask: true })
+    useUserStore().cancelAccount().then(() => {
+      uni.hideLoading()
+      canceling.value = false
+      // 登录态已由 store 清除，这里只负责跳转与收尾提示
+      alertDialog({
+        title: '账号已注销',
+        content: '你的账号已完成注销，感谢使用。',
+        tone: 'success',
+        confirmText: '返回登录'
+      }).finally(() => {
+        uni.reLaunch({ url: '/pages/login/index' })
+      })
+    }).catch(error => {
+      uni.hideLoading()
+      canceling.value = false
+      // 接口未就绪 / 无权限 / 网络异常：账号仍然存在，不做任何本地清理
+      const reason = (error && error.message) || '注销申请提交失败'
+      alertDialog({
+        title: '注销未完成',
+        content: `${reason}。\n你的账号仍可正常使用；如需协助注销，请联系所在单位管理员。`,
+        tone: 'warning',
+        confirmText: '知道了'
+      })
+    })
+  }
+
+  function handleLogout() {
+    confirmDialog({
+      title: '退出登录',
+      content: '退出后需重新登录才能继续使用，确定退出吗？',
+      tone: 'danger',
+      confirmText: '退出登录'
+    }).then(ok => {
+      if (!ok) return
+      useUserStore().logOut().then(() => {}).finally(() => {
+        // TODO(B2)：首页迁移完成后改为 '/pages/home/index'
+        uni.reLaunch({ url: '/pages/login/index' })
+      })
+    })
+  }
+</script>
+
+<style lang="scss">
+  .mine {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+  }
+
+  /* 头部从 292rpx 收到 240rpx：原来光「我的」两个字就占了 60rpx 上边距 + 一句标题，
+     首屏近三分之一是空的。横向改 24rpx 与全站栅格对齐（原 32rpx），
+     底部 80rpx 给资料卡上浮留位 */
+  .mine__header {
+    position: relative;
+    /* 200rpx 只装标题区：资料卡不再上浮压进来，这里不需要再为它留 80rpx 的底边余量 */
+    min-height: 200rpx;
+    /* 四边分开写：padding-top 要由内联样式按状态栏高度覆盖，
+       简写与内联同名属性混用时有平台会整条丢弃，分开写行为确定 */
+    padding-left: 24rpx;
+    padding-right: 24rpx;
+    padding-bottom: 40rpx;
+    padding-top: 48rpx;
+    /* App 平台不支持背景图；linear-gradient 只接受「方向关键字 + 两个颜色停靠点」。
+       原写法有三处违规：角度 135deg、三个停靠点、百分比位置 —— 整条声明会被丢弃。
+       135deg 等价于 to bottom right，故用方向关键字还原。 */
+    background-color: #1d6df2;
+    background-image: linear-gradient(to bottom right, #1d6df2, #2378ff);
+    overflow: hidden;
+  }
+
+  .mine__title {
+    position: relative;
+    z-index: 1;
+    color: #ffffff;
+    font-size: 38rpx;
+    font-weight: 500;
+    line-height: 50rpx;
+  }
+
+  .mine__glow {
+    position: absolute;
+    border-radius: 999rpx;
+    background-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .mine__glow--left {
+    left: -78rpx;
+    bottom: -86rpx;
+    width: 230rpx;
+    height: 230rpx;
+  }
+
+  .mine__glow--right {
+    top: 18rpx;
+    right: -58rpx;
+    width: 180rpx;
+    height: 180rpx;
+  }
+
+  /* 上浮 56rpx：与列表页的 24rpx 同属「卡片压头部」一套语言，只是个人页这张是英雄卡，
+     体量更大、压得更深。横向 24rpx 与全站统一（原 28rpx） */
+  .mine__content {
+    position: relative;
+    z-index: 2;
+    /* ★ 取消 -56rpx 上浮：资料卡必须完整落在灰色内容区，不得与蓝色头部重合。
+       头部该留出的呼吸由自己的 padding-bottom 承担，内容区只负责 24rpx 的顶部间距 */
+    padding: 24rpx 24rpx 40rpx;
+  }
+
+  .mine__profile {
+    min-height: 152rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 8rpx 24rpx rgba(34, 44, 70, 0.08);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .mine__avatar-wrap {
+    position: relative;
+    width: 104rpx;
+    height: 104rpx;
+  }
+
+  .mine__avatar {
+    width: 104rpx;
+    height: 104rpx;
+    border: 6rpx solid #eef4ff;
+    border-radius: 999rpx;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .mine__avatar-edit {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 44rpx;
+    height: 44rpx;
+    align-items: center;
+    justify-content: center;
+    border: 3rpx solid #ffffff;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+  }
+
+  .mine__avatar-camera {
+    position: relative;
+    width: 23rpx;
+    height: 17rpx;
+    margin-top: 3rpx;
+    align-items: center;
+    justify-content: center;
+    border: 2rpx solid #ffffff;
+    border-radius: 4rpx;
+  }
+
+  .mine__avatar-camera-top {
+    position: absolute;
+    top: -5rpx;
+    left: 5rpx;
+    width: 9rpx;
+    height: 5rpx;
+    border-radius: 2rpx;
+    background-color: #ffffff;
+  }
+
+  .mine__avatar-camera-lens {
+    width: 8rpx;
+    height: 8rpx;
+    border: 2rpx solid #ffffff;
+    border-radius: 999rpx;
+  }
+
+  .mine__profile-main {
+    margin-left: 20rpx;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mine__profile-label {
+    max-width: 380rpx;
+    color: #5f6b7d;
+    font-size: 24rpx;
+    line-height: 34rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .mine__profile-row {
+    margin-top: 10rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .mine__profile-name {
+    flex: 1;
+    color: #1f2533;
+    font-size: 38rpx;
+    font-weight: 500;
+    line-height: 50rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /* 热区从约 44rpx 撑到 60rpx：原来这个胶囊只有一行小字高，手指常点不中 */
+  .mine__profile-action {
+    margin-left: 20rpx;
+    padding: 15rpx 20rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+    color: #1d6df2;
+    font-size: 22rpx;
+    line-height: 30rpx;
+  }
+
+  .mine__menu {
+    margin-top: 24rpx;
+    padding: 24rpx 24rpx 8rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .mine__section-title {
+    margin-bottom: 4rpx;
+    color: #5f6b7d;
+    font-size: 24rpx;
+    font-weight: 500;
+    line-height: 34rpx;
+  }
+
+  .mine__cell {
+    min-height: 96rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .mine__cell-left {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .mine__icon-box {
+    width: 72rpx;
+    height: 72rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 24rpx;
+    background-color: #eaf1fe;
+  }
+
+  .mine__cell-title {
+    margin-left: 22rpx;
+    color: #1f2533;
+    font-size: 28rpx;
+    line-height: 40rpx;
+  }
+
+  /* 行分割线：1rpx 真实节点（App 端不支持伪元素），左缩进对齐图标右侧的文字 */
+  .mine__cell-sep {
+    height: 1rpx;
+    margin-left: 94rpx;
+    background-color: #eef0f5;
+  }
+
+  /* 退出登录改描边式：它只是一次普通登出，不该和「注销账号」抢视觉重量。
+     原来的白卡重阴影 + 纯文字注销，等于把风险更高的操作做得更轻 */
+  .mine__logout {
+    height: 88rpx;
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    border: 1rpx solid #f0d6d4;
+  }
+
+  .mine__logout-text {
+    color: #d93b33;
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .mine__cancel {
+    margin-top: 24rpx;
+    padding: 16rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mine__cancel-text {
+    color: #5f6b7d;
+    font-size: 24rpx;
+    line-height: 38rpx;
+  }
+
+  .mine__cancel-tip {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mine__cancel-tip-text {
+    color: #9aa3b1;
+    font-size: 22rpx;
+    line-height: 32rpx;
+  }
+</style>

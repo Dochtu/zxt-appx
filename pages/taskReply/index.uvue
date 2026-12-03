@@ -1,0 +1,682 @@
+<template>
+  <!--
+    任务办理页（「去完成」的落地页）· 迁移自 pages/taskReply/index.vue（379 行）
+    网格员提交整改反馈；安全员按岗位单独填报日检表，记录巡查与处置进度。
+
+    迁移点：
+    1. 选项式 → <script setup>；TaskDetailPanel → app-task-detail
+    2. `<button>` → view；uni-icons → 文本符号
+    3. `v-model` 改为 `:value` + `@input`（uvue 下更可控）
+    4. async/await → Promise 链（保持原有串行上传与错误语义）
+    5. scoped + 外置 taskView.scss / taskReply.scss → 内联平铺
+
+    保留的三处业务约定：
+    - 「无隐患」任务豁免拍照必填：后端契约里这类任务本就无需整改，强制拍照会把合法路径堵死
+    - remark **只承载整改说明**，不再拼表格文本、不带 formData 字段
+    - 提交成功的 toast 按「是否自派自办」分两种结论，不能共用一句（自派自办没有审核环节）
+  -->
+  <view class="trp">
+    <view v-if="task" class="trp__summary">
+      <view class="trp__summary-head">
+        <text class="trp__summary-title">{{ task.title || task.description || '安全检查任务' }}</text>
+        <text class="trp__status">{{ task.statusText }}</text>
+      </view>
+      <text v-if="task.locationText" class="trp__location">{{ task.locationText }}</text>
+      <text v-if="task.deadline" class="trp__location">截止时间 {{ task.deadline }}</text>
+      <view class="trp__detail-toggle" @click="detailExpanded = !detailExpanded">
+        <text class="trp__detail-text">{{ detailExpanded ? '收起任务详情' : '查看任务详情与整改要求' }}</text>
+        <app-icon :name="detailExpanded ? 'up' : 'down'" :size="28" color="#5f6b7d" />
+      </view>
+    </view>
+    <app-task-detail v-if="task && detailExpanded" :task="task" />
+
+    <view v-if="task" class="trp__card">
+      <view class="trp__upload-title">
+        <text class="trp__section">整改说明</text>
+        <text class="trp__upload-required">必填</text>
+      </view>
+
+      <textarea
+        class="trp__input"
+        :value="replyText"
+        :maxlength="300"
+        :disabled="submitting"
+        :focus="replyFocused"
+        :cursor-spacing="24"
+        placeholder="请填写现场检查情况、采取的措施及整改结果"
+        placeholder-class="trp__ph"
+        @input="onReplyInput"
+      />
+      <text class="trp__count">{{ replyText.length }}/300</text>
+
+      <view v-if="!replyText && !submitting" class="trp__quick">
+        <view v-for="item in quickReplies" :key="item" class="trp__quick-btn" @click="useQuickReply(item)">
+          <text class="trp__quick-text">{{ item }}</text>
+        </view>
+      </view>
+
+      <view id="reply-photos" class="trp__upload">
+        <view class="trp__upload-head">
+          <view class="trp__upload-title">
+            <text class="trp__upload-label">整改照片</text>
+            <text v-if="photoRequired" class="trp__upload-required">必填</text>
+          </view>
+          <text class="trp__upload-hint">{{ photoRequired ? '请拍摄整改后的现场照片' : '本任务无隐患，照片可选' }} · {{ photos.length }}/9</text>
+        </view>
+
+        <view class="trp__upload-list">
+          <view v-for="(photo, index) in photos" :key="photo.id" class="trp__photo-item">
+            <image class="trp__photo" :src="photo.path" mode="aspectFill" @click="previewReplyImage(index)" />
+            <text v-if="photo.url" class="trp__count">已上传</text>
+            <text v-else-if="photo.status === 'uploading'" class="trp__count">上传中…</text>
+            <view v-else class="trp__photo-actions">
+              <text class="trp__photo-retry" @click="retryPhoto(photo)">{{ photo.status === 'failed' ? '失败 · 重试' : '待传 · 上传' }}</text>
+              <text class="trp__photo-remove" @click="discardPhoto(photo)">移除</text>
+            </view>
+          </view>
+          <view v-if="photos.length < 9" class="trp__upload-btn" @click="takePhoto">
+            <app-icon name="plus" :size="48" color="#5f6b7d" />
+            <text class="trp__upload-btn-text">{{ uploading ? '上传中...' : '拍照上传' }}</text>
+          </view>
+        </view>
+      </view>
+
+    </view>
+
+    <view v-else-if="loading" class="trp__empty">
+      <text class="trp__empty-text">加载中...</text>
+    </view>
+
+    <view v-else class="trp__empty">
+      <text class="trp__empty-text">未找到任务详情</text>
+    </view>
+
+    <view v-if="task" class="trp__safe-area"></view>
+    <view v-if="task" class="trp__footer">
+      <text class="trp__footer-hint">{{ selfDispatchNoVerify ? '提交后任务完成' : '提交后由发起人审核' }}</text>
+      <view class="trp__submit" :class="submitting || uploading ? 'trp__submit--disabled' : ''" @click="submitReply">
+        <text class="trp__submit-text">{{ submitting ? '提交中...' : (uploading ? '照片上传中...' : '提交任务卡片') }}</text>
+      </view>
+      <view class="trp__safe-area"></view>
+    </view>
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { cacheTaskDetail, getCachedTaskDetail, normalizeTaskDetail } from '@/utils/task-detail'
+  import { getIssueDetail, handleIssue, uploadIssueImage as uploadIssueImageApi } from '@/api/issue'
+  import { openFieldDraft, keepDraftPhoto, sendDraftPhoto, removeDraftPhotoFile } from '@/utils/field-draft'
+  import { buildWatermarkPayload, notifyWatermarkMiss } from '@/utils/watermark-helper'
+  import { updateBadgeCount } from '@/utils/badge'
+  import { VERIFY_MODE, resolveVerifyMode } from '@/utils/task-form-linkage'
+  import { createSessionChangedError } from '@/utils/auth'
+
+  const LEGACY_REPLY_FORM_DRAFT_PREFIX = 'task-reply-form-draft:v1:'
+
+  const taskId = ref('')
+  const task = ref(null)
+  const loading = ref(true)
+  const replyText = ref('')
+  const photos = ref([])
+  let draft = null
+  let finished = false
+
+  function active() {
+    return !!draft && draft.active() && !finished
+  }
+
+  function persist() {
+    if (!active()) throw createSessionChangedError()
+    draft.write({ text: replyText.value, photos: photos.value })
+  }
+
+  function persistText() {
+    if (!active()) return
+    try {
+      persist()
+    } catch (error) {
+      uni.showToast({ title: '整改草稿保存失败，请检查设备空间', icon: 'none' })
+    }
+  }
+  const quickReplies = ['收到', '已完成']
+  const submitting = ref(false)
+  const uploading = ref(false)
+  const detailExpanded = ref(false)
+  const replyFocused = ref(false)
+
+  /**
+   * 「无隐患」任务在后端契约下本就无需整改，强制拍照会把这条合法路径堵死，
+   * 因此仅此类任务豁免拍照必填。
+   */
+  const isNoHazardTask = computed(() => {
+    const reply = task.value && task.value.reply
+    return !!reply && reply.isNoHazard === true
+  })
+
+  /** 是否强制拍照：模板标识与提交校验共用同一判定，避免两处漂移 */
+  const photoRequired = computed(() => !isNoHazardTask.value)
+
+  /** 提交后是否没有审核环节（发起人 == 处理人）：true = 提交即完成 */
+  const selfDispatchNoVerify = computed(() => resolveVerifyMode(task.value) === VERIFY_MODE.NONE)
+
+  function onReplyInput(e) {
+    replyText.value = e.detail.value
+    persistText()
+  }
+
+  function useQuickReply(text) {
+    if (replyText.value || submitting.value) return
+    replyText.value = text
+    persistText()
+  }
+
+  function loadTask() {
+    if (!taskId.value) {
+      loading.value = false
+      return Promise.resolve()
+    }
+
+    loading.value = true
+    task.value = getCachedTaskDetail(taskId.value)
+
+    return getIssueDetail(taskId.value).then(res => {
+      if (!active()) return
+      const detail = (res && res.data) || res
+      const cachedTaskId = cacheTaskDetail(detail)
+      task.value = normalizeTaskDetail(detail)
+      if (cachedTaskId && cachedTaskId !== taskId.value) taskId.value = cachedTaskId
+    }).catch(error => {
+      if (!task.value) {
+        uni.showToast({ title: (error && error.message) || '任务详情加载失败', icon: 'none' })
+      }
+    }).then(() => {
+      loading.value = false
+    })
+  }
+
+  function takePhoto() {
+    if (submitting.value || uploading.value) return
+    const remaining = 9 - photos.value.length
+    if (remaining <= 0) {
+      uni.showToast({ title: '最多上传9张照片', icon: 'none' })
+      return
+    }
+
+    if (!active()) {
+      uni.showToast({ title: '请重新进入任务以确认账号', icon: 'none' })
+      return
+    }
+    uploading.value = true
+    uni.chooseImage({
+      count: Math.min(3, remaining),
+      sourceType: ['camera'],
+      success: async res => {
+        try {
+          const paths = (res.tempFilePaths || []).slice(0, remaining)
+          const added = []
+          const watermark = getReplyWatermarkPayload()
+          for (const path of paths) {
+            if (!active()) return
+            const photo = await keepDraftPhoto(path, watermark)
+            if (!active()) {
+              removeDraftPhotoFile(photo)
+              return
+            }
+            photos.value.push(photo)
+            try {
+              persist()
+            } catch (error) {
+              photos.value.pop()
+              removeDraftPhotoFile(photo)
+              throw error
+            }
+            added.push(photos.value[photos.value.length - 1])
+          }
+          for (const photo of added) {
+            if (!active()) return
+            await uploadPhoto(photo)
+          }
+        } catch (error) {
+          if (active()) uni.showToast({ title: '照片未能保存，请检查设备空间后重试', icon: 'none' })
+        } finally {
+          uploading.value = false
+        }
+      },
+      fail: err => {
+        uploading.value = false
+        if (active() && !String(err.errMsg || '').includes('cancel')) {
+          uni.showToast({ title: '无法调起相机，请检查相机权限', icon: 'none' })
+        }
+      }
+    })
+  }
+
+  async function uploadPhoto(photo) {
+    try {
+      const result = await sendDraftPhoto(photo, (path, watermark) => uploadIssueImageApi(path, { watermark }), persist, active)
+      if (active() && photo.watermark && result.watermarked === false) notifyWatermarkMiss(1, result.url)
+    } catch (error) {
+      if (active()) uni.showToast({ title: photo.url ? '上传回执未能保存，请检查设备空间' : '照片仍在本机，点击重试', icon: 'none' })
+    }
+  }
+
+  async function retryPhoto(photo) {
+    if (!active() || uploading.value || submitting.value || photo.url) return
+    uploading.value = true
+    try {
+      await uploadPhoto(photo)
+    } finally {
+      uploading.value = false
+    }
+  }
+
+  function discardPhoto(photo) {
+    if (!active() || uploading.value || submitting.value) return
+    const old = photos.value
+    photos.value = old.filter(item => item.id !== photo.id)
+    try {
+      persist()
+      removeDraftPhotoFile(photo)
+    } catch (error) {
+      photos.value = old
+      uni.showToast({ title: '草稿更新失败，请重试', icon: 'none' })
+    }
+  }
+
+  function previewReplyImage(index) {
+    uni.previewImage({ urls: photos.value.map(photo => photo.path), current: index })
+  }
+
+  function formatNow() {
+    const date = new Date()
+    const pad = (value) => String(value).padStart(2, '0')
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+      ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+  }
+
+  /**
+   * 本批整改照片的水印载荷（由后端叠加，前端不再本地重绘）。
+   * 位置取任务检查点：整改照片证明的是"在某检查点拍的整改结果"，
+   * 扫码得到的检查点名称比设置里的常驻地址更可信。
+   */
+  function getReplyWatermarkPayload() {
+    const current = task.value
+    let location = (current && (current.checkpoint || current.locationText)) || ''
+    // normalizeTaskDetail 在字段缺失时会回落成这句占位文案，别把它写进水印
+    if (location === '暂无位置信息') location = ''
+    return buildWatermarkPayload({ location })
+  }
+
+  function clearLegacyFormDraft() {
+    try {
+      uni.removeStorageSync(LEGACY_REPLY_FORM_DRAFT_PREFIX + taskId.value)
+    } catch (e) {
+      console.error('[taskReply] 遗留表格草稿清理失败:', e)
+    }
+  }
+
+  function submitReply() {
+    if (finished || submitting.value || uploading.value) return
+
+    if (!String(replyText.value || '').trim()) {
+      replyFocused.value = false
+      setTimeout(() => { replyFocused.value = true }, 0)
+      uni.showToast({ title: '请填写整改说明', icon: 'none' })
+      return
+    }
+    if (photoRequired.value && photos.value.length === 0) {
+      uni.pageScrollTo({ selector: '#reply-photos', duration: 200 })
+      uni.showToast({ title: '请先拍照上传整改照片', icon: 'none' })
+      return
+    }
+
+    if (photos.value.some(photo => !photo.url)) {
+      uni.pageScrollTo({ selector: '#reply-photos', duration: 200 })
+      uni.showToast({ title: '请先上传或移除待传照片', icon: 'none' })
+      return
+    }
+
+    const t = task.value || {}
+    const issueId = t.issueId || t.taskId || taskId.value
+    if (!issueId) {
+      uni.showToast({ title: '缺少问题ID', icon: 'none' })
+      return
+    }
+
+    submitting.value = true
+    uni.showLoading({ title: '提交中...', mask: true })
+
+    Promise.resolve().then(() => {
+      if (!active()) throw createSessionChangedError()
+      const imageUrls = photos.value.map(photo => photo.url)
+      // ★ remark 只承载整改说明：表格有自己的接口与结构化 contentJson
+      const remark = String(replyText.value || '').trim()
+
+      return handleIssue({ issueId, remark, images: imageUrls.join(',') }).then(() => {
+        if (!active()) return
+        finished = true
+        try {
+          draft.clear(photos.value)
+        } catch (error) {
+          console.warn('[taskReply] 已提交，清理本机草稿失败', error)
+        }
+        cacheTaskDetail(Object.assign({}, task.value, {
+          hasReply: true,
+          replyText: remark,
+          replyImages: imageUrls,
+          replyTime: formatNow()
+        }))
+        clearLegacyFormDraft()
+        // 自派自办没有审核环节，两种结论不能共用一句 toast
+        uni.showToast({
+          title: selfDispatchNoVerify.value ? '已提交，任务已完成' : '已提交发起人审核',
+          icon: 'success'
+        })
+        // 整改使未处理数变化，force=true 绕过 10s 节流立即刷新（否则要等 60s 定时器）
+        updateBadgeCount(true)
+        setTimeout(() => {
+          if (draft && draft.active()) uni.navigateBack()
+        }, 800)
+      })
+    }).catch(e => {
+      uni.showToast({ title: (e && e.message) || '整改提交失败', icon: 'none' })
+    }).then(() => {
+      submitting.value = false
+      uni.hideLoading()
+    })
+  }
+
+  onLoad((options) => {
+    const opts = options || {}
+    const raw = opts.issueId || opts.taskId || ''
+    try {
+      taskId.value = decodeURIComponent(raw)
+    } catch (e) {
+      taskId.value = raw
+    }
+    draft = openFieldDraft('reply', taskId.value)
+    try {
+      const saved = draft.read()
+      if (saved) {
+        replyText.value = String(saved.text || '')
+        photos.value = (Array.isArray(saved.photos) ? saved.photos : []).filter(photo => photo && photo.path).slice(0, 9)
+          .map(photo => ({ ...photo, status: photo.url ? 'uploaded' : photo.status === 'failed' ? 'failed' : 'pending' }))
+      }
+    } catch (error) {
+      uni.showToast({ title: '无法读取本机整改草稿', icon: 'none' })
+    }
+    loadTask()
+  })
+
+  onShow(() => {
+    if (draft && !draft.active()) {
+      photos.value = []
+      replyText.value = ''
+      task.value = null
+    }
+  })
+
+  onUnload(() => {
+    if (draft) draft.dispose()
+  })
+</script>
+
+<style lang="scss">
+  .trp__photo-actions {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .trp__photo-retry {
+    padding: 12rpx 4rpx;
+    color: #1d6df2;
+    font-size: 22rpx;
+  }
+
+  .trp__photo-remove {
+    padding: 12rpx 4rpx;
+    margin-left: 4rpx;
+    color: #5f6b7d;
+    font-size: 22rpx;
+  }
+
+  .trp__photo-item {
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    align-items: center;
+  }
+
+  .trp__summary {
+    padding: 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+  }
+
+  .trp__summary-head {
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .trp__summary-title {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 600;
+    line-height: 44rpx;
+  }
+
+  .trp__status {
+    padding: 6rpx 12rpx;
+    border-radius: 12rpx;
+    background-color: #eef4fe;
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .trp__location {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+  }
+
+  .trp__detail-toggle {
+    margin-top: 16rpx;
+    min-height: 80rpx;
+    border-top: 1rpx solid #eef0f5;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .trp__detail-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .trp__count {
+    margin-top: 8rpx;
+    text-align: right;
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .trp__footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    padding: 16rpx 24rpx 24rpx;
+    border-top: 1rpx solid #eef0f5;
+    background-color: #ffffff;
+  }
+
+  .trp__footer-hint {
+    text-align: center;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+  }
+
+  .trp__safe-area {
+    height: env(safe-area-inset-bottom);
+  }
+  .trp {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding: 24rpx 24rpx 200rpx;
+  }
+
+  .trp__card {
+    margin-top: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .trp__section {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .trp__input {
+    margin-top: 16rpx;
+    width: 100%;
+    height: 240rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+    border: 1rpx solid #dce1e9;
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .trp__ph {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .trp__quick {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .trp__quick-btn {
+    margin-right: 16rpx;
+    padding: 10rpx 24rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+  }
+
+  .trp__quick-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .trp__upload {
+    margin-top: 24rpx;
+  }
+
+  .trp__upload-head {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .trp__upload-title {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .trp__upload-label {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .trp__upload-required {
+    margin-left: 8rpx;
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .trp__upload-hint {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .trp__upload-list {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .trp__photo {
+    width: 160rpx;
+    height: 160rpx;
+    border-radius: 16rpx;
+  }
+
+  .trp__upload-btn {
+    width: 160rpx;
+    height: 160rpx;
+    margin-bottom: 12rpx;
+    border: 1rpx dashed #b6c3d8;
+    background-color: #f5f6fa;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .trp__upload-btn-text {
+    margin-top: 12rpx;
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .trp__submit {
+    margin-top: 12rpx;
+    height: 88rpx;
+    border-radius: 16rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .trp__submit--disabled {
+    opacity: 0.6;
+  }
+
+  .trp__submit-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+
+  .trp__empty {
+    padding: 120rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .trp__empty-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+</style>

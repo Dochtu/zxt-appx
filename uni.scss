@@ -1,0 +1,68 @@
+/**
+ * uni.scss —— uni-app x 会自动把本文件内容注入到每个页面/组件的样式块
+ *
+ * ★ 这里只能写字面量变量，禁止出现 @import。
+ *   原因（已踩过）：注入是「作为根样式表复制进目标文件的样式块」，
+ *   相对路径 `@import './styles/xxx.scss'` 会按目标文件所在目录解析，
+ *   页面在 pages/mine/setting/ 下就变成 pages/mine/setting/styles/xxx.scss → 编译失败：
+ *   `[plugin:uts] Can't find stylesheet to import`。
+ *   同理，各 scss 之间也不要互相 @import，公共样式一律直接内联。
+ *
+ * 变量说明：单位统一 rpx。注意两条 ucss 默认值变更：
+ * - box-sizing 默认已是 border-box（无需再写）
+ * - min-width / min-height 默认 0px（W3C 是 auto），弹性布局塌陷多由此产生
+ */
+
+// ---- 圆角 ----
+$radius-card: 24rpx;
+$radius-item: 16rpx;
+$radius-pill: 999rpx;
+
+// ---- 阴影（统一 rgba(34,44,70,·) 冷灰基准） ----
+$shadow-1: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+$shadow-2: 0 8rpx 24rpx rgba(34, 44, 70, 0.08);
+
+// ---- 分隔线 ----
+$line-color: #eef0f5;
+$line-width: 1rpx;
+
+// ---- 间距（四档，唯一口径）----
+// 32 = 区块之间；24 = 页边距 / 卡间距 / 卡内 padding；16 = 卡内元素；12 = 标题与正文
+// ★ 本项目样式一律以字面量书写（ucss 下比引变量更稳），本段是全工程唯一的口径来源：
+//   要改间距先改这里，再按新值同步页面。18 / 20 / 26 / 28 / 30 / 34 / 36 已全部废弃。
+$space-32: 32rpx;
+$space-24: 24rpx;
+$space-16: 16rpx;
+$space-12: 12rpx;
+// 旧名保留，语义分别等同 区块 / 卡内 / 页面
+$gap-block: $space-32;
+$gap-inner: $space-24;
+$gap-page: $space-24;
+
+// ---- 品牌色与状态色 ----
+$color-brand: #1d6df2;
+$color-brand-soft: rgba(255, 255, 255, 0.14);
+$color-orange: #f2762c;
+$color-blue: #2f73e8;
+$color-green: #41c76d;
+$color-red: #d93b33;
+
+// ---- 文本与底色 ----
+// 正文 / 次要 / 弱化 三档灰，其余灰阶全部废弃（原来一屏能出现 4 种"黑"、6 种"灰"）
+$color-ink: #1f2533;
+$color-ink-2: #5f6b7d;
+$color-ink-3: #9aa3b1;
+$color-muted: #9aa3b1;
+$color-page: #f5f6fa;
+$color-card: #ffffff;
+$color-line: #eef0f5;
+
+// ---- 字号（text 组件专用，ucss 不继承，必须写在 text 上）----
+// 六档：38 页面标题与计数 / 32 卡标题 / 28 正文与行标题 / 24 说明 / 22 标签 / 20 徽章
+// 旧的 26、30、34、40 已废弃 —— 它们与相邻档只差 2~4rpx，肉眼不可辨，只会让层级失效
+$font-xxs: 20rpx;
+$font-xs: 22rpx;
+$font-sm: 24rpx;
+$font-base: 28rpx;
+$font-md: 32rpx;
+$font-lg: 38rpx;

@@ -1,0 +1,789 @@
+<template>
+  <!--
+    首页仪表盘 · 迁移自 components/HomeDashboard/HomeDashboard.vue（559 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；`this.xxx` → ref/reactive
+    2. confirmDialog(this, {...}) → confirmDialog({...})（共享状态版，不需要宿主实例）
+    3. 内置 <AppDialog ref> → <app-dialog />（弹窗由页面统一挂载）
+    4. uni-icons → 文本符号/色点
+    5. 外置 homeDashboard.scss 不迁移，样式按 ucss 重写
+
+    业务逻辑**逐条保留**，尤其是这四处曾修过的坑：
+    - refresh() 的在途去重（mounted 与页面 onShow 同帧触发会把接口打两遍）
+    - _loadSeq 请求序号（切栏后旧请求回来不许覆盖新列表）
+    - listError 与「列表为空」严格区分（失败显示「点击重试」，绝不显示「暂无任务」）
+    - countFrom === 'list' 的栏位用同一次列表请求的 total 计数，不拿 statistics 的值凑
+  -->
+  <view class="hdb">
+    <view class="hdb__card" @click="handleSecurityEntry">
+      <app-icon name="code" :size="40" color="#ffffff" />
+      <text class="hdb__card-title">发起安全检查</text>
+    </view>
+
+    <view class="hdb__head">
+      <text class="hdb__head-title">我的任务</text>
+      <view v-if="canViewLedger" class="hdb__head-link" @click="goLedger">
+        <text class="hdb__head-link-text">我发起的</text>
+        <app-icon name="right" :size="18" color="#1d6df2" />
+      </view>
+    </view>
+
+    <view class="hdb__panel">
+      <view class="hdb__toolbar">
+        <view class="hdb__tabs">
+          <view
+            v-for="tab in taskTabs"
+            :key="tab.key"
+            class="hdb__tab"
+            :class="activeStatus === tab.key ? 'hdb__tab--on' : ''"
+            @click="switchStatus(tab.key)"
+          >
+            <text class="hdb__tab-label" :class="activeStatus === tab.key ? 'hdb__tab-label--on' : ''">{{ tab.label }}</text>
+            <text class="hdb__tab-count" :class="activeStatus === tab.key ? 'hdb__tab-count--on' : ''">{{ tabCountText(tab.value) }}</text>
+          </view>
+        </view>
+
+        <view v-if="activeStatus === 'unprocessed'" class="hdb__due-row" @click="toggleDueToday">
+          <text class="hdb__due-chip" :class="todayOnly ? 'hdb__due-chip--on' : ''">{{ todayOnly ? '✓ 今日到期' : '今日到期' }}</text>
+        </view>
+        <view class="hdb__filter">
+          <app-time-filter-bar
+            :start-date="filterStartDate"
+            :end-date="filterEndDate"
+            :is-all-time="isAllTime"
+            :compact="true"
+            @change="handleTimeFilterChange"
+          />
+        </view>
+      </view>
+
+      <view class="hdb__body">
+        <!-- 三种状态必须一眼可分：加载中（中性）／失败（危险 + 重试按钮）／空（由列表组件承担）。
+             原来三个状态都是同一款居中灰字，用户分不清「在转」「坏了」「真没有」。 -->
+        <view v-if="isListLoading && tasks.length === 0" class="hdb__state">
+          <view class="hdb__state-icon">
+            <app-icon name="refresh" :size="40" color="#9aa3b1" />
+          </view>
+          <text class="hdb__state-text">正在加载...</text>
+        </view>
+
+        <!-- 失败隔离：取数失败显示「点击重试」，绝不显示「暂无任务」 -->
+        <view v-else-if="listError" class="hdb__state">
+          <view class="hdb__state-icon hdb__state-icon--error">
+            <app-icon name="info" :size="40" color="#d93b33" />
+          </view>
+          <text class="hdb__state-text hdb__state-text--error">任务加载失败</text>
+          <view class="hdb__state-btn" @click="retryTasks">
+            <text class="hdb__state-btn-text">重新加载</text>
+          </view>
+        </view>
+
+        <view v-else>
+          <app-published-task-list
+            :compact="true"
+            :tasks="visibleTasks"
+            :deadline-day="queryDay"
+            :empty-text="emptyText"
+            :show-verify="canVerifyCard"
+            :verifying-key="verifyKey"
+            :verifying-result="verifyResult"
+            :detail-query="activeStatus === 'pending' ? 'mode=verify' : ''"
+            :show-action="canFillForm"
+            action-text="去填写检查表"
+            :action-url="fillPageUrl"
+            @verify="handleVerifyAction"
+          />
+          <view
+            v-if="tasks.length || (todayOnly && hasMore)"
+            class="hdb__more"
+            @click="loadMoreTasks"
+          >
+            <text class="hdb__more-text" :class="canLoadMore ? 'hdb__more-text--on' : ''">{{ loadMoreText }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { markLaunchTiming } from '@/utils/splash-session'
+  import { getSessionVersion } from '@/utils/auth'
+  import { ref, computed, watch, onMounted } from 'vue'
+  import {
+    campusDay, campusDeadline, PAGE_SIZE,
+    appendUniqueTasks,
+    fetchTaskPage,
+    resolveHasMore
+  } from '@/utils/task-list'
+  import {
+    buildOverviewCards,
+    buildTimeFilterParams,
+    createUnknownTaskStats,
+    formatCountText,
+    getHiddenTaskTabKeys,
+    getTaskFilterUIState,
+    getTaskStats,
+    getTaskStatsFilter,
+    normalizeDateOnly,
+    setTaskStatsFilter
+  } from '@/utils/task-stats'
+  import { UNAVAILABLE } from '@/utils/inspection-constant'
+  import { canReviewTaskCard, isFormGateCandidate, resolveLinkageGate } from '@/utils/task-form-linkage'
+  import { canViewLedger as roleCanViewLedger } from '@/utils/role'
+  import { VERIFY_PASS, applyVerifyResult, getVerifyRemark, submitVerify } from '@/utils/task-verify'
+  import { cacheTaskDetail } from '@/utils/task-detail'
+  import { confirmDialog, promptDialog } from '@/utils/app-dialog'
+  import { useUserStore } from '@/store'
+
+  const PUBLISH_TASK_URL = '/pages/work/publishtask/publishtask'
+  const FILL_PAGE_URL = '/pages/safety/fill/index'
+  const todayOnly = ref(false)
+  const queryDay = ref(campusDay())
+  const appendError = ref(false)
+  const countUpdatedAt = new Map()
+  let statsSeq = 0
+  let filterContext = ''
+
+  const TASK_TAB_LABELS = {
+    unprocessed: '待处理',
+    pending: '待审核',
+    completed: '已完成',
+    overdue: '超时'
+  }
+
+  function taskKeyOf(item) {
+    return (item && (item.issueId || item.taskId)) || ''
+  }
+
+  // ---- 状态 ----
+  const filterStartDate = ref('')
+  const filterEndDate = ref('')
+  const isAllTime = ref(true)
+
+  const stats = ref(createUnknownTaskStats())
+  const countOverrides = ref({})
+  const activeStatus = ref('unprocessed')
+  const tasks = ref([])
+  const currentPage = ref(1)
+  const hasMore = ref(true)
+  const isListLoading = ref(false)
+  /** 取数失败标记：与「列表为空」是两件事，不得合并 */
+  const listError = ref(false)
+
+  /** 请求序号：切栏/重载后，先前的请求回来会被丢弃 */
+  let loadSeq = 0
+  let loadingStatus = ''
+  let refreshing = null
+
+  /** 待审核栏内联审核的在途状态（'' = 空闲）；跨行互斥 */
+  const verifyKey = ref('')
+  const verifyResult = ref('')
+
+  // ---- 身份相关 ----
+  const canViewLedger = computed(() => {
+    try {
+      const store = useUserStore()
+      const roles = (store && (store.accountRoles || store.roles)) || []
+      return roleCanViewLedger(roles) === true
+    } catch (e) {
+      return false
+    }
+  })
+
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  const accountRoles = computed(() => {
+    try {
+      const store = useUserStore()
+      return store.accountRoles || store.roles || []
+    } catch (e) {
+      return []
+    }
+  })
+
+  const currentUserId = computed(() => {
+    try {
+      return useUserStore().id
+    } catch (e) {
+      return ''
+    }
+  })
+
+  // ---- 栏位 ----
+  const taskTabs = computed(() => {
+    return buildOverviewCards(stats.value, {
+      hiddenKeys: getHiddenTaskTabKeys(accountRoleKey.value)
+    }).map(card => ({
+      key: card.key,
+      label: TASK_TAB_LABELS[card.key] || card.label,
+      value: !stats.value.listAligned && (card.countFrom === 'list' || card.key === 'completed')
+        ? listCountOf(card) : card.value,
+      countFrom: card.countFrom,
+      status: card.status
+    }))
+  })
+
+  const activeCard = computed(() => {
+    return taskTabs.value.find(item => item.key === activeStatus.value) || taskTabs.value[0] || null
+  })
+
+  const visibleTasks = computed(() => todayOnly.value
+    ? tasks.value.filter(item => campusDeadline(item.deadlineTime).slice(0, 10) === queryDay.value)
+    : tasks.value)
+
+  function toggleDueToday() {
+    todayOnly.value = !todayOnly.value
+    switchStatus('unprocessed')
+  }
+
+  const emptyText = computed(() => {
+    if (todayOnly.value) return hasMore.value ? '已加载的任务中没有今日到期项，可继续翻页' : '暂无今日到期任务'
+    const active = activeCard.value
+    return '暂无' + (active ? active.label : '') + '任务'
+  })
+
+  const fillPageUrl = computed(() => FILL_PAGE_URL)
+
+  const loadMoreText = computed(() => {
+    if (isListLoading.value) return '加载中...'
+    if (appendError.value) return '加载失败，点此重试本页'
+    return hasMore.value ? '点击加载更多' : '没有更多了'
+  })
+
+  /** 可点击态：仅「还有下一页」且「不在加载中」为真（严格比较，避免 undefined 误判） */
+  const canLoadMore = computed(() => hasMore.value === true && isListLoading.value === false)
+
+  /** 回落到第一栏并重新取数 */
+  watch(taskTabs, (list) => {
+    if (!list.length) return
+    if (list.some(item => item.key === activeStatus.value)) return
+    switchStatus(list[0].key)
+  })
+
+  // ---- 计数覆盖 ----
+  function listCountOf(card) {
+    const key = card.key
+    if (!key) return null
+    const value = countOverrides.value[key]
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  }
+
+  /** 记住某栏列表接口返回的 total，供 countFrom === 'list' 的栏位当计数 */
+  function rememberListCount(card, total) {
+    if (!card) return
+    if (typeof total !== 'number' || !Number.isFinite(total)) return
+    const key = card.key
+    countUpdatedAt.set(key, Date.now())
+    if (!key || countOverrides.value[key] === total) return
+    countOverrides.value = Object.assign({}, countOverrides.value, { [key]: total })
+  }
+
+  function tabCountText(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return UNAVAILABLE
+    return formatCountText(value, UNAVAILABLE)
+  }
+
+  // ---- 数据加载 ----
+  function syncFilterFromShared() {
+    const { startDate, endDate, isAllTime: all } = getTaskFilterUIState()
+    filterStartDate.value = startDate
+    filterEndDate.value = endDate
+    isAllTime.value = all
+  }
+
+  async function loadStats() {
+    const version = getSessionVersion()
+    const seq = ++statsSeq
+    const value = await getTaskStats(undefined, true)
+    if (seq === statsSeq && version === getSessionVersion()) stats.value = value
+  }
+
+  async function loadTasks(append = false) {
+    if (append) {
+      if (isListLoading.value || !hasMore.value) return
+    } else if (loadingStatus === activeStatus.value) {
+      // 同一状态的首屏请求已在途 → 并发去重（onShow + mounted 会各触发一次）
+      return
+    }
+
+    const card = activeCard.value
+    if (!card) {
+      isListLoading.value = false
+      return
+    }
+
+    const tabKey = activeStatus.value
+    const apiStatus = card.status || card.key
+    const pageNum = append ? currentPage.value + 1 : 1
+    const version = getSessionVersion()
+    const seq = ++loadSeq
+    isListLoading.value = true
+    loadingStatus = tabKey
+
+    try {
+      const page = await fetchTaskPage({
+        status: apiStatus,
+        params: todayOnly.value
+          ? { ...getTaskStatsFilter(), deadlineDate: queryDay.value, orderBy: 'deadlineAsc' }
+          : getTaskStatsFilter(),
+        pageNum,
+        pageSize: PAGE_SIZE,
+        startIndex: append ? tasks.value.length : 0,
+        source: 'home-dashboard:tasks'
+      })
+      if (seq !== loadSeq || version !== getSessionVersion()) return
+
+      listError.value = false
+      // 同一次请求拿到的 total 直接当本栏计数（"栏位数字 = 列表条数"在定义上成立）
+      if (!todayOnly.value) rememberListCount(card, page.total)
+      const merged = append
+        ? appendUniqueTasks(tasks.value, page.list)
+        : { list: page.list, added: page.list.length }
+      tasks.value = merged.list
+      appendError.value = false
+      if (!append) markLaunchTiming('home-list-ready')
+      currentPage.value = pageNum
+      hasMore.value = resolveHasMore({
+        total: page.total,
+        loadedCount: merged.list.length,
+        addedCount: merged.added,
+        append
+      })
+    } catch (error) {
+      if (seq !== loadSeq || version !== getSessionVersion()) return
+      console.error('[HomeDashboard] loadTasks 失败:', error)
+      if (!append) {
+        tasks.value = []
+        listError.value = true
+      }
+      appendError.value = append
+      hasMore.value = append
+    } finally {
+      if (seq === loadSeq) {
+        isListLoading.value = false
+        if (loadingStatus === tabKey) loadingStatus = ''
+      }
+    }
+  }
+
+  function loadMoreTasks() {
+    if (isListLoading.value || !hasMore.value) return
+    loadTasks(true)
+  }
+
+  // Old servers need list totals for these tabs. Fetch only after the main list
+  // is ready, and reuse recent results within the same account and date filter.
+  async function refreshOverview() {
+    const version = getSessionVersion()
+    const firstPage = loadTasks()
+    const statsRequest = loadStats()
+    const seq = statsSeq
+    await Promise.all([firstPage, statsRequest])
+    if (seq !== statsSeq || version !== getSessionVersion() || stats.value.listAligned) return
+    const targets = taskTabs.value.filter(tab =>
+      (tab.key === 'completed' || tab.countFrom === 'list') &&
+      (tab.key !== activeStatus.value || todayOnly.value) &&
+      Date.now() - (countUpdatedAt.get(tab.key) || 0) > 30000
+    )
+    for (const tab of targets) {
+      if (seq !== statsSeq || version !== getSessionVersion()) return
+      try {
+        const page = await fetchTaskPage({ status: tab.key, params: getTaskStatsFilter(), pageSize: 1, source: 'home-count' })
+        if (seq === statsSeq && version === getSessionVersion()) rememberListCount(tab, page.total)
+      } catch (error) {
+        console.warn('[home-count] 栏位计数暂不可用', tab.key)
+      }
+    }
+  }
+
+  function refresh() {
+    syncFilterFromShared()
+    queryDay.value = campusDay()
+    const context = getSessionVersion() + '|' + JSON.stringify(getTaskStatsFilter()) + '|' + queryDay.value
+    if (refreshing && filterContext === context) return refreshing
+    if (filterContext !== context) {
+      filterContext = context
+      countOverrides.value = {}
+      countUpdatedAt.clear()
+      stats.value = createUnknownTaskStats()
+      tasks.value = []
+      loadSeq++
+      loadingStatus = ''
+    }
+    const job = refreshOverview()
+    refreshing = job
+    const release = () => { if (refreshing === job) refreshing = null }
+    job.then(release, release)
+    return job
+  }
+
+  /** 筛选的唯一写入口：先写共享层，再刷新统计与当前栏列表 */
+  function applyFilter(ui = {}) {
+    filterStartDate.value = ui.startDate || ''
+    filterEndDate.value = ui.endDate || ''
+    isAllTime.value = ui.isAllTime !== false
+    setTaskStatsFilter(buildTimeFilterParams({
+      startDate: filterStartDate.value,
+      endDate: filterEndDate.value,
+      isAllTime: isAllTime.value
+    }))
+    // 换筛选 = 换数据集：列表从第 1 页重取，并作废在途请求
+    currentPage.value = 1
+    hasMore.value = true
+    listError.value = false
+    tasks.value = []
+    // 旧数据集的 total 立即作废，否则新列表回来前会拿旧条数顶一阵
+    countOverrides.value = {}
+    loadSeq++
+    loadingStatus = ''
+    countUpdatedAt.clear()
+    refreshing = null
+    return refresh()
+  }
+
+  function handleTimeFilterChange(payload) {
+    const data = payload || {}
+    if (data.isAllTime !== false) return loadAllTime()
+    return queryByDateRange(data)
+  }
+
+  function queryByDateRange(payload = {}) {
+    const startDate = normalizeDateOnly(payload.startDate)
+    const endDate = normalizeDateOnly(payload.endDate)
+    if (!startDate || !endDate) return
+    return applyFilter({
+      startDate: startDate <= endDate ? startDate : endDate,
+      endDate: startDate <= endDate ? endDate : startDate,
+      isAllTime: false
+    })
+  }
+
+  function loadAllTime() {
+    return applyFilter({ startDate: '', endDate: '', isAllTime: true })
+  }
+
+  function retryTasks() {
+    listError.value = false
+    return loadTasks()
+  }
+
+  /** 切栏：不判重，等价于一次显式刷新 */
+  function switchStatus(key) {
+    if (!key) return
+    if (key !== 'unprocessed') todayOnly.value = false
+    queryDay.value = campusDay()
+    appendError.value = false
+    activeStatus.value = key
+    currentPage.value = 1
+    hasMore.value = true
+    listError.value = false
+    tasks.value = []
+    loadSeq++
+    loadingStatus = ''
+    return loadTasks()
+  }
+
+  // ---- 入口与审核 ----
+  function handleSecurityEntry() {
+    uni.navigateTo({ url: PUBLISH_TASK_URL })
+  }
+
+  function canFillForm(item) {
+    if (!isFormGateCandidate(item)) return false
+    return resolveLinkageGate(item, { accountRoleKey: accountRoleKey.value }).canSubmitForm === true
+  }
+
+  /** 不能给自己刚提交的卡片点「审核通过」（自审自批） */
+  function canVerifyCard(item) {
+    return canReviewTaskCard(item, {
+      accountRoleKey: accountRoleKey.value,
+      roles: accountRoles.value,
+      userId: currentUserId.value
+    }) === true
+  }
+
+  function goLedger() {
+    uni.navigateTo({ url: '/pages/ledger/index' })
+  }
+
+  /** 审核前确认：通过走 confirm，驳回走 prompt 收集原因 */
+  async function confirmVerify(result) {
+    const isPass = result === VERIFY_PASS
+    if (isPass) {
+      const ok = await confirmDialog({
+        title: '确认审核通过？',
+        content: '通过后该任务转为「已完成」，将从待审核列表移出。',
+        tone: 'primary',
+        confirmText: '确认通过'
+      })
+      return ok ? getVerifyRemark(result, '') : null
+    }
+    const res = await promptDialog({
+      title: '确认审核未通过？',
+      content: '未通过后该任务退回「未处理」，需处理人重新整改。',
+      tone: 'danger',
+      confirmText: '确认未通过',
+      placeholder: '请填写未通过原因（选填）',
+      maxlength: 200
+    })
+    if (!res.confirm) return null
+    return getVerifyRemark(result, res.content)
+  }
+
+  function applyVerifyLocally(issueId, result, remark) {
+    const target = tasks.value.find(task => taskKeyOf(task) === issueId)
+    if (target) {
+      // 同步详情缓存：否则随即点进详情仍会看到「待审核」
+      cacheTaskDetail(applyVerifyResult(target, result, remark))
+    }
+    // 该条已不再是待审核 → 立即移出当前列表
+    tasks.value = tasks.value.filter(task => taskKeyOf(task) !== issueId)
+  }
+
+  async function handleVerifyAction(payload) {
+    const data = payload || {}
+    const item = data.item
+    const result = data.verifyResult
+    // 跨行互斥：任一审核在途时忽略其余点击
+    if (verifyKey.value) return
+
+    const issueId = taskKeyOf(item)
+    if (!issueId) {
+      uni.showToast({ title: '任务ID不存在', icon: 'none' })
+      return
+    }
+
+    const remark = await confirmVerify(result)
+    if (remark === null) return
+
+    verifyKey.value = issueId
+    verifyResult.value = result
+    try {
+      await submitVerify({ issueId, verifyResult: result, remark })
+      applyVerifyLocally(issueId, result, remark)
+      uni.showToast({
+        title: result === VERIFY_PASS ? '已审核通过' : '已驳回，退回未处理',
+        icon: 'success'
+      })
+      countOverrides.value = {}
+      countUpdatedAt.clear()
+      await refreshOverview()
+    } catch (error) {
+      uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
+    } finally {
+      verifyKey.value = ''
+      verifyResult.value = ''
+    }
+  }
+
+  onMounted(() => {
+    // 首屏自己拉一次：页面 onShow 里通过 ref 调 refresh()，但首次 onShow 可能早于本组件 mounted
+    refresh()
+  })
+
+  defineExpose({ refresh })
+</script>
+
+<style lang="scss">
+  /* 页面栅格唯一入口：横向 24rpx 内边距由这里统一给，卡片自己不再带左右外边距。
+     原来每张卡各写一遍 `margin: 0 24rpx`，漏写一张就错位，新增卡片也要记得补 */
+  .hdb {
+    display: flex;
+    flex-direction: column;
+    /* 顶部 24rpx：卡片与吸顶头部之间留出呼吸。
+       不再用负 margin 让卡片压进头部：头部已改为吸顶（position: fixed，层级高于内容），
+       卡片若上移会直接钻到头部底下被盖住。现在由头部宿主的占位高度自然分开。
+       这 24rpx 也让首页与「安全管理」页首块距头部的距离一致（那边是区块自带的 24rpx 外边距）。 */
+    padding: 24rpx 24rpx 0;
+  }
+
+  .hdb__card {
+    height: 96rpx;
+    border-radius: 20rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hdb__card-title {
+    margin-left: 16rpx;
+    font-size: 32rpx;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .hdb__head {
+    margin: 32rpx 0 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .hdb__head-title {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  /* 热区补足：原来只有文字大小（约 100×30rpx），低于 44pt 最小触控区，经常点不中 */
+  .hdb__head-link {
+    padding: 16rpx 0 16rpx 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .hdb__head-link-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+    margin-right: 4rpx;
+  }
+
+  .hdb__due-row { flex-direction: row; margin-top: 12rpx; }
+  .hdb__due-chip { padding: 12rpx 22rpx; border-radius: 24rpx; background-color: #f1f4f8; color: #475467; font-size: 24rpx; }
+  .hdb__due-chip--on { background-color: #e8f0ff; color: #145ac1; }
+
+  .hdb__filter {
+    margin-top: 16rpx;
+  }
+
+  .hdb__panel {
+    margin-top: 0;
+  }
+
+  .hdb__toolbar {
+    padding: 0 16rpx 16rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+  }
+
+  .hdb__tabs {
+    display: flex;
+    flex-direction: row;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  /* 同行显示标签和数量，首屏为任务正文保留空间。 */
+  .hdb__tab {
+    flex: 1;
+    height: 88rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-bottom: 4rpx solid transparent;
+  }
+
+  .hdb__tab--on {
+    border-bottom-color: #1d6df2;
+  }
+
+  .hdb__tab-count {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .hdb__tab-count--on {
+    color: #1d6df2;
+  }
+
+  .hdb__tab-label {
+    font-size: 28rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .hdb__tab-label--on {
+    color: #1d6df2;
+  }
+
+  .hdb__body {
+    margin-top: 24rpx;
+  }
+
+  /* 统一空/异常态：96rpx 圆形图标底 + 主文案，失败态再多一个重试按钮。
+     三种状态共用同一骨架，只换图标与色调，用户靠形状+颜色就能分辨 */
+  .hdb__state {
+    padding: 64rpx 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .hdb__state-icon {
+    width: 96rpx;
+    height: 96rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hdb__state-icon--error {
+    background-color: #fdeceb;
+  }
+
+  .hdb__state-text {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .hdb__state-text--error {
+    color: #d93b33;
+  }
+
+  .hdb__state-btn {
+    margin-top: 24rpx;
+    height: 64rpx;
+    padding: 0 32rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    border: 1rpx solid #eef0f5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hdb__state-btn-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  /* 加载更多：与卡片拉开到 24rpx 以上（原来 24 对卡片间距 20，几乎相等，
+     末尾这条操作读起来像又一条任务），并与列表之间加一条分割线收口 */
+  .hdb__more {
+    margin-top: 4rpx;
+    padding: 32rpx 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .hdb__more-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .hdb__more-text--on {
+    color: #1d6df2;
+  }
+</style>

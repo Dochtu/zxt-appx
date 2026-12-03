@@ -1,0 +1,987 @@
+<template>
+  <!--
+    检查表详情 · 迁移自 pages/safety/formDetail/index.vue（1,084 行，模板 168 + 脚本 580 + 样式 336）
+
+    迁移点：
+    1. 选项式 → <script setup>；async/await → Promise 链
+    2. SafetyFormTable → app-safety-form-table；SignaturePad → app-signature-pad
+    3. confirmDialog(this, ...) / alertDialog(this, ...) / promptDialog(this, ...) → 无 vm 版本
+    4. `<block>`（旧版占位标签）→ 普通条件渲染；uni-icons → 文本符号
+    5. scoped + 外置样式 → 内联平铺
+
+    保留的几处关键判定：
+    - canConfirm / canReject：**优先后端权威标记**，字段缺失时才按「待确认 + 我是期望确认人」兜底
+      （否则确认入口会因后端少一个字段而彻底消失，流程断在这里）
+    - 状态口径：日检/周巡「提交即确认」不叫「待签字确认」；月调度表在链顶也不叫，
+      否则会让读者去找一个不存在的人签字
+    - 冲突不是「操作失败」而是「数据已过期」：写冲突统一走 handleWriteConflict 刷新后重试
+    - 签字确认必须先签名：签名是这次确认唯一的凭证，事后无法补
+  -->
+  <view class="fd">
+    <view v-if="loading && !detail" class="fd__state">
+      <text class="fd__state-text">加载中...</text>
+    </view>
+
+    <!-- 失败隔离：取数失败给「点击重试」，不是「表单不存在」 -->
+    <view v-else-if="loadError" class="fd__state" @click="reload">
+      <text class="fd__state-text fd__state-text--error">加载失败，点击重试</text>
+    </view>
+
+    <view v-else-if="detail">
+      <view class="fd__card">
+        <view class="fd__card-head">
+          <text class="fd__card-title">{{ titleText }}</text>
+          <text class="fd__card-status" :class="'fd__card-status--' + statusMeta.tone">{{ statusMeta.name }}</text>
+        </view>
+
+        <view class="fd__row">
+          <text class="fd__row-label">提交人</text>
+          <text class="fd__row-value">{{ submitLine }}</text>
+        </view>
+        <view class="fd__row">
+          <text class="fd__row-label">提交时间</text>
+          <text class="fd__row-value">{{ formatDateTime(detail.submitTime) || UNAVAILABLE }}</text>
+        </view>
+        <view class="fd__row">
+          <text class="fd__row-label">所属周期</text>
+          <text class="fd__row-value">{{ formatPeriod(detail.periodStart, detail.periodEnd) }}</text>
+        </view>
+
+        <!-- 接收角色：只有存在确认环节时才成立 -->
+        <view v-if="showTargetRole" class="fd__row">
+          <text class="fd__row-label">接收角色</text>
+          <text class="fd__row-value">{{ detail.targetRoleName || detail.targetRoleKey || UNAVAILABLE }}</text>
+        </view>
+
+        <!-- 等待时长：只在「已提交」时有意义；取不到整行不显示 -->
+        <view v-if="pendingText" class="fd__row">
+          <text class="fd__row-label">等待时长</text>
+          <text class="fd__row-value fd__row-value--warn">{{ pendingText }}</text>
+        </view>
+
+        <view v-if="sourceCountText" class="fd__row">
+          <text class="fd__row-label">汇总来源</text>
+          <text class="fd__row-value">{{ sourceCountText }}</text>
+        </view>
+        <view v-if="detail.summaryText" class="fd__row">
+          <text class="fd__row-label">摘要</text>
+          <text class="fd__row-value">{{ detail.summaryText }}</text>
+        </view>
+
+        <view v-if="detail.taskId" class="fd__row" @click="openSourceTask">
+          <text class="fd__row-label">来源任务</text>
+          <view class="fd__row-link">
+            <text class="fd__row-link-text">{{ sourceTaskText }}</text>
+            <text class="fd__row-link-arrow">›</text>
+          </view>
+        </view>
+
+        <view v-if="detail.confirmUserName || detail.confirmTime" class="fd__confirm-info">
+          <text class="fd__confirm-text">已由 {{ detail.confirmUserName || UNAVAILABLE }} 于 {{ formatDateTime(detail.confirmTime) || UNAVAILABLE }} 签字确认</text>
+        </view>
+
+        <view v-if="detail.confirmSignatureImage" class="fd__confirm-sign">
+          <text class="fd__confirm-sign-label">确认签名</text>
+          <image class="fd__confirm-sign-img" :src="detail.confirmSignatureImage" mode="widthFix" />
+        </view>
+
+        <view v-if="detail.rejectReason" class="fd__reject">
+          <text class="fd__reject-label">驳回原因</text>
+          <text class="fd__reject-text">{{ detail.rejectReason }}</text>
+        </view>
+      </view>
+
+      <view class="fd__card">
+        <text class="fd__sub-title">表单内容</text>
+
+        <view v-if="contentState === 'pending'" class="fd__hint">
+          <text class="fd__hint-text">正在解析表格内容...</text>
+        </view>
+
+        <view v-else-if="contentState === 'ok'">
+          <app-safety-form-table
+            :form-key="detail.formKey"
+            :model="model"
+            :readonly="true"
+            :editable-rows="false"
+          />
+        </view>
+
+        <view v-else class="fd__hint">
+          <text class="fd__hint-title">未取到表格内容</text>
+          <text class="fd__hint-desc">{{ contentHintText }}</text>
+        </view>
+      </view>
+
+      <view class="fd__card">
+        <text class="fd__sub-title">流转痕迹</text>
+
+        <view v-if="flowLoading" class="fd__hint">
+          <text class="fd__hint-text">加载中...</text>
+        </view>
+        <view v-else-if="!flowList.length" class="fd__hint">
+          <text class="fd__hint-text">暂无流转记录</text>
+        </view>
+        <view v-else class="fd__flow">
+          <view v-for="(item, index) in flowList" :key="'flow-' + index" class="fd__flow-item">
+            <view class="fd__flow-axis">
+              <view class="fd__flow-dot" :class="'fd__flow-dot--' + flowTone(item)"></view>
+              <view v-if="index !== flowList.length - 1" class="fd__flow-line"></view>
+            </view>
+            <view class="fd__flow-body">
+              <view class="fd__flow-head">
+                <text class="fd__flow-action">{{ flowActionName(item) }}</text>
+                <text class="fd__flow-time">{{ formatDateTime(item.time) }}</text>
+              </view>
+              <text class="fd__flow-who">{{ flowWho(item) }}</text>
+              <text v-if="item.remark" class="fd__flow-remark">{{ item.remark }}</text>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <!-- 签字确认：先签后确认，签名是本次确认的唯一凭证 -->
+      <view v-if="canConfirm" class="fd__card">
+        <text class="fd__sub-title">签字确认</text>
+        <app-signature-pad
+          :value="signatureImage"
+          canvas-id="form-confirm-sign"
+          placeholder="请在此手写签名"
+          @change="onSignatureChange"
+        />
+        <text class="fd__sign-tip">签名将与本次确认一并留档，作为你已核对本表的凭证。</text>
+      </view>
+
+      <view v-if="canOperate" class="fd__actions">
+        <view class="fd__btn fd__btn--reject" @click="openReject">
+          <text class="fd__btn-text fd__btn-text--reject">驳回</text>
+        </view>
+        <view class="fd__btn fd__btn--confirm" @click="onConfirm">
+          <text class="fd__btn-text fd__btn-text--confirm">签字确认</text>
+        </view>
+      </view>
+      <view v-else class="fd__action-tip">
+        <text class="fd__action-tip-text">{{ actionTipText }}</text>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { isImageDataUrl } from '@/utils/signature'
+  import { getSafetyForm } from '@/utils/safety-forms'
+  import { parseSafetyForm } from '@/utils/inspection-serialize'
+  import {
+    UNAVAILABLE,
+    FORM_STATUS,
+    formatDateTime,
+    formatPendingHours,
+    formatPeriod,
+    getFlowActionMeta,
+    getFlowActionName,
+    getFormStatusMetaOf,
+    getFormKeyLabel,
+    isValidFormKey,
+    needsUpperConfirm,
+    submitsAsConfirmed
+  } from '@/utils/inspection-constant'
+  import {
+    confirmInspectionForm,
+    getInspectionFlowLog,
+    getInspectionFormDetail,
+    isFormWriteConflict,
+    rejectInspectionForm
+  } from '@/api/inspectionForm'
+  import { buildTaskDetailUrl } from '@/utils/task-form-linkage'
+  import { resolveConfirmEligibility, resolveExpectedConfirmerRoleKey } from '@/utils/inspection-access'
+  import { alertDialog, confirmDialog, promptDialog } from '@/utils/app-dialog'
+  import { useUserStore } from '@/store'
+
+  /** 驳回原因长度上限（与后端校验一致，前端提前拦） */
+  const REJECT_MAX = 500
+
+  const formId = ref('')
+  const detail = ref(null)
+  const model = ref(null)
+  /** 'pending' | 'ok' | 'empty' | 'invalid' */
+  const contentState = ref('pending')
+  const flowList = ref([])
+  const flowLoading = ref(false)
+  const loading = ref(false)
+  const loadError = ref(false)
+  const submitting = ref(false)
+  /** 本次签字确认的手写签名（PNG data URL）；空串 = 还没签 */
+  const signatureImage = ref('')
+
+  const statusMeta = computed(() => {
+    const d = detail.value || {}
+    const raw = d.formStatus
+    const status = raw === undefined || raw === null ? '' : String(raw)
+    // 先按表类型归一：日检表「提交即已确认」
+    const meta = getFormStatusMetaOf(d.formKey, status)
+    if (submitsAsConfirmed(d.formKey)) return meta
+    // 「待签字确认 / 已签字确认」是产品口径：只对有确认环节的表改口径
+    if (needsUpperConfirm(d.formKey)) {
+      if (status === '1') return Object.assign({}, meta, { name: '待签字确认' })
+      if (status === '2') return Object.assign({}, meta, { name: '已签字确认' })
+    }
+    // 无确认环节的表：口径只认本地那份，绝不采信后端 formStatusName
+    if (isValidFormKey(d.formKey)) return meta
+    const serverName = detail.value && detail.value.formStatusName
+    return serverName ? Object.assign({}, meta, { name: String(serverName) }) : meta
+  })
+
+  const titleText = computed(() => {
+    const d = detail.value || {}
+    return d.formTitle || getFormKeyLabel(d.formKey) || '检查表'
+  })
+
+  /** 「接收角色」是否值得显示：只在有确认环节、且后端确实给了接收人时 */
+  const showTargetRole = computed(() => {
+    const d = detail.value || {}
+    if (!needsUpperConfirm(d.formKey)) return false
+    return !!(d.targetRoleName || d.targetRoleKey)
+  })
+
+  const submitLine = computed(() => {
+    const d = detail.value || {}
+    const name = d.submitUserName || ''
+    const role = d.submitRoleName || ''
+    if (name && role) return name + ' · ' + role
+    return name || role || UNAVAILABLE
+  })
+
+  const pendingText = computed(() => {
+    if (!statusMeta.value.pending) return ''
+    if (!needsUpperConfirm(detail.value && detail.value.formKey)) return ''
+    const text = formatPendingHours(detail.value && detail.value.pendingHours)
+    return text === UNAVAILABLE ? '' : text
+  })
+
+  const sourceCountText = computed(() => {
+    const count = detail.value && detail.value.sourceCount
+    if (typeof count !== 'number' || !Number.isFinite(count)) return ''
+    return count + ' 份'
+  })
+
+  /** 后端下发的权威操作标记 */
+  const serverCanOperate = computed(() => {
+    const d = detail.value || {}
+    return d.canConfirm === true || d.canReject === true
+  })
+
+  /** 是否「已提交、待确认」——后端未下发 canConfirm 时的兜底判据 */
+  const isPendingConfirm = computed(() => {
+    const d = detail.value || {}
+    const status = String(d.formStatus === undefined || d.formStatus === null ? '' : d.formStatus)
+    return status === '1' && needsUpperConfirm(d.formKey)
+  })
+
+  const confirmEligibility = computed(() => {
+    try {
+      const store = useUserStore()
+      return resolveConfirmEligibility(detail.value, {
+        roles: store.roles || [],
+        accountRoleKey: store.accountRoleKey || ''
+      })
+    } catch (e) {
+      // store 不可用 → 不阻断，交回后端结论（宁可少一道守卫，也不要因前端自检失败挡住用户）
+      return { allowed: true, reason: '', levelSkipped: false, isAdmin: false }
+    }
+  })
+
+  const canOperate = computed(() => canConfirm.value || canReject.value)
+
+  const canConfirm = computed(() => {
+    if (!detail.value) return false
+    if (confirmEligibility.value.allowed !== true) return false
+    if (detail.value.canConfirm === true) return true
+    // 后端未下发该字段 → 只要「待确认 + 我是期望确认人」就允许
+    const raw = detail.value.canConfirm
+    if (raw === undefined || raw === null) return isPendingConfirm.value
+    return false
+  })
+
+  const canReject = computed(() => {
+    if (!detail.value) return false
+    if (confirmEligibility.value.allowed !== true) return false
+    if (detail.value.canReject === true) return true
+    const raw = detail.value.canReject
+    if (raw === undefined || raw === null) return isPendingConfirm.value
+    return false
+  })
+
+  /** 不可操作的原因文案（顺序即优先级） */
+  const actionTipText = computed(() => {
+    if (!detail.value) return ''
+    const d = detail.value
+
+    // ① 数据结构本身有问题（越级 / 接收角色错配）
+    if (confirmEligibility.value.levelSkipped) return confirmEligibility.value.reason
+
+    // ② 该表本就没有确认环节：按真实口径说话
+    if (!needsUpperConfirm(d.formKey)) {
+      const status = statusMeta.value.status
+      const formName = formNameOf(d.formKey)
+      // '1' 与 '2' 在当前流程是同一件事，措辞统一为「已提交」
+      if (status === FORM_STATUS.SUBMITTED || status === FORM_STATUS.CONFIRMED) return formName + '已提交，无需上级签字。'
+      if (status === FORM_STATUS.REJECTED) return '该表已被驳回，等待提交人修改后重新提交。'
+      if (status === FORM_STATUS.ARCHIVED) return '该表已归档。'
+      return '该表为草稿，尚未提交。'
+    }
+
+    // ③ 后端说能签、前端推导说不能（越级确认或不相关人员）
+    if (serverCanOperate.value && confirmEligibility.value.allowed !== true) return confirmEligibility.value.reason
+    if (!serverCanOperate.value && confirmEligibility.value.reason) return confirmEligibility.value.reason
+
+    if (statusMeta.value.pending) {
+      if (!needsUpperConfirm(d.formKey)) return '该表已提交。'
+      const target = d.targetRoleName || d.targetRoleKey || '接收人'
+      return '该表已提交，等待「' + target + '」签字确认。'
+    }
+    if (statusMeta.value.status === '2') return '该表已签字确认。'
+    if (statusMeta.value.status === '4') return '该表已归档。'
+    if (statusMeta.value.status === '3') return '该表已被驳回，等待提交人修改后重新提交。'
+    return '该表为草稿，尚未提交。'
+  })
+
+  const contentHintText = computed(() => {
+    const d = detail.value || {}
+    const key = d.formKey
+    if (contentState.value === 'empty') {
+      return '本条记录未携带表格内容（列表接口不返回 contentJson，详情接口才返回）。若持续如此，请检查后端 contentJson 是否已落库。'
+    }
+    if (!getSafetyForm(key)) {
+      return '无法识别的表类型（formKey = ' + (key || '空') + '），请检查后端下发值。'
+    }
+    return '表格内容不是合法 JSON，无法解析。为避免显示错误数据，此处不做兜底渲染。'
+  })
+
+  const sourceTaskText = computed(() => {
+    const d = detail.value || {}
+    const title = d.taskTitle || ''
+    if (title) return String(title)
+    const id = d.taskId || ''
+    return id ? '任务 ' + id : ''
+  })
+
+  /** 表名（按 formKey 动态取；认不出退回「该表」） */
+  function formNameOf(formKey) {
+    return getFormKeyLabel(formKey) || '该表'
+  }
+
+  function openSourceTask() {
+    const taskId = (detail.value && detail.value.taskId) || ''
+    const url = buildTaskDetailUrl(taskId)
+    if (!url) return
+    uni.navigateTo({
+      url,
+      fail: () => {
+        uni.showToast({ title: '打开任务详情失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  function syncNavigationTitle(d) {
+    const title = (d && (d.formTitle || getFormKeyLabel(d.formKey))) || ''
+    if (title) uni.setNavigationBarTitle({ title })
+  }
+
+  /** 解析 contentJson 并生成可渲染的模型 */
+  function applyContent(d) {
+    const formKey = d && d.formKey
+    if (!getSafetyForm(formKey)) {
+      contentState.value = 'invalid'
+      model.value = null
+      return
+    }
+    const raw = d && d.contentJson
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+      contentState.value = 'empty'
+      model.value = null
+      return
+    }
+    const parsed = parseSafetyForm(formKey, raw)
+    if (!parsed) {
+      contentState.value = 'invalid'
+      model.value = null
+      return
+    }
+    model.value = parsed
+    contentState.value = 'ok'
+  }
+
+  function reload() {
+    if (!formId.value) return Promise.resolve()
+    loading.value = true
+    loadError.value = false
+    flowLoading.value = true
+
+    // 详情与流水并发拉取；流水失败不影响详情展示（失败隔离）
+    const detailTask = getInspectionFormDetail(formId.value, { silent: true })
+    const flowTask = getInspectionFlowLog(formId.value, { silent: true }).catch(error => {
+      console.warn('[safety/formDetail] 流转痕迹取数失败(已忽略):', error)
+      return []
+    })
+
+    return Promise.all([detailTask, flowTask]).then(results => {
+      const d = results[0]
+      const flow = results[1]
+      detail.value = d || null
+      flowList.value = Array.isArray(flow) ? flow : []
+      syncNavigationTitle(d)
+      applyContent(d)
+    }).catch(error => {
+      console.error('[safety/formDetail] 详情取数失败:', error)
+      detail.value = null
+      loadError.value = true
+    }).then(() => {
+      loading.value = false
+      flowLoading.value = false
+    })
+  }
+
+  function flowTone(item) {
+    return getFlowActionMeta(item && item.action).tone
+  }
+
+  function flowActionName(item) {
+    return getFlowActionName(item && item.action, item && item.actionName)
+  }
+
+  function flowWho(item) {
+    const name = (item && item.userName) || ''
+    const role = (item && item.roleName) || ''
+    if (name && role) return name + ' · ' + role
+    return name || role || UNAVAILABLE
+  }
+
+  // ---------------- 确认 ----------------
+  function onSignatureChange(value) {
+    signatureImage.value = isImageDataUrl(value) ? String(value).trim() : ''
+  }
+
+  function onConfirm() {
+    if (submitting.value) return
+    if (!canConfirm.value) {
+      uni.showToast({ title: confirmEligibility.value.reason || '你不是该表的接收人', icon: 'none' })
+      return
+    }
+    if (!signatureImage.value) {
+      uni.showToast({ title: '请先手写签名，再签字确认', icon: 'none' })
+      return
+    }
+    confirmDialog({
+      title: '签字确认该表？',
+      content: '确认后将记录确认人、确认时间与你的手写签名，状态变为「已签字确认」，且不能再修改。',
+      tone: 'primary',
+      confirmText: '签字确认'
+    }).then(ok => {
+      if (ok) submitConfirm()
+    })
+  }
+
+  function submitConfirm() {
+    submitting.value = true
+    uni.showLoading({ title: '提交中...', mask: true })
+
+    const d = detail.value || {}
+    confirmInspectionForm({
+      formId: formId.value,
+      // ★ 必须等于记录的 targetRoleKey（后端校验）；未回填时用推导的期望角色兜底
+      confirmRoleKey: d.targetRoleKey || resolveExpectedConfirmerRoleKey(d.formKey) || '',
+      version: detail.value ? detail.value.version : undefined,
+      // ★ 签字凭据：后端落库
+      signatureImage: signatureImage.value,
+      remark: ''
+    }).then(result => {
+      uni.hideLoading()
+      submitting.value = false
+      showConfirmResult(result || {})
+    }).catch(error => {
+      uni.hideLoading()
+      submitting.value = false
+      console.error('[safety/formDetail] 确认失败:', error)
+      // ★ 冲突不是「操作失败」，是「你手上的数据已经过期」
+      if (isFormWriteConflict(error)) handleWriteConflict()
+    })
+  }
+
+  function handleWriteConflict() {
+    return reload().then(() => {
+      alertDialog({
+        title: '内容已更新',
+        content: '该记录已被其他人更新，已为你加载最新内容。请重新核对后再确认。',
+        tone: 'warning',
+        confirmText: '知道了'
+      })
+    })
+  }
+
+
+
+  function showConfirmResult(result) {
+    const already = result.alreadyConfirmed === true
+    const d = detail.value || {}
+    const confirmedBy = result.confirmUserName || d.confirmUserName || ''
+    const confirmedAt = formatDateTime(result.confirmTime || d.confirmTime)
+
+
+    if (already) {
+      const who = confirmedBy ? '已由 ' + confirmedBy : '已'
+      const when = confirmedAt ? ' 于 ' + confirmedAt : ''
+      return alertDialog({
+        title: '已签字确认过',
+        content: who + when + ' 签字确认，本次未重复操作。',
+        tone: 'primary',
+        confirmText: '知道了'
+      }).then(() => {
+        reload()
+      })
+    }
+
+    return alertDialog({
+      title: '已签字确认',
+      content: confirmedBy
+        ? '已由 ' + confirmedBy + ' 签字确认，状态已更新为「已签字确认」。'
+        : '状态已更新为「已签字确认」。',
+      tone: 'success',
+      confirmText: '知道了'
+    }).then(() => {
+      reload()
+    })
+  }
+
+  function backToList() {
+    const pages = getCurrentPages()
+    if (pages && pages.length > 1) {
+      uni.navigateBack()
+      return
+    }
+    uni.reLaunch({ url: '/pages/safety/todo/index' })
+  }
+
+  // ---------------- 驳回 ----------------
+  function openReject() {
+    if (submitting.value) return
+    if (!canReject.value) {
+      uni.showToast({ title: confirmEligibility.value.reason || '你不是该表的接收人', icon: 'none' })
+      return
+    }
+
+    promptDialog({
+      title: '驳回原因',
+      content: '请说明需要修改的内容，提交人将看到该原因。',
+      tone: 'danger',
+      confirmText: '确定驳回',
+      placeholder: '请输入驳回原因（必填，不超过 500 字）',
+      maxlength: REJECT_MAX,
+      required: true
+    }).then(res => {
+      if (!res.confirm) return
+      const reason = String(res.content || '').trim()
+      // 双保险：按钮理论上已被 required 禁用，这里防御「清空后回填」的残余路径
+      if (!reason) {
+        uni.showToast({ title: '请填写驳回原因', icon: 'none' })
+        return
+      }
+      if (reason.length > REJECT_MAX) {
+        uni.showToast({ title: '驳回原因不能超过 ' + REJECT_MAX + ' 个字符', icon: 'none' })
+        return
+      }
+      submitReject(reason)
+    })
+  }
+
+  function submitReject(reason) {
+    if (submitting.value) return
+    submitting.value = true
+    uni.showLoading({ title: '提交中...', mask: true })
+
+    const d = detail.value || {}
+    rejectInspectionForm({
+      formId: formId.value,
+      rejectRoleKey: d.targetRoleKey || '',
+      version: detail.value ? detail.value.version : undefined,
+      rejectReason: reason
+    }).then(() => {
+      uni.hideLoading()
+      submitting.value = false
+      alertDialog({
+        title: '已驳回',
+        content: '已退回提交人修改，修改后可重新提交。',
+        tone: 'success',
+        confirmText: '知道了'
+      }).then(() => backToList())
+    }).catch(error => {
+      uni.hideLoading()
+      submitting.value = false
+      console.error('[safety/formDetail] 驳回失败:', error)
+      // ★ 冲突处理与确认同源：刷新到最新内容后由用户重新决定
+      if (isFormWriteConflict(error)) handleWriteConflict()
+    })
+  }
+
+  onLoad((options) => {
+    const opts = options || {}
+    formId.value = opts.formId ? decodeURIComponent(opts.formId) : ''
+    if (!formId.value) {
+      loadError.value = true
+      return
+    }
+    reload()
+  })
+</script>
+
+<style lang="scss">
+  .fd {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding: 24rpx 24rpx 160rpx;
+  }
+
+  .fd__state {
+    padding: 120rpx 40rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .fd__state-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .fd__state-text--error {
+    color: #d93b33;
+  }
+
+  .fd__card {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd__card-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .fd__card-title {
+    flex: 1;
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .fd__card-status {
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+    color: #5f6b7d;
+    font-size: 22rpx;
+  }
+
+  .fd__card-status--success {
+    background-color: #eaf7ee;
+    color: #41c76d;
+  }
+
+  .fd__card-status--warn {
+    background-color: #fdf0e8;
+    color: #f2762c;
+  }
+
+  .fd__card-status--danger {
+    background-color: #fdeceb;
+    color: #d93b33;
+  }
+
+  .fd__card-status--info {
+    background-color: #eaf1fe;
+    color: #1d6df2;
+  }
+
+  .fd__row {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .fd__row-label {
+    width: 150rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .fd__row-value {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1f2533;
+    line-height: 36rpx;
+  }
+
+  .fd__row-value--warn {
+    color: #f2762c;
+  }
+
+  .fd__row-link {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fd__row-link-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .fd__row-link-arrow {
+    margin-left: 4rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .fd__confirm-info {
+    margin-top: 16rpx;
+    padding: 12rpx 16rpx;
+    border-radius: 16rpx;
+    background-color: #eaf7ee;
+  }
+
+  .fd__confirm-text {
+    font-size: 22rpx;
+    color: #22a06b;
+    line-height: 34rpx;
+  }
+
+  .fd__confirm-sign {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd__confirm-sign-label {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .fd__confirm-sign-img {
+    width: 100%;
+    margin-top: 8rpx;
+  }
+
+  .fd__reject {
+    margin-top: 16rpx;
+    padding: 12rpx 16rpx;
+    border-radius: 16rpx;
+    background-color: #fdeceb;
+  }
+
+  .fd__reject-label {
+    font-size: 22rpx;
+    color: #d93b33;
+  }
+
+  .fd__reject-text {
+    margin-top: 6rpx;
+    font-size: 24rpx;
+    color: #d93b33;
+    line-height: 36rpx;
+  }
+
+  .fd__sub-title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .fd__hint {
+    margin-top: 12rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f7f9fc;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd__hint-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .fd__hint-title {
+    font-size: 24rpx;
+    color: #a86a1f;
+  }
+
+  .fd__hint-desc {
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    line-height: 34rpx;
+  }
+
+  .fd__flow {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd__flow-item {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .fd__flow-axis {
+    width: 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .fd__flow-dot {
+    width: 14rpx;
+    height: 14rpx;
+    margin-top: 10rpx;
+    border-radius: 999rpx;
+    background-color: #c3ccd9;
+  }
+
+  .fd__flow-dot--success {
+    background-color: #41c76d;
+  }
+
+  .fd__flow-dot--danger {
+    background-color: #d93b33;
+  }
+
+  .fd__flow-dot--warn {
+    background-color: #f2762c;
+  }
+
+  .fd__flow-line {
+    flex: 1;
+    width: 2rpx;
+    min-height: 40rpx;
+    background-color: #eef0f4;
+  }
+
+  .fd__flow-body {
+    flex: 1;
+    padding-bottom: 20rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd__flow-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .fd__flow-action {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .fd__flow-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .fd__flow-who {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .fd__flow-remark {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    line-height: 34rpx;
+  }
+
+  .fd__sign-tip {
+    margin-top: 12rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    line-height: 34rpx;
+  }
+
+  .fd__actions {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 16rpx 24rpx 32rpx;
+    background-color: #ffffff;
+    box-shadow: 0 -6rpx 24rpx rgba(34, 44, 70, 0.06);
+    display: flex;
+    flex-direction: row;
+  }
+
+  .fd__btn {
+    flex: 1;
+    height: 88rpx;
+    margin-right: 16rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fd__btn--reject {
+    background-color: #fdeceb;
+  }
+
+  .fd__btn--confirm {
+    background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .fd__btn-text {
+    font-size: 28rpx;
+  }
+
+  .fd__btn-text--reject {
+    color: #d93b33;
+  }
+
+  .fd__btn-text--confirm {
+    color: #ffffff;
+  }
+
+  .fd__action-tip {
+    padding: 8rpx 12rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .fd__action-tip-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+    text-align: center;
+    line-height: 34rpx;
+  }
+</style>

@@ -1,0 +1,529 @@
+<template>
+  <!--
+    学院总览 · 迁移自 pages/college/index.vue（764 行：模板 81 + 脚本 462 + 样式 219）
+    入口：扫码识别到「学院/部门码」后由 utils/app-scan.js 跳过来（?deptId=xxx）；
+         无 deptId 时退化为「全校检查点总览」。
+
+    迁移点：
+    1. 选项式 → <script setup>
+    2. **脚本里 400 行归一化全部搬去 utils/college-overview.js** ——
+       那部分是「按候选键列表逐个试」的动态键逻辑，在 UTS 类型化的 .uvue 里容易卡编译，
+       放在普通 .js 里零风险；页面只剩取数 + 三个聚合结果（calcSummary / buildLevelCounts /
+       buildBuildingList）。顺带把 {1:0,2:0...} 这种数字键对象也换成了长度 4 的数组。
+    3. `display: grid` + `grid-template-columns: repeat(4, minmax(0,1fr))` → flex 四等分
+       （ucss 不支持 grid），用 flex:1 + 前三格右间距
+    4. `linear-gradient(135deg, #2563eb 0%, #16a085 100%)` → `linear-gradient(to bottom right, ...)`
+       且只留两个颜色停靠点（App 端只接受方向关键字 + 两色），另给背景色兜底
+    5. `align-items: baseline` → `flex-end`（ucss 只接受 center/flex-start/flex-end/stretch）
+    6. `:last-child` 伪类 → 由模板按下标加 `--gap` 类
+    7. `page { background }`（标签选择器）→ 背景放回容器
+  -->
+  <view class="college-page">
+    <view class="hero">
+      <view class="hero-main">
+        <text class="hero-title">{{ collegeTitle }}</text>
+        <text class="hero-desc">{{ collegeDesc }}</text>
+      </view>
+      <view class="hero-meter">
+        <text class="hero-meter-num">{{ summary.checkpointTotal }}</text>
+        <text class="hero-meter-label">检查点</text>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-head">
+        <text class="section-title">检查点概览</text>
+        <text class="section-subtitle">{{ loadStatusText }}</text>
+      </view>
+
+      <view class="level-grid">
+        <view
+          v-for="item in levelCards"
+          :key="item.key"
+          class="level-card"
+          :class="item.className + ' ' + item.gapClass"
+        >
+          <text class="level-value">{{ item.value }}</text>
+          <text class="level-label">{{ item.label }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-head">
+        <text class="section-title">学院相关楼宇</text>
+        <text class="section-subtitle">按检查点归属聚合</text>
+      </view>
+      <view v-if="buildingList.length" class="building-list">
+        <view
+          v-for="(building, bIndex) in buildingList"
+          :key="building.name + '-' + bIndex"
+          class="building-row"
+          :class="bIndex > 0 ? 'building-row--gap' : ''"
+        >
+          <view class="building-main">
+            <text class="building-name">{{ building.name }}</text>
+            <text class="building-meta">{{ building.checkpointCount }} 个检查点</text>
+          </view>
+          <view class="building-levels">
+            <text
+              v-for="level in building.levels"
+              :key="building.name + '-' + level.label"
+              class="building-level"
+            >{{ level.label }} {{ level.count }}</text>
+          </view>
+        </view>
+      </view>
+      <view v-else class="empty-block">
+        <text class="empty-text">暂无楼宇信息</text>
+      </view>
+    </view>
+
+    <view class="section">
+      <view class="section-head">
+        <text class="section-title">危险源</text>
+        <text class="section-subtitle">{{ dangerStatusText }}</text>
+      </view>
+      <view v-if="dangerSources.length" class="danger-list">
+        <view
+          v-for="(danger, dIndex) in dangerSources"
+          :key="danger.name + '-' + danger.checkpointName + '-' + dIndex"
+          class="danger-row"
+          :class="dIndex > 0 ? 'danger-row--gap' : ''"
+        >
+          <view class="danger-row-head">
+            <text class="danger-name">{{ danger.name }}</text>
+            <text v-if="danger.level" class="danger-level">{{ danger.level }}</text>
+          </view>
+          <text class="danger-location">{{ danger.location }}</text>
+        </view>
+      </view>
+      <view v-else class="empty-block">
+        <text class="empty-text">暂无危险源数据</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getAllCheckpointList, getCheckpointDangerSourceList } from '@/api/checkpoint'
+  import { scanDeptQr } from '@/api/system/dept'
+  import {
+    buildBuildingList,
+    buildLevelCards,
+    buildLevelCounts,
+    calcSummary,
+    normalizeCheckpoint,
+    normalizeDanger,
+    normalizeDangerList,
+    normalizeList,
+    normalizeOverviewBuildingList,
+    normalizeOverviewDangerList,
+    normalizeOverviewInfo,
+    normalizeOverviewStats,
+    readInlineDangerList,
+    runWithLimit
+  } from '@/utils/college-overview'
+
+  /** 危险源批量取数的并发上限 */
+  const DANGER_FETCH_CONCURRENCY = 4
+
+  const deptId = ref('')
+  const overviewInfo = ref({})
+  const overviewStats = ref({})
+  const overviewBuildings = ref([])
+  const loading = ref(false)
+  const dangerLoading = ref(false)
+  const checkpoints = ref([])
+  const dangerSources = ref([])
+
+  function decodeRouteValue(value) {
+    try {
+      return decodeURIComponent(value)
+    } catch (e) {
+      return value
+    }
+  }
+
+  const summary = computed(() =>
+    calcSummary(overviewStats.value, checkpoints.value, dangerSources.value)
+  )
+
+  const collegeTitle = computed(() => {
+    if (overviewInfo.value.deptName) return overviewInfo.value.deptName
+    const hit = checkpoints.value.find(item => item.deptName)
+    return (hit && hit.deptName) || '学院介绍'
+  })
+
+  const collegeDesc = computed(() => {
+    if (overviewInfo.value.deptDesc) return overviewInfo.value.deptDesc
+    if (!checkpoints.value.length) {
+      return '汇总学院楼宇、检查点等级与危险源信息，便于快速了解安全巡检基础数据。'
+    }
+    return (
+      '当前覆盖 ' + summary.value.buildingTotal + ' 栋楼宇、' +
+      summary.value.checkpointTotal + ' 个检查点，按检查点等级和危险源进行动态汇总。'
+    )
+  })
+
+  /** 长度 4 的数组：下标 0..3 对应 1..4 级 */
+  const levelCounts = computed(() =>
+    buildLevelCounts(checkpoints.value, overviewStats.value.levelCounts)
+  )
+
+  const levelCards = computed(() => buildLevelCards(levelCounts.value))
+
+  const buildingList = computed(() =>
+    buildBuildingList(
+      checkpoints.value,
+      overviewBuildings.value,
+      summary.value,
+      levelCounts.value
+    )
+  )
+
+  const loadStatusText = computed(() => {
+    if (loading.value) return '加载中'
+    return checkpoints.value.length ? '实时统计' : '暂无数据'
+  })
+
+  const dangerStatusText = computed(() => {
+    if (dangerLoading.value) return '危险源加载中'
+    return dangerSources.value.length ? dangerSources.value.length + ' 项' : '暂无数据'
+  })
+
+  onLoad(options => {
+    deptId.value = options && options.deptId ? decodeRouteValue(options.deptId) : ''
+    loadOverview()
+  })
+
+  async function loadOverview() {
+    loading.value = true
+    dangerLoading.value = false
+    try {
+      const res = deptId.value ? await scanDeptQr(deptId.value) : await getAllCheckpointList()
+      const source = res && res.data ? res.data : res
+
+      const info = normalizeOverviewInfo(source, { deptId: deptId.value })
+      const stats = normalizeOverviewStats(source)
+      const buildings = normalizeOverviewBuildingList(source)
+      let list = normalizeList(source).map(item => normalizeCheckpoint(item, info))
+      if (deptId.value && list.some(item => item.deptId)) {
+        list = list.filter(item => String(item.deptId) === String(deptId.value))
+      }
+
+      const overviewDangers = normalizeOverviewDangerList(source).map(item =>
+        normalizeDanger(item, info)
+      )
+
+      overviewInfo.value = info
+      overviewStats.value = stats
+      overviewBuildings.value = buildings
+      checkpoints.value = list
+      dangerSources.value = overviewDangers.length
+        ? overviewDangers
+        : collectInlineDangers(list)
+      loadDangerSources(list)
+    } catch (error) {
+      overviewInfo.value = {}
+      overviewStats.value = {}
+      overviewBuildings.value = []
+      checkpoints.value = []
+      dangerSources.value = []
+      uni.showToast({ title: '学院检查点数据加载失败', icon: 'none' })
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /** 概览没给危险源时，从检查点里带的行内危险源兜一手 */
+  function collectInlineDangers(list) {
+    const out = []
+    list.forEach(cp => {
+      readInlineDangerList(cp).forEach(item => {
+        out.push(normalizeDanger(item, cp))
+      })
+    })
+    return out
+  }
+
+  /** 逐个检查点拉危险源（限流并发；单个失败不影响其它） */
+  async function loadDangerSources(list) {
+    const targets = list.filter(item => item.checkpointId)
+    if (!targets.length) return
+
+    dangerLoading.value = true
+    try {
+      const groups = await runWithLimit(targets, DANGER_FETCH_CONCURRENCY, async cp => {
+        try {
+          const res = await getCheckpointDangerSourceList(cp.checkpointId)
+          return normalizeDangerList(res && res.data ? res.data : res).map(item =>
+            normalizeDanger(item, cp)
+          )
+        } catch (error) {
+          return []
+        }
+      })
+
+      const collected = []
+      groups.forEach(group => {
+        if (Array.isArray(group)) group.forEach(item => collected.push(item))
+      })
+      // 空结果不覆盖：概览已给的那份更可信
+      if (collected.length) dangerSources.value = collected
+    } finally {
+      dangerLoading.value = false
+    }
+  }
+</script>
+
+<style lang="scss">
+  /* 老实现的 `page { background }` 是标签选择器，App 端整条丢弃 → 背景放回容器 */
+  /* min-height 不接受 vh / 百分比；页面根节点是 flex 列，flex:1 即可撑满（同 home/ledger 的做法） */
+  .college-page {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    padding: 24rpx;
+    box-sizing: border-box;
+    background-color: #f4f6f8;
+  }
+
+  /* 渐变：App 端只接受方向关键字 + 两个颜色停靠点，角度写法会被静默丢弃。
+     另给 background-color 兜底，渐变万一不生效也不至于白底白字。 */
+  .hero {
+    min-height: 260rpx;
+    padding: 32rpx 24rpx;
+    border-radius: 16rpx;
+    background-color: #2563eb;
+    background-image: linear-gradient(to bottom right, #2563eb, #16a085);
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+    justify-content: space-between;
+    box-sizing: border-box;
+  }
+
+  .hero-main {
+    flex: 1;
+    min-width: 0rpx;
+    padding-right: 24rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .hero-title {
+    font-size: 38rpx;
+    font-weight: 700;
+    line-height: 1.25;
+    color: #ffffff;
+  }
+
+  .hero-desc {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    line-height: 1.55;
+    color: #ffffff;
+    opacity: 0.92;
+  }
+
+  .hero-meter {
+    width: 136rpx;
+    height: 136rpx;
+    border-radius: 68rpx;
+    background-color: rgba(255, 255, 255, 0.18);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .hero-meter-num {
+    font-size: 38rpx;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  .hero-meter-label {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #ffffff;
+    opacity: 0.88;
+  }
+
+  .section {
+    margin-top: 24rpx;
+    padding: 24rpx;
+    border-radius: 16rpx;
+    background-color: #ffffff;
+    box-sizing: border-box;
+  }
+
+  /* align-items: baseline 不支持（只接受 center/flex-start/flex-end/stretch） */
+  .section-head {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+    justify-content: space-between;
+    margin-bottom: 24rpx;
+  }
+
+  .section-title {
+    color: #1f2533;
+    font-size: 32rpx;
+    font-weight: 700;
+  }
+
+  .section-subtitle {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  /* 原来是 grid 四列（ucss 不支持 grid）→ flex 四等分 */
+  .level-grid {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .level-card {
+    flex: 1;
+    min-width: 0rpx;
+    min-height: 122rpx;
+    padding: 18rpx 8rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+
+  /* 前三格右间距（最后一格不带，否则整行右偏） */
+  .level-card--gap {
+    margin-right: 14rpx;
+  }
+
+  .level-value {
+    font-size: 38rpx;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .level-label {
+    margin-top: 12rpx;
+    color: #5f6b7d;
+    font-size: 22rpx;
+    line-height: 1.2;
+    text-align: center;
+  }
+
+  .level-1 {
+    background-color: #fff1f1;
+    color: #d93b33;
+  }
+
+  .level-2 {
+    background-color: #fff7ed;
+    color: #a86a1f;
+  }
+
+  .level-3 {
+    background-color: #eff6ff;
+    color: #1d6df2;
+  }
+
+  .level-4 {
+    background-color: #ecfdf5;
+    color: #22a06b;
+  }
+
+  .building-list,
+  .danger-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 原来靠 `:last-child { border-bottom: none }` 收边，伪类不支持 →
+     改成「从第二行起加上边框」，最后一行自然没有 */
+  .building-row,
+  .danger-row {
+    padding: 22rpx 0;
+  }
+
+  .building-row--gap,
+  .danger-row--gap {
+    border-top: 1rpx solid #edf0f4;
+  }
+
+  .building-main {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .building-name,
+  .danger-name {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 600;
+  }
+
+  .building-meta,
+  .danger-location {
+    margin-top: 8rpx;
+    color: #5f6b7d;
+    font-size: 24rpx;
+    line-height: 1.45;
+  }
+
+  .building-levels {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .building-level {
+    margin: 0 12rpx 12rpx 0;
+    padding: 8rpx 14rpx;
+    border-radius: 999rpx;
+    color: #5f6b7d;
+    background-color: #f3f4f6;
+    font-size: 22rpx;
+  }
+
+  .danger-row-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .danger-level {
+    margin-left: 16rpx;
+    padding: 6rpx 12rpx;
+    border-radius: 999rpx;
+    color: #a86a1f;
+    background-color: #fef3c7;
+    font-size: 22rpx;
+    flex-shrink: 0;
+  }
+
+  .empty-block {
+    min-height: 140rpx;
+    border-radius: 16rpx;
+    background-color: #f8fafc;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-text {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+</style>

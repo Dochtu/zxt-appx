@@ -1,0 +1,19 @@
+import App from './App.uvue'
+import { createSSRApp } from 'vue'
+import { createPinia } from 'pinia'
+
+/**
+ * uni-app x 蒸汽模式入口。
+ *
+ * 与老工程的差异：
+ * - 文件名由 main.js 改为 main.uts（蒸汽模式内部允许写 js/ts，不必用 uts 强类型语法）
+ * - Pinia 由 HBuilderX 5.25+ 内置，无需 npm install
+ * - 不再注册全局插件（$tab / $auth / $modal），改为显式 import 使用，见 utils/README
+ */
+export function createApp() {
+  const app = createSSRApp(App)
+  app.use(createPinia())
+  return {
+    app
+  }
+}

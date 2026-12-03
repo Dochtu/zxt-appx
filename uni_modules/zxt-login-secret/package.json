@@ -1,0 +1,13 @@
+{
+  "id": "zxt-login-secret",
+  "displayName": "登录凭据安全存储",
+  "version": "1.0.0",
+  "description": "使用各平台的系统安全存储记住登录凭据",
+  "dcloudext": {
+    "type": "uts"
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": []
+  }
+}

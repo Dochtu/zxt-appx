@@ -1,0 +1,184 @@
+<template>
+  <!--
+    协议引导弹框 · 替代老工程 components/AgreementGuide
+
+    行为契约保持不变：
+    - 遮罩不可点击关闭，由页面处理明确的同意或拒绝操作
+    - 只负责展示与抛事件，不决定何时弹、不自己跳协议页
+
+    ucss 调整：
+    - `gap: 22rpx` 不支持 → 改用子元素 margin-right
+    - `max-height: min(76vh, 620px)` 不支持 min() → 改为固定值
+    - `text-decoration: underline` 在 App 端支持不稳 → 改为加粗 + 品牌色
+    - 入场动画（@keyframes）暂不上，等真机验证 animation 后再加
+  -->
+  <view v-if="visible && (appReady || allowDuringStartup)" class="guide" @click.stop @touchmove.stop.prevent="noop">
+    <view class="guide__card">
+      <text class="guide__title">用户服务协议和隐私政策</text>
+
+      <view class="guide__body">
+        <view class="guide__para">
+          <text class="guide__text">感谢你使用智巡通！</text>
+        </view>
+
+        <view class="guide__para">
+          <text class="guide__text">
+            <text
+              v-for="(seg, index) in segments"
+              :key="index"
+              :class="seg.action ? 'guide__link' : 'guide__text'"
+              @click="onSegmentTap(seg)"
+            >{{ seg.text }}</text>
+          </text>
+        </view>
+
+        <view class="guide__para">
+          <text class="guide__text">我们将严格按照上述协议为你提供服务，保护你的信息安全。</text>
+        </view>
+      </view>
+
+      <view class="guide__actions">
+        <button class="guide__btn guide__btn--cancel" @click="emit('reject')">{{ forLogin ? '暂不同意' : '不同意并退出' }}</button>
+        <button class="guide__btn guide__btn--confirm" @click="emit('agree')">{{ forLogin ? '同意并登录' : '同意' }}</button>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+  import { AGREEMENT_TYPE } from '@/utils/agreement'
+  import { splashSession } from '@/utils/splash-session'
+
+  /** 启动页播完才允许渲染协议卡片 */
+  const appReady = computed(() => splashSession.finished)
+
+  defineProps({
+    visible: {
+      type: Boolean,
+      default: false
+    },
+    // Splash 动画退场后，本页可以在导航完成前请求新版协议确认。
+    allowDuringStartup: {
+      type: Boolean,
+      default: false
+    },
+    forLogin: {
+      type: Boolean,
+      default: false
+    }
+  })
+
+  const emit = defineEmits(['agree', 'reject', 'open'])
+
+  /**
+   * 正文按「片段」组织：普通片段与可点击片段交替出现，保证文本流不断裂。
+   */
+  const segments = [
+    { text: '我们依据相关法律法规制定了' },
+    { text: '《服务政策》', action: AGREEMENT_TYPE.SERVICE },
+    { text: '和' },
+    { text: '《用户隐私协议》', action: AGREEMENT_TYPE.PRIVACY },
+    {
+      text: '来帮助你了解：我们如何收集个人信息、如何使用及存储个人信息，以及你享有的相关权利。请你在开始使用我们的服务前，务必仔细阅读上述协议内容，尤其是加粗等标志性内容。'
+    }
+  ]
+
+  function onSegmentTap(seg) {
+    if (!seg.action) return
+    emit('open', seg.action)
+  }
+
+  function noop() {}
+</script>
+
+<style lang="scss">
+  .guide {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9995;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(17, 24, 39, 0.55);
+  }
+
+  .guide__card {
+    position: relative;
+    width: 620rpx;
+    max-height: 1000rpx;
+    padding: 40rpx 24rpx 32rpx;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 24rpx 68rpx rgba(17, 24, 39, 0.24);
+  }
+
+  .guide__title {
+    color: #1f2533;
+    font-size: 32rpx;
+    font-weight: 500;
+    line-height: 48rpx;
+    text-align: center;
+  }
+
+  .guide__body {
+    margin-top: 24rpx;
+    max-height: 720rpx;
+    overflow: hidden;
+  }
+
+  .guide__para {
+    margin-bottom: 16rpx;
+  }
+
+  .guide__text {
+    color: #5f6b7d;
+    font-size: 28rpx;
+    line-height: 50rpx;
+  }
+
+  .guide__link {
+    color: #1d6df2;
+    font-size: 28rpx;
+    font-weight: 500;
+    line-height: 50rpx;
+  }
+
+  .guide__actions {
+    margin-top: 32rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .guide__btn {
+    flex: 1;
+    height: 92rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 0;
+    border-width: 0;
+    border-radius: 24rpx;
+    font-size: 28rpx;
+    line-height: 92rpx;
+  }
+
+  .guide__btn--cancel {
+    background-color: #f1f3f8;
+    margin-right: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .guide__btn--confirm {
+    background-color: #1d6df2;
+    color: #ffffff;
+  }
+</style>

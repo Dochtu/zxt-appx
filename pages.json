@@ -1,0 +1,235 @@
+{
+    "pages": [
+        {
+            "path": "pages/splash/index",
+            "style": {
+                "navigationStyle": "custom",
+                "navigationBarTextStyle": "white",
+                "backgroundColor": "#061321",
+                "enablePullDownRefresh": false
+            }
+        },
+        {
+            "path": "pages/home/index",
+            "style": {
+                "navigationStyle": "custom",
+                "enablePullDownRefresh": true,
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/login/index",
+            "style": {
+                "navigationBarTitleText": "登录",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/mine/info/index",
+            "style": {
+                "navigationBarTitleText": "个人资料",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/common/agreement/index",
+            "style": {
+                "navigationBarTitleText": "协议与政策",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/mine/pwd/index",
+            "style": {
+                "navigationBarTitleText": "修改密码",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/mine/about/index",
+            "style": {
+                "navigationBarTitleText": "关于我们",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/common/webview/index",
+            "style": {
+                "navigationBarTitleText": "浏览网页",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/mine/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/mine/watermark/index",
+            "style": {
+                "navigationBarTitleText": "水印设置",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/mine/avatar/index",
+            "style": {
+                "navigationBarTitleText": "修改头像",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/ledger/index",
+            "style": {
+                "navigationStyle": "custom",
+                "navigationBarTitleText": "我发起的任务",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+			"path": "pages/notice/index",
+			"style": {
+				"navigationBarTitleText": "通知",
+				"backgroundColor": "#ffffff",
+				"enablePullDownRefresh": true
+			}
+        },
+        {
+            "path": "pages/taskView/index",
+            "style": {
+                "navigationBarTitleText": "任务详情",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/safety/todo/index",
+            "style": {
+                "navigationBarTitleText": "待我确认",
+                "backgroundColor": "#f5f6fa",
+                "enablePullDownRefresh": true
+            }
+        },
+        {
+            "path": "pages/safety/my/index",
+            "style": {
+                "navigationBarTitleText": "我方记录",
+                "backgroundColor": "#f5f6fa",
+                "enablePullDownRefresh": true
+            }
+        },
+        {
+            "path": "pages/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "#f5f6fa",
+                "enablePullDownRefresh": false
+            }
+        },
+        {
+            "path": "pages/safety/fill/index",
+            "style": {
+                "navigationBarTitleText": "填写检查表",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/taskReply/index",
+            "style": {
+                "navigationBarTitleText": "任务办理",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/safety/dailyReview/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "#f5f6fa",
+                "enablePullDownRefresh": true
+            }
+        },
+        {
+            "path": "pages/safety/archive/index",
+            "style": {
+                "navigationBarTitleText": "本机留档",
+                "backgroundColor": "#f5f6fa",
+                "enablePullDownRefresh": true
+            }
+        },
+        {
+            "path": "pages/safety/formDetail/index",
+            "style": {
+                "navigationBarTitleText": "表单详情",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/work/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/work/publishtask/publishtask",
+            "style": {
+                "navigationBarTitleText": "安全检查",
+                "backgroundColor": "#f5f5f5"
+            }
+        },
+        {
+            "path": "pages/college/index",
+            "style": {
+                "navigationBarTitleText": "学院总览",
+                "backgroundColor": "#f4f6f8"
+            }
+        },
+        {
+            "path": "pages/cycleInspection/index",
+            "style": {
+                "navigationBarTitleText": "周期巡检",
+                "backgroundColor": "#ffffff"
+            }
+        },
+        {
+            "path": "pages/safetyInspection/roleForm/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "#f5f6fa"
+            }
+        }
+    ],
+    "globalStyle": {
+        "navigationBarTextStyle": "black",
+        "navigationBarTitleText": "智巡通",
+        "navigationBarBackgroundColor": "#FFFFFF",
+        "backgroundColor": "#f5f6fa"
+    },
+    "tabBar": {
+        "color": "#8a93a0",
+        "selectedColor": "#1d6df2",
+        "borderStyle": "white",
+        "backgroundColor": "#ffffff",
+        "list": [
+            {
+                "pagePath": "pages/home/index",
+                "iconPath": "static/images/tabbar/home.png",
+                "selectedIconPath": "static/images/tabbar/home_.png",
+                "text": "首页"
+            },
+            {
+                "pagePath": "pages/work/index",
+                "iconPath": "static/images/tabbar/safety.png",
+                "selectedIconPath": "static/images/tabbar/safety_.png",
+                "text": "安全管理"
+            },
+            {
+                "pagePath": "pages/mine/index",
+                "iconPath": "static/images/tabbar/mine.png",
+                "selectedIconPath": "static/images/tabbar/mine_.png",
+                "text": "我的"
+            }
+        ]
+    }
+}

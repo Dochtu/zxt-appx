@@ -1,0 +1,428 @@
+<template>
+  <!--
+    应用头部 · 迁移自 components/AppHeader/AppHeader.vue（258 行）
+
+    两处结构性决策（与老实现不同，均为降低平台风险）：
+
+    1. **取消 fixed 定位与高度实测**
+       老实现把头部设为 fixed，再用 uni.createSelectorQuery().boundingClientRect 实测高度
+       写入占位层，还要监听 onWindowResize 重测。uni-app x 里「fixed 是否生效」与
+       「createSelectorQuery 在组件内取节点」都是待验证项，两处叠加会让首屏布局不可控。
+       改为普通流式布局：头部随内容滚动，无需占位层与测量，行为确定。
+       若产品后续要求吸顶，uni-app x 提供 sticky-header 组件，比 fixed + 手测更稳。
+
+    2. **头像展示由 app-user-avatar 统一处理**
+       自定义图片优先；缺省图片、空地址和加载失败均回退到账号姓名文字。
+
+    其余行为全部保留：
+    - 三态角标（有未读 / 确实为 0 不渲染 / 取数失败显示 --）
+    - 30s 轮询、鉴权失停轮询 + 60s 冷却恢复、脏序号 3s 检查
+    - 职称行仅有身份时渲染（非三类负责人整行不出现）
+  -->
+  <view class="ah-host" :style="hostStyle">
+    <view class="ah" :class="fixed ? 'ah--fixed' : ''" :style="headerStyle">
+      <view class="ah__user">
+        <view class="ah__avatar">
+          <app-user-avatar :src="displayAvatar" :name="userStore.name" :size="80" />
+        </view>
+        <view class="ah__profile">
+          <template v-if="compact">
+            <text class="ah__name ah__name--wide">{{ displayName }}</text>
+            <text v-if="profileMeta" class="ah__meta">{{ profileMeta }}</text>
+          </template>
+          <template v-else>
+            <text v-if="identityText" class="ah__identity">{{ identityText }}</text>
+            <view class="ah__name-row">
+              <text class="ah__name">{{ displayName }}</text>
+              <text v-if="deptName" class="ah__divider">|</text>
+              <text v-if="deptName" class="ah__dept">{{ deptName }}</text>
+            </view>
+          </template>
+        </view>
+      </view>
+
+      <view class="ah__notice" @click="goNotice">
+        <app-icon name="bell" :size="44" color="#ffffff" />
+        <!-- 三种状态必须能分开看：有未读（数字）/ 确实为 0（不渲染）/ 取数失败（--） -->
+        <text
+          v-if="noticeCountVisible"
+          class="ah__badge"
+          :class="noticeCountState === 'fail' ? 'ah__badge--fail' : ''"
+        >{{ noticeCountText }}</text>
+      </view>
+    </view>
+
+    <!-- 吸顶后，原生下拉刷新的转圈图标被头部盖住了（它在页面顶部，而头部钉在顶部）。
+         这条进度线把"正在刷新"透出来，避免用户以为下拉没反应。 -->
+    <view v-if="refreshing" class="ah-host__bar"></view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, onMounted, onUnmounted } from 'vue'
+  import { useUserStore } from '@/store'
+  import { getAccountRoleTitle } from '@/utils/safety-role'
+  import { getNoticeStats, invalidateNoticeStats } from '@/utils/notice-stats'
+  import { NOTICE_READ_STATUS_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
+  import { getStatusBarHeight, buildStatusBarPaddingTop } from '@/utils/status-bar'
+  import { rpx2px } from '@/utils/rpx'
+
+  const props = defineProps({
+    /** 姓名在上，身份和部门合为第二行。 */
+    compact: { type: Boolean, default: false },
+    /**
+     * 是否让出状态栏高度。
+     * pages.json 里设了 navigationStyle: "custom" 的页面必须传 true —— 这类页面从屏幕顶端
+     * y=0 开始画，原生不让位，不补这一块就会出现「头像、姓名和系统时间/电量叠在一起」。
+     * 带原生导航栏的页面（如我发起的任务）保持默认 false，否则会多出一截空白。
+     */
+    insetStatusBar: { type: Boolean, default: false },
+
+    /**
+     * 是否吸顶（默认开）。
+     * 头部改为 position: fixed 后脱离文档流，由 .ah-host 在流里占住同样高度，
+     * 内容从它下方开始滚动 —— 这样头部不随页面滚动，也不会压住首屏内容。
+     */
+    fixed: { type: Boolean, default: true },
+
+    /**
+     * 是否正在下拉刷新。为 true 时在头部下沿显示一条进度线。
+     * 为什么需要：头部吸顶后，原生下拉刷新的转圈控件被压在头部后面看不见，
+     * 用户只能看到内容位移，容易误判"下拉没反应"。
+     */
+    refreshing: { type: Boolean, default: false }
+  })
+
+  const profileMeta = computed(() => [identityText.value, deptName.value].filter(Boolean).join(' · '))
+
+  /**
+   * 头部在流内需要占用的高度（px）：上留白 24rpx + 头像 88rpx + 下留白 40rpx = 152rpx。
+   * 头像（88rpx）是整个头部里最高的元素，职称行 30 + 姓名行 44 = 74rpx 撑不过它，
+   * 所以高度是确定的，不依赖节点测量（老工程用 boundingClientRect 实测，这里不必）。
+   */
+  const HEADER_RPX_HEIGHT = 152
+
+  /** 吸顶时给宿主节点撑出的高度；不吸顶时返回空，宿主退化为普通包裹层 */
+  const hostStyle = computed(() => {
+    if (!props.fixed) return ''
+    const statusHeight = props.insetStatusBar ? getStatusBarHeight() : 0
+    return 'height:' + (statusHeight + rpx2px(HEADER_RPX_HEIGHT)) + 'px'
+  })
+
+  /**
+   * 顶部内边距：状态栏真实高度 + 24rpx 设计留白。
+   * 高度按机型运行时读取，不是写死的常量 —— 刘海机与挖孔机高度不同，一个数值盖不住所有设备。
+   */
+  const headerStyle = computed(() => {
+    if (!props.insetStatusBar) return ''
+    return buildStatusBarPaddingTop(24)
+  })
+
+  const deptName = ref('')
+  const noticeCount = ref(0)
+  /** 'idle'（还没取到）/ 'ok'（取到，0 也不显示）/ 'fail'（取数失败，显示 --） */
+  const noticeCountState = ref('idle')
+
+  let slowTimer = null
+  let dirtyTimer = null
+  let resumeTimer = null
+  /** 最近一次处理过的脏序号 */
+  let lastDirtySeq = 0
+
+  const userStore = useUserStore()
+  const displayName = computed(() => userStore.name || '未登录')
+  const displayAvatar = computed(() => userStore.avatarPreview || userStore.avatar || '')
+
+  /** 左上角职称（账号唯一身份）；非三类负责人身份为空串 → 模板整行不渲染 */
+  const identityText = computed(() => getAccountRoleTitle(userStore.roles || []))
+
+  const noticeCountText = computed(() => {
+    if (noticeCountState.value === 'fail') return '--'
+    return noticeCount.value > 99 ? '99+' : String(noticeCount.value)
+  })
+
+  /** 失败态也渲染（显示 --），只有「还没取到」和「确实是 0」不渲染 */
+  const noticeCountVisible = computed(() => {
+    return noticeCountState.value === 'fail' || noticeCount.value > 0
+  })
+
+  function getUserInfo(res) {
+    const data = res && res.data ? res.data : res
+    return (data && data.user) || data || {}
+  }
+
+  function loadHeaderInfo() {
+    userStore.getInfo().then(res => {
+      const user = getUserInfo(res)
+      deptName.value = (user && user.dept && user.dept.deptName) || (user && user.deptName) || ''
+    }).catch(() => {
+      deptName.value = ''
+    })
+  }
+
+  function loadNoticeCount() {
+    // 角标 = 全量未读数，交由统一数据层 getNoticeStats 统计（缓存 15s TTL）
+    return getNoticeStats({}).then(stats => {
+      noticeCount.value = Number(stats.unread) || 0
+      noticeCountState.value = 'ok'
+    }).catch(error => {
+      // 鉴权已失效：先停轮询避免持续打接口，冷却后自动恢复
+      if (error && error.authFailReason) {
+        stopPoll()
+        schedulePollResume()
+      }
+      // 取数失败单独成态：显示 -- 而不是让 0 冒充「没有未读」
+      noticeCountState.value = 'fail'
+      console.error('[AppHeader] loadNoticeCount 失败:', error)
+    })
+  }
+
+  function startPoll() {
+    stopPoll()
+    slowTimer = setInterval(() => {
+      loadNoticeCount()
+    }, 30000)
+  }
+
+  function stopPoll() {
+    if (slowTimer) {
+      clearInterval(slowTimer)
+      slowTimer = null
+    }
+  }
+
+  /**
+   * 鉴权失效后停轮询，但不能永久停：tabBar 页不会卸载，组件也就不会重新挂载，
+   * 用户重新登录回来时铃铛就再也不更新。冷却 60s 后起一轮试探，登录正常就自然恢复。
+   */
+  function schedulePollResume() {
+    if (resumeTimer) return
+    resumeTimer = setTimeout(() => {
+      resumeTimer = null
+      startPoll()
+      loadNoticeCount()
+    }, 60 * 1000)
+  }
+
+  function clearPollResume() {
+    if (resumeTimer) {
+      clearTimeout(resumeTimer)
+      resumeTimer = null
+    }
+  }
+
+  function startDirtyCheck() {
+    stopDirtyCheck()
+    const check = () => {
+      // 脏序号：只处理「比自己处理过的更新」的那一次，且不删除 key —— 同一 key 还有别的消费者
+      const seq = readNoticeDirtySeq()
+      if (seq && seq !== lastDirtySeq) {
+        lastDirtySeq = seq
+        // 脏序号只代表「未读可能变了」，统计缓存必须一起作废
+        invalidateNoticeStats()
+        loadNoticeCount()
+      }
+      // 每 3s 一次：1s 一次的唤醒会频繁抢主线程，表现为切换 tab / 滚动掉帧
+      dirtyTimer = setTimeout(check, 3000)
+    }
+    check()
+  }
+
+  function stopDirtyCheck() {
+    if (dirtyTimer) {
+      clearTimeout(dirtyTimer)
+      dirtyTimer = null
+    }
+  }
+
+  function goNotice() {
+    uni.navigateTo({ url: '/pages/notice/index' })
+  }
+
+  /** 具名引用注册/注销，避免匿名函数无法 off 导致监听器泄漏 */
+  function noticeReadHandler() {
+    loadNoticeCount()
+  }
+
+  onMounted(() => {
+    loadHeaderInfo()
+    loadNoticeCount()
+    if (typeof uni.$on === 'function') {
+      uni.$on(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+    }
+    startPoll()
+    startDirtyCheck()
+  })
+
+  onUnmounted(() => {
+    if (typeof uni.$off === 'function') {
+      uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+    }
+    stopPoll()
+    clearPollResume()
+    stopDirtyCheck()
+  })
+
+  defineExpose({
+    loadNoticeCount
+  })
+</script>
+
+<style lang="scss">
+  /* 吸顶头部的宿主：头部 fixed 之后脱离文档流，高度会塌成 0，
+     由这个节点按同一高度在流里占位，内容才不会顶到状态栏底下。
+     height 由内联样式按「状态栏高度 + 152rpx」给出。 */
+  .ah-host {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  /* 下拉刷新进度线：贴在头部下沿，宽 3rpx，半透明白。
+     头部是蓝底，白色线在不抢视觉的前提下足够可见。 */
+  .ah-host__bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3rpx;
+    background-color: rgba(255, 255, 255, 0.8);
+  }
+
+  /* 吸顶：滚动时头部不随内容移动。
+     层级 90 —— 压在页面内容之上，但低于浮层（表单卡片 950）与弹窗（1100 / 9990），
+     否则弹窗会被头部盖住一条边。 */
+  .ah--fixed {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    z-index: 90;
+  }
+
+  .ah {
+    /* 横向 24rpx 与页面栅格对齐（原来 32rpx，导致头像边缘和所有卡片不在一条竖线上）；
+       底部 40rpx 是给「内容上浮叠压」留的余量 —— 页面把首块内容上移 24rpx 后，
+       卡片顶边压进蓝色区域内，而头像与卡片之间仍留 16rpx 呼吸。
+       ★ 四条边分开写而不是 padding 简写：顶部要由内联样式按状态栏高度覆盖，
+         简写与内联同名属性混用时，部分平台会整条丢弃，分开写行为确定。 */
+    padding-left: 24rpx;
+    padding-right: 24rpx;
+    padding-bottom: 40rpx;
+    padding-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    /* App 平台不支持背景图；linear-gradient 只接受「方向关键字 + 两个颜色停靠点」。
+       原写法有三处违规：角度 135deg、三个停靠点、百分比位置 —— 整条声明会被丢弃。
+       135deg 等价于 to bottom right，故用方向关键字还原。 */
+    background-color: #1d6df2;
+    background-image: linear-gradient(to bottom right, #1d6df2, #2378ff);
+  }
+
+  .ah__user {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ah__avatar {
+    width: 88rpx;
+    height: 88rpx;
+    border-radius: 999rpx;
+    border: 4rpx solid rgba(255, 255, 255, 0.5);
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .ah__profile {
+    margin-left: 20rpx;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ah__identity {
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 22rpx;
+    line-height: 30rpx;
+  }
+
+  .ah__name-row {
+    margin-top: 4rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ah__name {
+    color: #ffffff;
+    font-size: 32rpx;
+    font-weight: 500;
+    line-height: 44rpx;
+    max-width: 320rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ah__divider {
+    margin: 0 10rpx;
+    color: rgba(255, 255, 255, 0.6);
+    font-size: 24rpx;
+  }
+
+  .ah__dept {
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 24rpx;
+    max-width: 260rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ah__notice {
+    position: relative;
+    width: 72rpx;
+    height: 72rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ah__badge {
+    position: absolute;
+    right: 0;
+    top: 0;
+    min-width: 32rpx;
+    height: 32rpx;
+    padding: 0 8rpx;
+    border-radius: 999rpx;
+    background-color: #ff3b30;
+    color: #ffffff;
+    font-size: 20rpx;
+    line-height: 32rpx;
+    text-align: center;
+  }
+
+  .ah__badge--fail {
+    background-color: #8a94a6;
+  }
+
+  .ah__name--wide {
+    max-width: 480rpx;
+  }
+
+  .ah__meta {
+    margin-top: 4rpx;
+    font-size: 24rpx;
+    color: rgba(255, 255, 255, 0.85);
+    line-height: 36rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+</style>

@@ -1,0 +1,115 @@
+######################################################################
+# Build Tools
+
+/unpackage/*
+# 例外：应用图标源文件必须入库（manifest.json 直接引用 unpackage/res/icons/*）
+!/unpackage/res/
+!/unpackage/res/icons/
+!/unpackage/res/icons/**
+/node_modules/*
+
+######################################################################
+# Development Tools
+
+/.idea/*
+/.vscode/*
+/.hbuilderx/*
+
+package-lock.json
+yarn.lock
+
+######################################################################
+# 分析与验证产物
+# deliverables/ 下的 Markdown 报告可正常入库；
+# 但 QA 验证脚手架不入库——其中 request-mutant-*.js / request-mutant-primitive-*.js
+# 是**故意注入缺陷**的 request.js 副本（用于变异对照测试），严禁被误引用或打包。
+
+/deliverables/qa-harness/
+
+# App Store 素材的成品位图不入库：7 张 3840/2560px PNG 约 26MB，
+# 二进制一旦进 Git 历史即使删除也永久留存，后续每次 clone 都要拉。
+# 只保留方案文档（*.md）与生成源码（src/*.html），成品由源码可随时重新渲染，
+# 交付时通过微信后台/应用市场单独上传。
+
+/deliverables/appstore-assets/*.png
+# final/ 子目录下是同一批成品图的最终导出（1920/3840/5244 三档，合计约 29MB），
+# 规则同上，一律不入库；只保留 README.md 与可重新渲染的 *.html 源。
+/deliverables/appstore-assets/final/*.png
+
+######################################################################
+# 微信开发者工具工程配置
+# project.config.json 与 project.private.config.json 由开发者工具在打开
+# 小程序目录时本地生成，含 libVersion、热重载、模拟器视图等个人调试设置，
+# 入库会与他人配置反复互相覆盖。团队不共享这两份文件。
+
+/project.config.json
+/project.private.config.json
+
+######################################################################
+# 本地备份文件
+# 坑：备份命名形如 manifest.json.bak.20260819162559，
+#     它的「扩展名」是时间戳而不是 bak，所以单写 *.bak 匹配不到，
+#     必须显式写出 manifest.json.bak* 这类前缀模式。
+*.bak
+*.bak.*
+manifest.json.bak*
+
+######################################################################
+# 日志与崩溃转储
+*.log
+
+######################################################################
+# 临时 / 合并残留 / 编辑器交换文件
+*.tmp
+*.orig
+*.rej
+*.swp
+
+######################################################################
+# 操作系统生成的文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+######################################################################
+# 本地 agent 工作记忆（不入库）
+# .workbuddy/ 由 WorkBuddy / CodeBuddy 在本地生成，内含项目记忆与会话日志
+# （.workbuddy/memory/*.md 等）。它属于**个人本地工作数据**，不是项目产物：
+# 入库会与他人反复产生无意义冲突，且会夹带个人会话内容。故整目录忽略。
+/.workbuddy/
+
+# .workbuddy-ai/ 同上：agent 的本地记忆（.workbuddy-ai/memory/*.md）与
+# 一次性探测脚本（__perm_page_probe.mjs）。与 .workbuddy/ 同性质，
+# 一并忽略 —— 否则每次会话都会把它顶成新改动，review 时还要逐一甄别。
+/.workbuddy-ai/
+
+######################################################################
+# HarmonyOS 签名材料（uni-app x 工程特有）
+# harmony-configs/build-profile.json5 里存的是 hvigor 能解密的密码密文，
+# 等价于明文私钥口令，一旦推到远端即视为证书泄露。
+# 需要本地打包的同事请按 harmony-configs/README.md 自行配置一次。
+######################################################################
+/harmony-configs/build-profile.json5
+
+# HBuilderX 本地运行配置（含个人设备/端口），各机不同，不入库
+/.hbuilderx/launch.json
+
+######################################################################
+# Python 缓存与本机私有配置
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.json5
+
+# 证书、私钥与移动端签名材料
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.key
+*.pem
+*.cer
+*.p7b

@@ -1,0 +1,142 @@
+<template>
+  <!--
+    智巡通 · 全局加载层（uni-app x / uvue）
+
+    替代 uni.showLoading：层级、位置、样式都可控。
+
+    【层级】
+      z-index 99990 —— 高于 app-dialog(9990)、协议卡片(9995)、
+      各类选择器(9970~9985)，低于启动页 zxt-splash(99999)。
+      这样即使某处误留了弹窗状态，加载提示也不会被压在下面。
+
+    【居中】
+      外层 fixed 全屏 + flex 双向居中，内层白色圆角卡片。
+      卡片宽度用 min-width 兜住短文案，长文案自然撑开并居中换行。
+
+    【旋转】
+      uvue 对 CSS animation / @keyframes 支持不完整，图标旋转由 JS
+      每 32ms 更新一次角度（与启动页进度条同一思路），不依赖动画属性。
+
+    用法（页面模板内放一个，通常与 <app-dialog /> 并列）：
+      <app-loading />
+      // 逻辑侧：import { showLoading, hideLoading } from '@/utils/app-loading'
+  -->
+  <view v-if="state.visible" class="ldg">
+    <view class="ldg__mask"></view>
+
+    <view class="ldg__card">
+      <view class="ldg__icon" :style="iconStyle">
+        <app-icon name="refresh" :size="48" color="#1d6df2" />
+      </view>
+      <text class="ldg__text">{{ state.text }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch, onUnmounted } from 'vue'
+  import { loadingState, hideLoading } from '@/utils/app-loading'
+
+  const state = loadingState
+
+  /** 图标当前角度，由定时器推进 */
+  const deg = ref(0)
+
+  // 与 app-icon 同款写法：style 由 computed 生成字符串，
+  // uvue 模板里的字符串拼接表达式支持不完整，这样最稳
+  const iconStyle = computed(() => 'transform: rotate(' + deg.value + 'deg);')
+
+  let spinTimer = 0
+
+  function startSpin() {
+    stopSpin()
+    spinTimer = setInterval(() => {
+      deg.value = (deg.value + 12) % 360
+    }, 32)
+  }
+
+  function stopSpin() {
+    if (spinTimer) {
+      clearInterval(spinTimer)
+      spinTimer = 0
+    }
+  }
+
+  // 挂载时若已处于显示态（前一个页面 show 后本页才挂载），立即开始转
+  if (state.visible) startSpin()
+
+  watch(
+    () => state.visible,
+    (visible) => {
+      if (visible) {
+        startSpin()
+      } else {
+        stopSpin()
+      }
+    }
+  )
+
+  onUnmounted(() => {
+    stopSpin()
+    // 页面被销毁时兜底关闭：否则 reLaunch 后会留下一个无人能关的加载层
+    hideLoading()
+  })
+</script>
+
+<style>
+  /* ---------- 容器：全屏 + 双向居中 ---------- */
+  .ldg {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 99990;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ldg__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.28);
+  }
+
+  /* ---------- 卡片：居中主体 ---------- */
+  .ldg__card {
+    position: relative;
+    min-width: 240rpx;
+    padding: 44rpx 48rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 16rpx 48rpx rgba(17, 24, 39, 0.18);
+  }
+
+  /* ---------- 图标：容器负责旋转，图标本身保持字形居中 ---------- */
+  .ldg__icon {
+    width: 56rpx;
+    height: 56rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---------- 文案 ---------- */
+  .ldg__text {
+    margin-top: 18rpx;
+    font-size: 26rpx;
+    line-height: 36rpx;
+    color: #5f6b7d;
+    text-align: center;
+  }
+</style>

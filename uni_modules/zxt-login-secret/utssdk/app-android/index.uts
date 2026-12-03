@@ -1,0 +1,16 @@
+import { UTSAndroid } from 'io.dcloud.uts'
+
+export function readLoginSecret(): string {
+  const context = UTSAndroid.getAppContext()
+  return context == null ? '' : LoginSecretNative.read(context)
+}
+
+export function writeLoginSecret(secret: string): boolean {
+  const context = UTSAndroid.getAppContext()
+  return context != null && LoginSecretNative.write(context, secret)
+}
+
+export function removeLoginSecret(): boolean {
+  const context = UTSAndroid.getAppContext()
+  return context != null && LoginSecretNative.remove(context)
+}

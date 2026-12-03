@@ -1,0 +1,255 @@
+<template>
+  <!--
+    时间竖向滚轮 · 迁移自 components/TimeWheelPicker/TimeWheelPicker.vue（148 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；computed 全部改用 rpx2px（老代码用 uni.upx2px，uni-app x 已无此 API）
+    2. `<slot />` 保留：触发区外观由父组件传入，沿用各表原有输入框样式
+    3. scoped + 外置 timeWheelPicker.scss → 内联平铺
+    4. 行高换算与 indicator 高度必须同源 —— 原注释强调过，取整后不一致会让选中项与高亮条错位
+  -->
+  <view class="tw">
+    <view class="tw__trigger" @click="open">
+      <slot />
+    </view>
+
+    <view v-if="visible" class="tw__mask" @touchmove.stop.prevent="noop" @click="close">
+      <view class="tw__panel" @click.stop>
+        <view class="tw__header">
+          <text class="tw__action" @click="close">取消</text>
+          <text class="tw__title">{{ title }}</text>
+          <text class="tw__action tw__action--primary" @click="confirm">确定</text>
+        </view>
+
+        <view class="tw__units">
+          <text class="tw__unit">时</text>
+          <text class="tw__unit">分</text>
+        </view>
+
+        <view class="tw__stage">
+          <view class="tw__highlight" :style="highlightStyle"></view>
+          <picker-view
+            class="tw__view"
+            :style="viewStyle"
+            :value="indexes"
+            :indicator-style="indicatorStyle"
+            @change="onWheelChange"
+          >
+            <picker-view-column>
+              <view v-for="item in hours" :key="'h-' + item" class="tw__item" :style="itemStyle">
+                <text class="tw__item-text">{{ item }}</text>
+              </view>
+            </picker-view-column>
+            <picker-view-column>
+              <view v-for="item in minutes" :key="'m-' + item" class="tw__item" :style="itemStyle">
+                <text class="tw__item-text">{{ item }}</text>
+              </view>
+            </picker-view-column>
+          </picker-view>
+        </view>
+
+        <view class="tw__footer">
+          <text class="tw__now" @click="useNow">设为当前时间</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { rpx2px } from '@/utils/rpx'
+
+  const HOURS = []
+  for (let i = 0; i < 24; i += 1) HOURS.push(String(i).padStart(2, '0'))
+  const MINUTES = []
+  for (let i = 0; i < 60; i += 1) MINUTES.push(String(i).padStart(2, '0'))
+
+  /** 单行高度（rpx）与可见行数：滚轮总高 = 单行高 × 行数 */
+  const ROW_RPX = 88
+  const VISIBLE_ROWS = 5
+
+  const props = defineProps({
+    /** 当前值，格式 'HH:mm'；空串表示未选 */
+    value: { type: String, default: '' },
+    /** 只读（查看已提交 / 汇总预览）时不响应点击 */
+    disabled: { type: Boolean, default: false },
+    /** 弹层标题 */
+    title: { type: String, default: '选择时间' }
+  })
+
+  const emit = defineEmits(['change'])
+
+  const visible = ref(false)
+  const hours = HOURS
+  const minutes = MINUTES
+  /** [时下标, 分下标] */
+  const indexes = ref([0, 0])
+
+  /** 行高换算成 px：indicator 与行高必须是同一个值，否则选中项与高亮条错位 */
+  const rowPx = computed(() => rpx2px(ROW_RPX))
+  const viewStyle = computed(() => 'height: ' + rowPx.value * VISIBLE_ROWS + 'px;')
+  const itemStyle = computed(() => 'height: ' + rowPx.value + 'px; line-height: ' + rowPx.value + 'px;')
+  const highlightStyle = computed(() => 'height: ' + rowPx.value + 'px; margin-top: -' + rowPx.value / 2 + 'px;')
+  const indicatorStyle = computed(() => 'height: ' + rowPx.value + 'px;')
+
+  function clamp(value, max) {
+    if (!Number.isFinite(value)) return 0
+    return Math.min(max, Math.max(0, Math.trunc(value)))
+  }
+
+  /** 'HH:mm' → [时下标, 分下标]；空值 / 非法值回落到当前时刻 */
+  function toIndexes(value) {
+    const matched = String(value || '').match(/^(\d{1,2})\s*[:：]\s*(\d{1,2})/)
+    const now = new Date()
+    const hour = matched ? Number(matched[1]) : now.getHours()
+    const minute = matched ? Number(matched[2]) : now.getMinutes()
+    return [clamp(hour, 23), clamp(minute, 59)]
+  }
+
+  function open() {
+    if (props.disabled) return
+    indexes.value = toIndexes(props.value)
+    visible.value = true
+  }
+
+  function close() {
+    visible.value = false
+  }
+
+  /** 遮罩层 touchmove 占位：只用于阻断背后页面滚动 */
+  function noop() {}
+
+  /** picker-view 的 value 是下标数组；个别平台会回传字符串，统一转数字 */
+  function onWheelChange(event) {
+    const next = event && event.detail ? event.detail.value : null
+    if (!next || !next.length) return
+    const pair = [clamp(Number(next[0]), 23), clamp(Number(next[1]), 59)]
+    // 值与当前一致就不再回写：避免 value 变化把滚动中的滚轮又拉回去
+    if (pair[0] === indexes.value[0] && pair[1] === indexes.value[1]) return
+    indexes.value = pair
+  }
+
+  function useNow() {
+    const now = new Date()
+    indexes.value = [now.getHours(), now.getMinutes()]
+  }
+
+  function confirm() {
+    const value = hours[indexes.value[0]] + ':' + minutes[indexes.value[1]]
+    emit('change', { detail: { value } })
+    visible.value = false
+  }
+</script>
+
+<style lang="scss">
+  .tw {
+    flex: 1;
+  }
+
+  .tw__trigger {
+    flex: 1;
+  }
+
+  .tw__mask {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9970;
+    background-color: rgba(17, 24, 39, 0.45);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .tw__panel {
+    background-color: #ffffff;
+    border-top-left-radius: 24rpx;
+    border-top-right-radius: 24rpx;
+    padding-bottom: 32rpx;
+  }
+
+  .tw__header {
+    height: 100rpx;
+    padding: 0 28rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1rpx solid #eef0f4;
+  }
+
+  .tw__action {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .tw__action--primary {
+    color: #1d6df2;
+  }
+
+  .tw__title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .tw__units {
+    padding: 16rpx 0 0;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .tw__unit {
+    flex: 1;
+    text-align: center;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .tw__stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .tw__highlight {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    background-color: #f2f6ff;
+    border-radius: 16rpx;
+  }
+
+  .tw__view {
+    width: 100%;
+  }
+
+  .tw__item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tw__item-text {
+    font-size: 32rpx;
+    color: #1f2533;
+  }
+
+  .tw__footer {
+    padding: 16rpx 0 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .tw__now {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+</style>

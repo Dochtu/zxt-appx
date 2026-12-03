@@ -1,0 +1,91 @@
+<template>
+  <!--
+    角色检查表页 · 对齐迁移前 pages/safetyInspection/<role>/index.vue 的做法
+    ============================================================
+    老工程是「一个角色一个页面」，页面里只有两件事：AppHeader + 该角色的表
+    （3 个 24 行薄壳 + 1 个 275 行的安全员版，薄壳内容就是 SafetyRoleForm role-key="..."）。
+    迁移时这 4 个路由被删、改成安全管理页里的底部卡片预览，等于把「点进一张表」
+    降级成「弹出一个不能整屏看的长表单」。这里按老工程恢复成独立页，
+    4 个角色共用同一页、靠 query 传 role，避免再抄 4 份同样的骨架。
+
+    用法：uni.navigateTo({ url: '/pages/safetyInspection/roleForm/index?role=safety_director' })
+
+    ★ 本页不要给横向内边距：app-safety-role-form 的各块自带 24rpx 左右外边距，
+      外层再加内边距会让整张表比其它页面窄一半。
+  -->
+  <view class="role-page">
+    <app-header :inset-status-bar="true" />
+
+    <view class="role-page__body">
+      <view v-if="!roleKey" class="role-page__state">
+        <text class="role-page__state-text">未指定角色，无法打开表单</text>
+      </view>
+
+      <!-- 有固定表格的身份（含网格员）直接渲染表单并显示身份横幅；
+           无固定表格的卡片型身份由组件内的「整改反馈」卡片承载，故不显示横幅。 -->
+      <app-safety-role-form v-else :role-key="roleKey" :identity-shown="!cardOnly" />
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { isCardOnlyRole } from '@/utils/safety-forms'
+
+  /** 角色 key，由路由 query 传入：safety_officer / safety_director / first_responsible / network_inspector */
+  const roleKey = ref('')
+
+  /** 该身份是否有固定检查表（无 → 只填任务卡片） */
+  const cardOnly = computed(() => {
+    if (!roleKey.value) return false
+    return isCardOnlyRole(roleKey.value) === true
+  })
+
+  onLoad((options) => {
+    const query = options || {}
+    roleKey.value = String(query.role || '').trim()
+  })
+</script>
+
+<style lang="scss">
+  .role-page {
+    flex-grow: 1;
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+  }
+
+  /* 只给底部留白：横向留白交给表单组件自带的 24rpx 外边距，
+     这样它与「安全管理」页里的其它卡片保持同一条左边线 */
+  .role-page__body {
+    /* 顶部 24rpx：表单首块（.srf__banner）自带 margin 但上边为 0，不补会贴着头部 */
+    padding-top: 24rpx;
+    padding-bottom: 60rpx;
+  }
+
+  .role-page__state {
+    margin: 24rpx 24rpx 0;
+    padding: 64rpx 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .role-page__state-title {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .role-page__state-text {
+    margin-top: 12rpx;
+    padding: 0 24rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    text-align: center;
+    line-height: 38rpx;
+  }
+</style>

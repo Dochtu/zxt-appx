@@ -1,0 +1,78 @@
+<template>
+  <!--
+    外链容器 · 迁移自 pages/common/webview/index.vue（83 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；`this.params` / `alertDialog(this, ...)` → 局部 ref + 共享状态弹窗
+    2. AppDialog 宿主组件 → <app-dialog />（无需 ref）
+    3. `:webview-styles` 进度条配色是 App-Plus 专属属性，uni-app x 的 web-view 不保证支持，已移除
+    4. 根节点保留唯一容器，v-if 下沉到 web-view 本身（原注释里的踩坑结论，保持不变）
+
+    安全约束不变：本页可被推送 payload、扫码内容、H5 query 唤起，
+    必须校验 host 白名单，否则等于开放重定向入口。
+  -->
+  <view class="wv">
+    <web-view v-if="url" :src="url"></web-view>
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref } from 'vue'
+  import config from '@/config'
+  import { alertDialog } from '@/utils/app-dialog'
+
+  /**
+   * 允许打开的域名白名单（只存 host）。
+   */
+  const ALLOW_HOSTS = Array.isArray(config.allowWebviewHosts) ? config.allowWebviewHosts : []
+
+  const url = ref('')
+
+  /**
+   * 取出 https 地址的 host。
+   * 仅接受明确的 HTTPS 域名和可选端口，兼容缺少 URL 构造器的运行时。
+   * @param {string} raw
+   * @returns {string} 不合法或非 https 时返回空串
+   */
+  function resolveHost(raw) {
+    const text = String(raw || '').trim()
+    // 控制字符及反斜杠在不同 WebView 中会被规范化，须在解析前拒绝。
+    if (/[\u0000-\u0020\u007f\\]/.test(text)) return ''
+    const matched = /^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?(?:[/?#]|$)/i.exec(text)
+    if (!matched) return ''
+    if (matched[2] && (Number(matched[2]) < 1 || Number(matched[2]) > 65535)) return ''
+    return matched[1].toLowerCase()
+  }
+
+  onLoad((event) => {
+    const rawUrl = String((event && event.url) || '').trim()
+    const host = resolveHost(rawUrl)
+
+    if (!host || ALLOW_HOSTS.indexOf(host) === -1) {
+      // 不渲染 web-view，提示后退出，避免加载未知页面
+      alertDialog({
+        title: '链接不可访问',
+        content: '该链接不在应用允许打开的范围内。',
+        tone: 'danger',
+        confirmText: '返回'
+      }).then(() => {
+        uni.navigateBack()
+      })
+      return
+    }
+
+    url.value = rawUrl
+
+    if (event.title) {
+      uni.setNavigationBarTitle({ title: event.title })
+    }
+  })
+</script>
+
+<style lang="scss">
+  .wv {
+    flex: 1;
+    background-color: #ffffff;
+  }
+</style>

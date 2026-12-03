@@ -1,0 +1,56 @@
+{
+  "id": "zxt-oplus-badge",
+  "displayName": "OPPO 桌面数字角标（官方接口自研实现）",
+  "version": "1.0.0",
+  "description": "按 OPPO 官方文档调用 content://com.android.badge/badge 写入桌面数字角标，不依赖任何三方角标库",
+  "keywords": [
+    "角标",
+    "桌面角标",
+    "badge",
+    "oppo",
+    "oplus"
+  ],
+  "repository": "",
+  "engines": {
+    "HBuilderX": "^4.0.0",
+    "uni-app-x": "^5.0"
+  },
+  "dcloudext": {
+    "type": "uts",
+    "sale": {
+      "regular": {
+        "price": "0.00"
+      }
+    },
+    "contact": {
+      "qq": ""
+    },
+    "declaration": {
+      "ads": "无",
+      "data": "无",
+      "permissions": "无（角标权限已在宿主 manifest 声明）"
+    },
+    "npmurl": ""
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": [],
+    "platforms": {
+      "client": {
+        "uni-app-x": {
+          "app": {
+            "android": {
+              "extVersion": "",
+              "minVersion": "21"
+            }
+          }
+        }
+      },
+      "cloud": {
+        "tcb": "x",
+        "aliyun": "x",
+        "alipay": "x"
+      }
+    }
+  }
+}

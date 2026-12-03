@@ -1,0 +1,239 @@
+/**
+ * 全局基座样式（App.uvue 引入，全应用生效）
+ *
+ * 三条硬规矩，改这个文件前先读：
+ * 1. 只允许「单 class 选择器」与「复合 class 选择器」，禁止 tag / #id / [attr] / 后代选择器
+ * 2. 禁止 ::before / ::after（App 端不支持伪元素）
+ * 3. 文字样式只能写在 <text> 上，容器不继承（ucss 样式不继承）
+ *
+ * ★ 本文件禁止 @import 其他 scss。
+ *   被 `@import '@/styles/base.scss'` 引入后，编译器会把内容当作 App.uvue 的根样式表处理，
+ *   文件内部的相对 @import（如 './_icon.scss'）会按 App.uvue 所在目录解析而找不到，
+ *   报 `[plugin:uts] Can't find stylesheet to import`。公共样式一律直接内联。
+ *   变量由 uni.scss 自动注入，这里不需要再引。
+ *
+ * 与老工程的对应关系：
+ * - 老工程 static/scss/colorui.css 5,142 行、658 个 class，实际只用 19 个，97% 是死代码 → 整文件不迁移
+ * - 此处把在用的 19 个类重写为 ucss 合法写法，语义与取值对齐原定义
+ * - colorui 中依赖 ::after 画 1px 分割线的写法（transform: scale(.5)）全部废弃，改用真实节点 + border
+ */
+
+/* ============ 图标字体 ============
+ * 老工程靠 .icon-xxx::before 输出字形，App 端不支持伪元素，
+ * 改为 app-icon 组件内 unicode 直显（映射见 components/app-icon/app-icon.uvue）。
+ * 组件作用域是 isolated，拿不到这里的全局 class，因此 app-icon.uvue 内部再声明一份。
+ */
+@font-face {
+  font-family: "iconfont";
+  src: url('/static/font/iconfont.ttf') format('truetype');
+}
+
+.app-iconfont {
+  font-family: "iconfont" !important;
+  font-style: normal;
+  line-height: 1;
+}
+
+/* ============ 布局工具类 ============
+ * 注意：uni-app x 的 flex-direction 默认是 column，与浏览器相反。
+ * 老工程里 .flex 依赖浏览器默认「横排」，这里必须显式写 row，否则一行会变成一列。
+ */
+.u-flex {
+  display: flex;
+  flex-direction: row;
+}
+
+.u-flex-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.u-flex-1 {
+  flex: 1;
+}
+
+.u-align-center {
+  align-items: center;
+}
+
+.u-justify-center {
+  justify-content: center;
+}
+
+.u-justify-between {
+  justify-content: space-between;
+}
+
+.u-text-center {
+  text-align: center;
+}
+
+.u-wrap {
+  flex-wrap: wrap;
+}
+
+/* ============ 文本 ============ */
+.u-text {
+  font-size: 28rpx;
+  color: #1f2533;
+}
+
+.u-text-sm {
+  font-size: 24rpx;
+  color: #1f2533;
+}
+
+.u-text-xs {
+  font-size: 22rpx;
+  color: #9aa3b1;
+}
+
+.u-text-muted {
+  color: #9aa3b1;
+}
+
+.u-text-brand {
+  color: #1d6df2;
+}
+
+.u-text-white {
+  color: #ffffff;
+}
+
+.u-text-danger {
+  color: #d93b33;
+}
+
+.u-text-bold {
+  font-weight: 500;
+}
+
+.u-ellipsis {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ============ 底色与容器 ============ */
+.u-bg-page {
+  background-color: #f5f6fa;
+}
+
+.u-bg-white {
+  background-color: #ffffff;
+}
+
+.u-bg-brand {
+  background-color: #1d6df2;
+}
+
+/* 老 .bg-blue（#0081ff）在项目里只用于主按钮底色，统一收敛到品牌色 */
+.u-bg-blue {
+  background-color: #1d6df2;
+}
+
+.app-card {
+  background-color: #ffffff;
+  border-radius: 24rpx;
+  padding: 24rpx;
+  box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+}
+
+.app-card-title {
+  font-size: 28rpx;
+  color: #1f2533;
+  font-weight: 500;
+  margin-bottom: 16rpx;
+}
+
+/* 真实节点分割线，替代 colorui 的 ::after 方案 */
+.app-divider {
+  height: 1rpx;
+  background-color: #eef0f5;
+}
+
+/* ============ 按钮 ============
+ * 覆盖 colorui 的 .cu-btn / .cu-btn.lg / .cu-btn.block / .round：
+ * - 原实现依赖 ::after 隐藏系统边框、[class*="bg-"] 属性选择器，ucss 均不支持
+ * - uni-app x 的 button 自带默认边框，改用 view 承载，语义上用 aria 无关属性无需处理
+ */
+.app-btn {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  height: 88rpx;
+  padding: 0 32rpx;
+  border-radius: 16rpx;
+  background-color: #f0f0f0;
+}
+
+.app-btn-text {
+  font-size: 28rpx;
+  color: #1f2533;
+}
+
+.app-btn-primary {
+  background-color: #1d6df2;
+}
+
+.app-btn-primary-text {
+  color: #ffffff;
+}
+
+.app-btn-ghost {
+  background-color: #ffffff;
+  border: 1rpx solid #eef0f5;
+}
+
+.app-btn-lg {
+  height: 96rpx;
+  padding: 0 40rpx;
+  border-radius: 24rpx;
+}
+
+.app-btn-block {
+  width: 100%;
+}
+
+.app-btn-round {
+  border-radius: 999rpx;
+}
+
+.app-btn-disabled {
+  opacity: 0.6;
+}
+
+/* ============ 列表行 ============
+ * 覆盖 colorui 的 .cu-list.menu > .cu-item（依赖后代选择器与 ::after，必须重写）
+ * 优先使用 components/app-list-item 组件，此处仅供手写行复用
+ */
+.app-cell {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 100rpx;
+  padding: 0 30rpx;
+  background-color: #ffffff;
+}
+
+.app-cell-hover {
+  background-color: #f5f6fa;
+}
+
+.app-cell-label {
+  font-size: 28rpx;
+  color: #1f2533;
+}
+
+.app-cell-value {
+  font-size: 28rpx;
+  color: #9aa3b1;
+}
+
+/* ============ 表单占位（替代 .placeholder） ============ */
+.u-placeholder {
+  font-size: 28rpx;
+  color: #c2c6cf;
+}

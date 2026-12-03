@@ -1,0 +1,680 @@
+<template>
+  <!--
+    任务卡列表 · 迁移自 pages/PublishedTaskList/index.vue（217 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；props 语义不变（showAction / showVerify 仍然支持传函数）
+    2. `:class="['status-tag', x]"` 数组绑定 → 字符串拼接（uvue 对 class 数组绑定支持有限）
+    3. 文本节点全部包 <text>（原 `<view>{{ }}</view>` 依赖自动包 text，样式会失效）
+    4. `<button>` + loading/disabled → view 自绘（App 端 button 默认样式与 loading 表现各端不一）
+    5. 外置 PublishedTaskList.scss 不迁移；空状态插画（纯 div 拼的云/山/盒子）简化为文案，
+       该插画依赖多层定位与圆角拼接，收益低
+  -->
+  <view class="ptl">
+    <view
+      v-for="(item, index) in tasks"
+      :key="item.issueId || item.taskId || ('row-' + index)"
+      class="ptl__item"
+      :class="compact ? 'ptl__item--compact' : ''"
+      @click="goToDetail(item)"
+    >
+      <view v-if="compact" class="ptl__compact-head">
+        <view class="ptl__compact-category">
+          <view v-if="!item.isRead" class="ptl__unread-dot"></view>
+          <text class="ptl__compact-category-text">{{ item.issueCategory || '安全检查' }}</text>
+          <text v-if="!item.isRead" class="ptl__unread-text">未读</text>
+        </view>
+        <text v-if="item.statusText" class="ptl__status" :class="'ptl__status--' + statusTone(item)">{{ item.statusText }}</text>
+      </view>
+      <text v-if="compact" class="ptl__compact-title">{{ taskTitle(item) }}</text>
+      <view v-if="compact && taskLocation(item)" class="ptl__compact-location">
+        <text class="ptl__location-label">地点</text>
+        <text class="ptl__location-text">{{ taskLocation(item) }}</text>
+      </view>
+      <text v-if="compact && deadlineLabel(item)" class="ptl__compact-info">{{ deadlineLabel(item) }}</text>
+      <view v-if="compact" class="ptl__compact-footer">
+        <view class="ptl__compact-person">
+          <text v-if="item.name" class="ptl__compact-info">{{ item.name }}发起</text>
+          <text v-if="item.time" class="ptl__compact-time">{{ item.time }}</text>
+        </view>
+        <text v-if="item.levelText" class="ptl__compact-level">{{ item.levelText }}</text>
+        <view v-if="!canShowVerify(item) && !canShowAction(item)" class="ptl__compact-link">
+          <text class="ptl__compact-link-text">详情</text>
+          <app-icon name="right" :size="22" color="#1d6df2" />
+        </view>
+      </view>
+
+      <view v-if="!compact" class="ptl__header">
+        <view class="ptl__user">
+          <view class="ptl__avatar">
+            <text class="ptl__avatar-text">{{ getAvatarText(item.name) }}</text>
+          </view>
+          <view class="ptl__user-detail">
+            <view class="ptl__name-row">
+              <text class="ptl__name">{{ item.name }}</text>
+              <text class="ptl__tag" :class="item.isRead ? 'ptl__tag--read' : 'ptl__tag--unread'">{{ item.isRead ? '已读' : '未读' }}</text>
+            </view>
+            <text v-if="item.role" class="ptl__role">{{ item.role }}</text>
+          </view>
+        </view>
+        <text class="ptl__time">{{ item.time }}</text>
+      </view>
+
+      <view v-if="!compact && contentText(item)" class="ptl__content">
+        <text class="ptl__content-text">{{ contentText(item) }}</text>
+        <view class="ptl__meta">
+          <text v-if="item.statusText" class="ptl__badge">{{ item.statusText }}</text>
+          <text v-if="item.levelText" class="ptl__level">{{ item.levelText }}</text>
+          <text v-if="item.issueCategory" class="ptl__category">{{ item.issueCategory }}</text>
+        </view>
+      </view>
+
+      <view v-if="!compact && visibleImages(item).length" class="ptl__images">
+        <image
+          v-for="(img, imgIndex) in visibleImages(item)"
+          :key="img + '-' + imgIndex"
+          class="ptl__img"
+          :src="img"
+          mode="aspectFill"
+          @error="handleImageError(img, $event)"
+          @click.stop="previewImage(item, imgIndex)"
+        ></image>
+      </view>
+
+      <view v-if="!canShowVerify(item) && canShowAction(item)" class="ptl__actions" @click.stop>
+        <view class="ptl__action-btn" @click="goToAction(item)">
+          <text class="ptl__action-text">{{ actionText }}</text>
+        </view>
+      </view>
+
+      <view v-if="canShowVerify(item)" class="ptl__actions" @click.stop>
+        <view
+          v-for="action in verifyButtons"
+          :key="action.result"
+          class="ptl__verify-btn"
+          :class="action.className"
+          @click="emitVerify(item, action.result)"
+        >
+          <text class="ptl__verify-text" :class="action.textClass">{{ isVerifying(item, action.result) ? '提交中...' : action.text }}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 空态只留一行：原来固定写「暂无任务」+ 下面再写「暂无待审核任务」，同一件事说两遍 -->
+    <view v-if="tasks.length === 0" class="ptl__empty">
+      <view class="ptl__empty-icon">
+        <app-icon name="version" :size="40" color="#9aa3b1" />
+      </view>
+      <text class="ptl__empty-title">{{ emptyText || '当前没有符合条件的任务' }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { campusDeadline } from '@/utils/task-list'
+  import { computed, ref } from 'vue'
+  import { cacheTaskDetail } from '@/utils/task-detail'
+  import { reportImageError } from '@/utils/image-url'
+  import { VERIFY_LABEL, VERIFY_PASS, VERIFY_REJECT } from '@/utils/task-verify'
+
+  const props = defineProps({
+    deadlineDay: { type: String, default: '' },
+    compact: { type: Boolean, default: false },
+    tasks: { type: Array, default: () => [] },
+    emptyText: { type: String, default: '暂无发起的任务' },
+    // 允许传布尔或函数：函数形式用于「按条目判断」
+    showAction: { type: [Boolean, Function], default: false },
+    actionText: { type: String, default: '去完成' },
+    actionUrl: { type: String, default: '/pages/taskReply/index' },
+    actionQuery: { type: String, default: '' },
+    // 点整卡片进详情时附加的 query（待审核栏传 'mode=verify'）
+    detailQuery: { type: String, default: '' },
+    showVerify: { type: [Boolean, Function], default: false },
+    // 正在审核的条目主键（'' = 无在途）——审核跨行互斥，状态由父级持有
+    verifyingKey: { type: String, default: '' },
+    verifyingResult: { type: String, default: '' }
+  })
+
+  const emit = defineEmits(['verify'])
+
+  function deadlineLabel(item) {
+    if (!props.deadlineDay || !['unprocessed', 'overdue'].includes(item.statusKey)) return ''
+    const value = campusDeadline(item.deadlineTime)
+    if (!value) return ''
+    const day = value.slice(0, 10) === props.deadlineDay ? '今天' : value.slice(0, 10)
+    return day + ' ' + value.slice(11, 16) + ' 截止'
+  }
+
+  function taskTitle(item) {
+    return item.issueTitle || item.title || item.issueDesc || item.description || item.content || '安全检查任务'
+  }
+
+  function taskLocation(item) {
+    return item.buildingCheckpointName || [item.bcName || item.buildingName, item.checkpointName || item.pointName].filter(Boolean).join(' · ')
+  }
+
+  function statusTone(item) {
+    const tones = { unprocessed: 'warn', pending: 'info', completed: 'success', overdue: 'danger' }
+    return tones[item.statusKey] || 'info'
+  }
+
+  /** 两个操作与文案统一取自 utils/task-verify.js（与详情页共用同一份定义） */
+  const verifyButtons = computed(() => [
+    { result: VERIFY_REJECT, text: VERIFY_LABEL[VERIFY_REJECT], className: 'ptl__verify-btn--reject', textClass: 'ptl__verify-text--reject' },
+    { result: VERIFY_PASS, text: VERIFY_LABEL[VERIFY_PASS], className: 'ptl__verify-btn--pass', textClass: 'ptl__verify-text--pass' }
+  ])
+
+  function canShowAction(item) {
+    if (typeof props.showAction === 'function') return props.showAction(item) === true
+    return props.showAction === true
+  }
+
+  function canShowVerify(item) {
+    if (typeof props.showVerify === 'function') return props.showVerify(item) === true
+    return props.showVerify === true
+  }
+
+  function taskKey(item) {
+    return (item && (item.issueId || item.taskId)) || ''
+  }
+
+  function isVerifying(item, result) {
+    return props.verifyingKey !== '' && props.verifyingKey === taskKey(item) && props.verifyingResult === result
+  }
+
+  function emitVerify(item, verifyResult) {
+    // 父级负责「确认弹窗 → 调接口 → 更新列表与计数」，本组件不碰接口
+    emit('verify', { item, verifyResult })
+  }
+
+  function getAvatarText(name) {
+    if (!name) return '用户'
+    if (name.length >= 2) return name.substring(name.length - 2)
+    return name || '用户'
+  }
+
+  /**
+   * 卡片正文：「位置 + 隐患描述」。
+   *
+   * ★ 修复「隐患描述首个字符默认带逗号」：老模板把分隔符写死在两个插值之间 ——
+   *   `{{ bcName }},{{ issueDesc }}`。只要 bcName / buildingName 为空（未绑定检查点、
+   *   检查点未配楼宇、后端少返 bcName），前面的插值就是空串，英文逗号直接变成
+   *   首字符，卡片上显示成`,配电箱接线裸露`。
+   *   改为按段拼接：两段都有才加分隔符，分隔符统一中文逗号（与详情页、
+   *   safety-check-rows 的口径一致）；只有一段时只输出该段。
+   */
+  function contentText(item) {
+    if (!item) return ''
+    const where = String(item.bcName || item.buildingName || '').trim()
+    const desc = String(item.issueDesc || item.description || item.content || item.issueTitle || '').trim()
+    if (where && desc) return where + '，' + desc
+    return where || desc
+  }
+
+  function goToDetail(item) {
+    const taskId = item && (item.issueId || item.taskId)
+    if (!taskId) {
+      uni.showToast({ title: '任务ID不存在', icon: 'none' })
+      return
+    }
+    const extraQuery = String(props.detailQuery || '').replace(/^[?&]/, '')
+    const query = ['issueId=' + encodeURIComponent(taskId), extraQuery].filter(Boolean).join('&')
+    uni.navigateTo({ url: '/pages/taskView/index?' + query })
+  }
+
+  function goToAction(item) {
+    const actionPath = String(props.actionUrl || '').split('?')[0]
+    const taskId = actionPath === '/pages/taskView/index'
+      ? (item && (item.issueId || item.taskId))
+      : cacheTaskDetail(item)
+    if (taskId) {
+      uni.navigateTo({ url: getActionUrl(taskId) })
+    } else {
+      uni.showToast({ title: '任务ID不存在', icon: 'none' })
+    }
+  }
+
+  function getActionUrl(taskId) {
+    const parts = String(props.actionUrl || '').split('?')
+    const path = parts[0]
+    const query = parts.length > 1 ? parts[1] : ''
+    const extraQuery = String(props.actionQuery || '').replace(/^[?&]/, '')
+    const queryParts = [query, 'taskId=' + encodeURIComponent(taskId), extraQuery].filter(Boolean)
+    return path + '?' + queryParts.join('&')
+  }
+
+  function previewImage(item, index) {
+    uni.previewImage({ urls: visibleImages(item), current: index })
+  }
+
+  /**
+   * 加载失败过的图片地址。
+   *
+   * ★ 为什么必须有：<image> 即使 src 404 / 域名不可达，也照样占着 180rpx 的高度，
+   *   在卡片里就是一大片纯白。列表缩略图没有文字，用户看到的只是「卡片莫名其妙很高」，
+   *   完全不知道是图片没加载出来（真机截图实测：卡片 62% 是空白，一个像素的内容都没有）。
+   *   失败即从列表剔除，卡片自动回到内容高度。
+   *
+   * 用数组而不是 Set / 对象：uvue 对 Set 的响应式支持不完整，数组整体替换最稳。
+   */
+  const failedImageUrls = ref([])
+
+  function handleImageError(url, event) {
+    if (!url) return
+
+    // 诊断统一走 utils/image-url.js#reportImageError（受 config.debugMedia 控制，
+    // 且会额外发一次探针请求拿真实 HTTP 状态码 —— <image> 的 error 事件不带状态码）
+    reportImageError(url, event)
+
+    if (failedImageUrls.value.indexOf(url) === -1) {
+      failedImageUrls.value = failedImageUrls.value.concat([url])
+    }
+  }
+
+  /** 当前可显示的图片（剔除加载失败的），预览也走同一份，避免索引错位 */
+  function visibleImages(item) {
+    const list = (item && item.images) || []
+    if (!failedImageUrls.value.length) return list
+    return list.filter(url => failedImageUrls.value.indexOf(url) === -1)
+  }
+</script>
+
+<style lang="scss">
+  .ptl__compact-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ptl__compact-category {
+    flex: 1;
+    flex-direction: row;
+    align-items: center;
+    margin-right: 16rpx;
+  }
+
+  .ptl__compact-category-text {
+    font-size: 22rpx;
+    color: #5f6b7d;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    flex-shrink: 1;
+  }
+
+  .ptl__unread-dot {
+    width: 10rpx;
+    height: 10rpx;
+    margin-right: 8rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    flex-shrink: 0;
+  }
+
+  .ptl__unread-text {
+    margin-left: 12rpx;
+    font-size: 20rpx;
+    color: #1d6df2;
+    flex-shrink: 0;
+  }
+
+  .ptl__status {
+    padding: 6rpx 16rpx;
+    font-size: 22rpx;
+    line-height: 30rpx;
+    border-radius: 12rpx;
+    flex-shrink: 0;
+  }
+
+  .ptl__status--info {
+    color: #1d6df2;
+    background-color: #eaf1fe;
+  }
+
+  .ptl__status--warn {
+    color: #a86a1f;
+    background-color: #fdf1e8;
+  }
+
+  .ptl__status--success {
+    color: #2f8f5b;
+    background-color: #eaf7ee;
+  }
+
+  .ptl__status--danger {
+    color: #d93b33;
+    background-color: #fdeceb;
+  }
+
+  .ptl__compact-title {
+    margin-top: 16rpx;
+    font-size: 32rpx;
+    font-weight: 600;
+    line-height: 44rpx;
+    max-height: 88rpx;
+    color: #1f2533;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ptl__compact-location {
+    margin-top: 16rpx;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .ptl__location-label {
+    margin-right: 12rpx;
+    font-size: 22rpx;
+    line-height: 34rpx;
+    color: #7c8798;
+    flex-shrink: 0;
+  }
+
+  .ptl__location-text {
+    flex: 1;
+    font-size: 24rpx;
+    line-height: 34rpx;
+    color: #5f6b7d;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ptl__compact-footer {
+    margin-top: 20rpx;
+    padding-top: 16rpx;
+    border-top: 1rpx solid #eef0f5;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ptl__compact-person {
+    flex: 1;
+    margin-right: 12rpx;
+  }
+
+  .ptl__compact-info {
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #5f6b7d;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ptl__compact-time {
+    font-size: 20rpx;
+    line-height: 30rpx;
+    color: #7c8798;
+  }
+
+  .ptl__compact-level {
+    margin-right: 12rpx;
+    font-size: 20rpx;
+    line-height: 30rpx;
+    color: #a86a1f;
+    background-color: #fdf1e8;
+    padding: 4rpx 12rpx;
+    border-radius: 8rpx;
+    flex-shrink: 0;
+  }
+
+  .ptl__compact-link {
+    min-height: 72rpx;
+    padding-left: 12rpx;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .ptl__compact-link-text {
+    margin-right: 4rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .ptl {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ptl__item {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .ptl__header {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+
+  .ptl__user {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex: 1;
+  }
+
+  .ptl__avatar {
+    width: 64rpx;
+    height: 64rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ptl__avatar-text {
+    font-size: 22rpx;
+    color: #1d6df2;
+  }
+
+  .ptl__user-detail {
+    margin-left: 16rpx;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+  }
+
+  .ptl__name-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ptl__name {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  /* 18rpx + 上下 2rpx 内边距会把字形压到胶囊边线上，读起来是糊的；提到 20rpx 并补足内边距 */
+  .ptl__tag {
+    margin-left: 12rpx;
+    padding: 4rpx 12rpx;
+    border-radius: 999rpx;
+    font-size: 20rpx;
+    line-height: 28rpx;
+  }
+
+  .ptl__tag--read {
+    background-color: #f2f4f7;
+    color: #9aa3b1;
+  }
+
+  .ptl__tag--unread {
+    background-color: #fdeceb;
+    color: #d93b33;
+  }
+
+  .ptl__role {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ptl__time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .ptl__content {
+    margin-top: 12rpx;
+  }
+
+  .ptl__content-text {
+    font-size: 28rpx;
+    color: #1f2533;
+    line-height: 44rpx;
+  }
+
+  .ptl__meta {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .ptl__badge {
+    padding: 4rpx 12rpx;
+    margin-right: 8rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    color: #1d6df2;
+    font-size: 22rpx;
+    line-height: 30rpx;
+  }
+
+  /* 等级原来是裸文字，和旁边两个胶囊并排时像漏了底；统一成胶囊，只用色相区分语义 */
+  .ptl__level {
+    margin-right: 8rpx;
+    padding: 4rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #fdf1e8;
+    color: #a86a1f;
+    font-size: 22rpx;
+    line-height: 30rpx;
+  }
+
+  .ptl__category {
+    padding: 4rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    color: #5f6b7d;
+    font-size: 22rpx;
+    line-height: 30rpx;
+  }
+
+  .ptl__images {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .ptl__img {
+    width: 180rpx;
+    height: 180rpx;
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    border-radius: 16rpx;
+  }
+
+  /* 操作区与正文之间加一条分割线：按钮原来和正文只差 20rpx，读起来像正文的一部分；
+     分开之后卡片内部就有了「主体 / 操作」两层 */
+  .ptl__actions {
+    margin-top: 16rpx;
+    padding-top: 16rpx;
+    border-top: 1rpx solid #eef0f5;
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+
+  .ptl__action-btn {
+    height: 64rpx;
+    padding: 0 28rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ptl__action-text {
+    font-size: 24rpx;
+    color: #ffffff;
+  }
+
+  .ptl__verify-btn {
+    height: 64rpx;
+    padding: 0 28rpx;
+    margin-left: 16rpx;
+    border-radius: 999rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ptl__verify-btn--reject {
+    background-color: #fdeceb;
+  }
+
+  .ptl__verify-btn--pass {
+    background-color: #41c76d;
+  }
+
+  .ptl__verify-text {
+    font-size: 24rpx;
+  }
+
+  .ptl__verify-text--reject {
+    color: #d93b33;
+  }
+
+  .ptl__verify-text--pass {
+    color: #ffffff;
+  }
+
+  /* 空态：与首页的加载/失败态同一套骨架（圆底图标 + 一行文案），
+     页面之间状态提示才统一；上留白给到 96rpx，避免贴着上方的 Tab 顶在那里 */
+  .ptl__empty {
+    padding: 96rpx 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .ptl__empty-icon {
+    width: 96rpx;
+    height: 96rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ptl__empty-title {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .ptl__item--compact {
+    padding: 24rpx;
+    border: 1rpx solid #e6ebf2;
+    box-shadow: 0 4rpx 16rpx rgba(34, 44, 70, 0.03);
+  }
+</style>

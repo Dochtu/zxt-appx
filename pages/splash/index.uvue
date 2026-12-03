@@ -1,0 +1,121 @@
+<template>
+  <view class="splash-page">
+    <zxt-splash :hold="holdMs" @finish="handleAnimationFinished" />
+
+    <app-agreement-guide
+      :visible="phase === 'agreement'"
+      :allow-during-startup="true"
+      @agree="handleAgreementAccepted"
+      @reject="handleAgreementRejected"
+      @open="openAgreement"
+    />
+
+    <view v-if="phase === 'error'" class="splash-page__error">
+      <text class="splash-page__message">暂时无法进入应用，请重试</text>
+      <button class="splash-page__retry" @click="enterApp">重试</button>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, onUnmounted } from 'vue'
+  import { getToken } from '@/utils/auth'
+  import { HOME_PAGE, LOGIN_PAGE } from '@/utils/routes'
+  import { beginSplash, cancelSplash } from '@/utils/splash-session'
+  import { needAgreementGuide, markAgreementConfirmed, openAgreement } from '@/utils/agreement'
+  import { resetDialog } from '@/utils/app-dialog'
+
+  const phase = ref('playing')
+  let animationFinished = false
+  let pageReady = false
+  let disposed = false
+
+  const holdMs = getToken() && !needAgreementGuide() ? 0 : 1200
+  beginSplash()
+
+  function handleAnimationFinished() {
+    animationFinished = true
+    enterApp()
+  }
+
+  onReady(() => {
+    pageReady = true
+    enterApp()
+  })
+
+  async function enterApp() {
+    if (disposed || !pageReady || !animationFinished || phase.value === 'entering') return
+
+    try {
+      const hasToken = !!getToken()
+      if (hasToken && needAgreementGuide()) {
+        phase.value = 'agreement'
+        return
+      }
+
+      phase.value = 'entering'
+      resetDialog()
+      const url = hasToken ? HOME_PAGE : LOGIN_PAGE
+
+      try {
+        await new Promise((resolve, reject) => {
+          uni.reLaunch({ url, success: resolve, fail: reject })
+        })
+      } catch (error) {
+        if (disposed) throw error
+        console.warn('[splash] reLaunch 失败，尝试备用跳转:', url, error)
+        await new Promise((resolve, reject) => {
+          const options = { url, success: resolve, fail: reject }
+          if (hasToken) uni.switchTab(options)
+          else uni.redirectTo(options)
+        })
+      }
+    } catch (error) {
+      console.error('[splash] 无法进入落地页:', error)
+      if (disposed) cancelSplash()
+      else phase.value = 'error'
+    }
+  }
+
+  function handleAgreementAccepted() {
+    if (phase.value !== 'agreement') return
+    if (!markAgreementConfirmed('splash-guide')) {
+      uni.showToast({ title: '无法保存协议确认，请重试', icon: 'none' })
+      return
+    }
+    enterApp()
+  }
+
+  function handleAgreementRejected() {
+    if (typeof uni.exit === 'function') uni.exit()
+  }
+
+  onUnmounted(() => {
+    disposed = true
+    // 正常跳转交给目标页的 onReady 收尾。提前离开时取消尚未展示的启动弹窗。
+    if (phase.value !== 'entering') cancelSplash()
+  })
+</script>
+
+<style>
+  .splash-page {
+    flex-grow: 1;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    background-color: #061321;
+  }
+
+  .splash-page__error {
+    align-items: center;
+  }
+
+  .splash-page__message {
+    color: #FFFFFF;
+    font-size: 30rpx;
+  }
+
+  .splash-page__retry {
+    margin-top: 24rpx;
+  }
+</style>

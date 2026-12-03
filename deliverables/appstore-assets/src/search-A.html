@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:3840px; height:2560px; overflow:hidden; background:#040F26; }
+  body { font-family:"Noto Sans SC","Microsoft YaHei",sans-serif; -webkit-font-smoothing:antialiased; }
+
+  .stage { position:relative; width:3840px; height:2560px; overflow:hidden;
+    background:
+      radial-gradient(1700px 1200px at 50% 40%, rgba(30,116,240,.46) 0%, rgba(14,60,152,.28) 42%, rgba(4,15,38,0) 76%),
+      radial-gradient(1400px 1100px at 95% 2%, rgba(20,174,146,.26) 0%, rgba(4,15,38,0) 62%),
+      radial-gradient(1150px 950px at 3% 100%, rgba(16,88,204,.28) 0%, rgba(4,15,38,0) 70%),
+      linear-gradient(180deg,#040D23 0%,#071838 42%,#040E22 100%);
+  }
+  .grid { position:absolute; inset:0;
+    background-image:
+      repeating-linear-gradient(90deg, rgba(96,164,255,.045) 0 1px, transparent 1px 128px),
+      repeating-linear-gradient(0deg, rgba(96,164,255,.045) 0 1px, transparent 1px 128px);
+    -webkit-mask-image: radial-gradient(1700px 1250px at 50% 44%, #000 0%, rgba(0,0,0,.26) 58%, transparent 84%);
+    mask-image: radial-gradient(1700px 1250px at 50% 44%, #000 0%, rgba(0,0,0,.26) 58%, transparent 84%);
+  }
+  .noise { position:absolute; inset:0; opacity:.055; mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/></filter><rect width='240' height='240' filter='url(%23n)' opacity='.55'/></svg>");
+  }
+  .band-top { position:absolute; left:0; top:0; width:100%; height:3px;
+    background:linear-gradient(90deg, transparent, rgba(84,170,255,.48) 26%, rgba(52,214,175,.56) 62%, transparent); }
+
+  /* ===== 安全区：x 836~3004, y 765~1795（2168 × 1030）===== */
+  .safe { position:absolute; left:836px; top:765px; width:2168px; height:1030px;
+    display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
+
+  .eyebrow { display:flex; align-items:center; gap:24px; margin-bottom:52px; }
+  .eyebrow .txt { font-size:40px; font-weight:500; letter-spacing:15px; color:#79DEC4; text-indent:15px; }
+  .eyebrow .mark { width:46px; height:52px; flex:none; }
+
+  /* 搜索位展示尺寸小：只保留主标题，字重与字号放大以保远距可读 */
+  h1 { font-size:170px; font-weight:800; letter-spacing:8px; color:#FFFFFF; line-height:1.12;
+    text-indent:8px; text-shadow:0 0 90px rgba(96,170,255,.40), 0 10px 40px rgba(0,18,52,.65); }
+  h1 em { font-style:normal; color:#5FE6C0; text-shadow:0 0 70px rgba(95,230,192,.55), 0 4px 24px rgba(30,190,155,.45); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <svg class="deco" width="3840" height="2560" viewBox="0 0 3840 2560" style="position:absolute;inset:0">
+    <defs>
+      <linearGradient id="ringG" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%"  stop-color="#4FD9B2" stop-opacity=".32"/>
+        <stop offset="45%" stop-color="#3E8BEE" stop-opacity=".13"/>
+        <stop offset="100%" stop-color="#4FD9B2" stop-opacity=".24"/>
+      </linearGradient>
+      <linearGradient id="edgeG" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#5CA6F5" stop-opacity="0"/>
+        <stop offset="50%" stop-color="#8CCBFF" stop-opacity=".52"/>
+        <stop offset="100%" stop-color="#5CA6F5" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="arcG" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#2AD3A6" stop-opacity="0"/>
+        <stop offset="30%" stop-color="#2AD3A6" stop-opacity=".44"/>
+        <stop offset="70%" stop-color="#5FA8FF" stop-opacity=".36"/>
+        <stop offset="100%" stop-color="#5FA8FF" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="fogG" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%"  stop-color="#040E22" stop-opacity="0"/>
+        <stop offset="55%" stop-color="#040E22" stop-opacity=".38"/>
+        <stop offset="100%" stop-color="#040E22" stop-opacity=".78"/>
+      </linearGradient>
+    </defs>
+
+    <!-- 环形结构：「闭环」 -->
+    <g fill="none">
+      <ellipse cx="1920" cy="1220" rx="1200" ry="620" stroke="url(#ringG)" stroke-width="2"/>
+      <ellipse cx="1920" cy="1220" rx="1350" ry="696" stroke="url(#ringG)" stroke-width="1.4" opacity=".46"/>
+      <ellipse cx="1920" cy="1220" rx="1046" ry="542" stroke="url(#ringG)" stroke-width="1.2" opacity=".30"/>
+    </g>
+    <g>
+      <circle cx="1920" cy="600" r="9" fill="#4FD9B2" opacity=".78"/>
+      <circle cx="1920" cy="600" r="27" fill="none" stroke="#4FD9B2" stroke-opacity=".28" stroke-width="2"/>
+      <circle cx="3120" cy="1220" r="9" fill="#6FB2FF" opacity=".66"/>
+      <circle cx="3120" cy="1220" r="27" fill="none" stroke="#6FB2FF" stroke-opacity=".24" stroke-width="2"/>
+      <circle cx="1920" cy="1840" r="9" fill="#6FB2FF" opacity=".52"/>
+      <circle cx="1920" cy="1840" r="27" fill="none" stroke="#6FB2FF" stroke-opacity=".20" stroke-width="2"/>
+      <circle cx="720" cy="1220" r="9" fill="#4FD9B2" opacity=".58"/>
+    </g>
+
+    <!-- 扫描弧线 -->
+    <g fill="none">
+      <path d="M40 1680 Q960 1500 1920 1500 Q2880 1500 3800 1680" stroke="url(#arcG)" stroke-width="2.6"/>
+      <path d="M120 1840 Q1010 1650 1920 1650 Q2830 1650 3720 1840" stroke="url(#arcG)" stroke-width="1.6" opacity=".58"/>
+    </g>
+
+    <!-- 地平线光带 -->
+    <path d="M0 1790 Q1920 1720 3840 1790" stroke="url(#edgeG)" stroke-width="2" fill="none" opacity=".7"/>
+
+    <!-- ===== 校园天际线（画幅更高，建筑更完整） ===== -->
+    <g>
+      <!-- 基座墙体：消除楼间空隙，形成连续城市底面 -->
+      <rect x="-20" y="2090" width="3880" height="480" fill="#05132C"/>
+      <!-- 远层 -->
+      <g stroke="#5C9BE0" stroke-opacity=".09" stroke-width="1.6" fill="#061733" fill-opacity=".62">
+        <rect x="-20" y="2110" width="250" height="460"/>
+        <rect x="244" y="2150" width="180" height="420"/>
+        <rect x="436" y="2126" width="150" height="444"/>
+        <rect x="600" y="2160" width="200" height="410"/>
+        <rect x="964" y="2138" width="170" height="432"/>
+        <rect x="1148" y="2108" width="230" height="462"/>
+        <rect x="1392" y="2152" width="160" height="418"/>
+        <rect x="1560" y="2120" width="190" height="450"/>
+        <rect x="2100" y="2144" width="200" height="426"/>
+        <rect x="2316" y="2112" width="160" height="458"/>
+        <rect x="2490" y="2156" width="190" height="414"/>
+        <rect x="2696" y="2130" width="160" height="440"/>
+        <rect x="3260" y="2148" width="200" height="422"/>
+        <rect x="3476" y="2110" width="170" height="460"/>
+        <rect x="3662" y="2156" width="200" height="414"/>
+      </g>
+      <!-- 中层 -->
+      <g stroke="#6FB2FF" stroke-opacity=".15" stroke-width="1.8" fill="#061A38" fill-opacity=".88">
+        <rect x="96" y="2070" width="286" height="500"/>
+        <rect x="952" y="2100" width="210" height="470"/>
+        <rect x="2536" y="2086" width="246" height="484"/>
+        <rect x="3230" y="2072" width="278" height="498"/>
+      </g>
+      <!-- 近景左楼 -->
+      <g stroke="#8CCBFF" stroke-opacity=".30" stroke-width="2" fill="#08214A" fill-opacity=".95">
+        <rect x="560" y="1930" width="392" height="640"/>
+        <rect x="560" y="1930" width="392" height="3" fill="url(#edgeG)" stroke="none"/>
+        <g fill="#7FC4FF" fill-opacity=".16" stroke="none">
+          <rect x="608" y="1982" width="54" height="48" rx="2"/><rect x="690" y="1982" width="54" height="48" rx="2"/><rect x="772" y="1982" width="54" height="48" rx="2"/><rect x="854" y="1982" width="54" height="48" rx="2"/>
+          <rect x="608" y="2056" width="54" height="48" rx="2"/><rect x="690" y="2056" width="54" height="48" rx="2"/><rect x="772" y="2056" width="54" height="48" rx="2"/><rect x="854" y="2056" width="54" height="48" rx="2"/>
+          <rect x="608" y="2130" width="54" height="48" rx="2"/><rect x="690" y="2130" width="54" height="48" rx="2"/><rect x="772" y="2130" width="54" height="48" rx="2"/><rect x="854" y="2130" width="54" height="48" rx="2"/>
+        </g>
+        <rect x="772" y="1982" width="54" height="48" rx="2" fill="#8CCBFF" fill-opacity=".24" stroke="none"/>
+        <rect x="608" y="2130" width="54" height="48" rx="2" fill="#8CCBFF" fill-opacity=".20" stroke="none"/>
+      </g>
+      <!-- 近景右楼 -->
+      <g stroke="#8CCBFF" stroke-opacity=".30" stroke-width="2" fill="#08214A" fill-opacity=".95">
+        <rect x="2890" y="1962" width="372" height="608"/>
+        <rect x="2890" y="1962" width="372" height="3" fill="url(#edgeG)" stroke="none"/>
+        <g fill="#7FC4FF" fill-opacity=".16" stroke="none">
+          <rect x="2936" y="2012" width="52" height="46" rx="2"/><rect x="3016" y="2012" width="52" height="46" rx="2"/><rect x="3096" y="2012" width="52" height="46" rx="2"/><rect x="3176" y="2012" width="52" height="46" rx="2"/>
+          <rect x="2936" y="2084" width="52" height="46" rx="2"/><rect x="3016" y="2084" width="52" height="46" rx="2"/><rect x="3096" y="2084" width="52" height="46" rx="2"/><rect x="3176" y="2084" width="52" height="46" rx="2"/>
+          <rect x="2936" y="2156" width="52" height="46" rx="2"/><rect x="3016" y="2156" width="52" height="46" rx="2"/><rect x="3096" y="2156" width="52" height="46" rx="2"/><rect x="3176" y="2156" width="52" height="46" rx="2"/>
+        </g>
+        <rect x="3176" y="2156" width="52" height="46" rx="2" fill="#8CCBFF" fill-opacity=".22" stroke="none"/>
+      </g>
+    </g>
+
+    <!-- 中央钟楼 -->
+    <g>
+      <rect x="1766" y="1846" width="308" height="724" fill="#0A2757" fill-opacity=".92"/>
+      <rect x="1766" y="1846" width="308" height="3" fill="url(#edgeG)"/>
+      <path d="M1766 1846 L1920 1738 L2074 1846 Z" fill="#0C3170" fill-opacity=".95"/>
+      <path d="M1766 1846 L1920 1738 L2074 1846" fill="none" stroke="#8CCBFF" stroke-opacity=".42" stroke-width="2.6"/>
+      <line x1="1920" y1="1738" x2="1920" y2="1690" stroke="#8CCBFF" stroke-opacity=".40" stroke-width="3.4"/>
+      <path d="M1920 1690 L1962 1705 L1920 1722 Z" fill="#2AD3A6" fill-opacity=".55"/>
+      <circle cx="1920" cy="1930" r="50" fill="#040E22" fill-opacity=".72" stroke="#8CCBFF" stroke-opacity=".36" stroke-width="3.2"/>
+      <line x1="1920" y1="1930" x2="1920" y2="1898" stroke="#9FE8D4" stroke-opacity=".68" stroke-width="4.2" stroke-linecap="round"/>
+      <line x1="1920" y1="1930" x2="1943" y2="1942" stroke="#9FE8D4" stroke-opacity=".46" stroke-width="4.2" stroke-linecap="round"/>
+      <path d="M1864 2560 L1864 2290 Q1920 2250 1976 2290 L1976 2560 Z" fill="#7FC4FF" fill-opacity=".14"/>
+      <rect x="1766" y="2140" width="308" height="1.6" fill="#8CCBFF" fill-opacity=".18"/>
+    </g>
+
+    <!-- 轻雾 -->
+    <rect x="0" y="2350" width="3840" height="210" fill="url(#fogG)" opacity=".75"/>
+
+    <!-- 光点 -->
+    <g fill="#9FE8FF">
+      <circle cx="800" cy="800" r="3.4" opacity=".42"/>
+      <circle cx="1180" cy="640" r="2.4" opacity=".28"/>
+      <circle cx="3080" cy="860" r="3" opacity=".38"/>
+      <circle cx="3340" cy="1420" r="2.4" opacity=".24"/>
+      <circle cx="560" cy="1600" r="2.4" opacity=".24"/>
+      <circle cx="2620" cy="560" r="2.2" opacity=".22"/>
+      <circle cx="1520" cy="1720" r="2.2" opacity=".20"/>
+    </g>
+  </svg>
+
+  <div class="grid"></div>
+  <div class="noise"></div>
+
+  <!-- 安全区内容 -->
+  <div class="safe">
+    <div class="eyebrow">
+      <svg class="mark" viewBox="0 0 38 42" fill="none">
+        <path d="M19 1.5 L36 8.5 L36 22 C36 32 28.5 38.6 19 41 C9.5 38.6 2 32 2 22 L2 8.5 Z"
+              stroke="#4FD3AE" stroke-width="2.2" stroke-linejoin="round" opacity=".92"/>
+        <path d="M11.5 21 L16.8 26.4 L26.5 15.6" stroke="#4FD3AE" stroke-width="2.6"
+              stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span class="txt">智巡通 · 校园安全巡检</span>
+    </div>
+
+    <h1>校园安全，<em>一码</em>闭环</h1>
+  </div>
+
+  <div class="band-top"></div>
+</div>
+</body>
+</html>

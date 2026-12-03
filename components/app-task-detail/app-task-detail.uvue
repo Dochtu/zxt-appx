@@ -1,0 +1,361 @@
+<template>
+  <!--
+    任务详情展示面板 · 合并自老工程三个组件：
+      components/TaskDetailPanel（91 行）
+      components/TaskReplyResultPanel（56 行）
+      components/TaskVerifyResultPanel（33 行）
+
+    为什么合并：
+      三者都只接收 task 的字段做纯展示、共用同一份 taskView.scss，拆三个组件只会让样式在
+      isolated 作用域里各复制一遍。合并成一个 app-task-detail，props 只有一个 task。
+
+    迁移点：
+    1. uni.previewImage 保留
+    2. `<view>{{ }}</view>` 一律包 <text>（否则自动包的 text 不继承样式）
+    3. task.images / task.reply.images 增加空数组兜底：字段缺失时模板不会崩
+  -->
+  <view class="td">
+    <view class="td__hero">
+      <text class="td__title">{{ heroTitle }}</text>
+      <view class="td__status" :class="'td__status--' + (task.statusClass || 'pending')">
+        <text class="td__status-text">{{ task.statusText || '未知' }}</text>
+      </view>
+    </view>
+
+    <view class="td__card">
+      <text class="td__section">任务描述</text>
+      <text class="td__desc">{{ task.description || '暂无描述' }}</text>
+      <view class="td__tags">
+        <text v-if="task.levelText" class="td__tag td__tag--level">{{ task.levelText }}</text>
+        <text v-if="task.issueCategory" class="td__tag">{{ task.issueCategory }}</text>
+        <text class="td__tag" :class="task.isRead ? 'td__tag--read' : 'td__tag--unread'">{{ task.isRead ? '已读' : '未读' }}</text>
+      </view>
+    </view>
+
+    <view class="td__card">
+      <text class="td__section">整改措施</text>
+      <text class="td__desc">{{ task.rectificationMeasures || '暂无整改措施' }}</text>
+    </view>
+
+    <view class="td__card">
+      <text class="td__section">任务信息</text>
+      <view class="td__info">
+        <view v-for="item in infoRows" :key="item.label" class="td__info-row">
+          <text class="td__info-label">{{ item.label }}</text>
+          <text class="td__info-value">{{ item.value }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view v-if="images.length" class="td__card">
+      <text class="td__section">现场图片</text>
+      <view class="td__grid">
+        <image
+          v-for="(image, index) in images"
+          :key="index"
+          class="td__image"
+          :src="image"
+          mode="aspectFill"
+          @click="previewImage(images, index)"
+          @error="onImageError($event, image)"
+        ></image>
+      </view>
+    </view>
+
+    <!-- 待办人回复 -->
+    <view v-if="reply" class="td__card">
+      <text class="td__section">待办人回复</text>
+
+      <view v-if="reply.isNoHazard" class="td__no-hazard">
+        <text class="td__no-hazard-title">任务已完成</text>
+        <text class="td__no-hazard-desc">无隐患，无需整改</text>
+      </view>
+
+      <view v-else-if="reply.hasReply">
+        <view class="td__reply-meta">
+          <text class="td__reply-user">{{ reply.assignee || '' }}</text>
+          <text v-if="reply.time" class="td__reply-time">{{ reply.time }}</text>
+        </view>
+        <text v-if="reply.content" class="td__desc">{{ reply.content }}</text>
+        <text v-else-if="!replyImages.length" class="td__desc">已回复，暂无文字说明</text>
+        <view v-if="replyImages.length" class="td__grid">
+          <image
+            v-for="(image, index) in replyImages"
+            :key="index"
+            class="td__image"
+            :src="image"
+            mode="aspectFill"
+            @click="previewImage(replyImages, index)"
+            @error="onImageError($event, image)"
+          ></image>
+        </view>
+      </view>
+
+      <text v-else class="td__desc">任务尚未完成</text>
+    </view>
+
+    <!-- 发起人审核结果 -->
+    <view v-if="verification && verification.hasVerify" class="td__card">
+      <text class="td__section">发起人审核</text>
+      <view class="td__verify">
+        <view class="td__verify-meta">
+          <text class="td__verify-status" :class="'td__verify-status--' + (verification.statusClass || 'pending')">{{ verification.statusText }}</text>
+          <text v-if="verification.time" class="td__verify-time">{{ verification.time }}</text>
+        </view>
+        <text class="td__desc">{{ verification.remark || '暂无审核意见' }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+  import { reportImageError } from '@/utils/image-url'
+
+  const props = defineProps({
+    task: { type: Object, required: true }
+  })
+
+  const heroTitle = computed(() => {
+    const raw = props.task.locationText || props.task.checkpoint || props.task.title || ''
+    return String(raw).replace(/\s*·\s*/g, ' ')
+  })
+
+  const images = computed(() => {
+    const list = props.task.images
+    return Array.isArray(list) ? list : []
+  })
+
+  const reply = computed(() => props.task.reply || null)
+
+  const replyImages = computed(() => {
+    const r = reply.value
+    const list = r && r.images
+    return Array.isArray(list) ? list : []
+  })
+
+  const verification = computed(() => props.task.verification || null)
+
+  const infoRows = computed(() => {
+    const rows = [
+      { label: '发起人', value: props.task.creator },
+      { label: '待办人', value: props.task.assignee },
+      { label: '检查点', value: props.task.checkpoint },
+      { label: '截止时间', value: props.task.deadline },
+      { label: '发起时间', value: props.task.createTime }
+    ]
+    return rows.filter(item => item.value)
+  })
+
+  function previewImage(urls, index) {
+    if (!urls || !urls.length) return
+    uni.previewImage({ urls, current: index })
+  }
+
+  /** 图片加载失败：把实际地址与原因打到日志（config.debugMedia 控制） */
+  function onImageError(event, url) {
+    reportImageError(url, event)
+  }
+</script>
+
+<style lang="scss">
+  .td {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .td__hero {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24rpx;
+  }
+
+  .td__title {
+    flex: 1;
+    font-size: 38rpx;
+    color: #1f2533;
+    font-weight: 500;
+    line-height: 50rpx;
+  }
+
+  .td__status {
+    margin-left: 16rpx;
+    padding: 6rpx 18rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+  }
+
+  .td__status--pending {
+    background-color: #fdeceb;
+  }
+
+  .td__status--verifying {
+    background-color: #fdf0e8;
+  }
+
+  .td__status--completed {
+    background-color: #eaf7ee;
+  }
+
+  .td__status-text {
+    font-size: 22rpx;
+    color: #5f6b7d;
+  }
+
+  .td__card {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .td__section {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    line-height: 40rpx;
+  }
+
+  .td__desc {
+    margin-top: 12rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    line-height: 44rpx;
+  }
+
+  .td__tags {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .td__tag {
+    margin-right: 12rpx;
+    margin-bottom: 8rpx;
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    color: #5f6b7d;
+    font-size: 22rpx;
+  }
+
+  .td__tag--level {
+    background-color: #fdeceb;
+    color: #d93b33;
+  }
+
+  .td__tag--read {
+    background-color: #f2f4f7;
+    color: #9aa3b1;
+  }
+
+  .td__tag--unread {
+    background-color: #fdf0e8;
+    color: #f2762c;
+  }
+
+  .td__info {
+    margin-top: 8rpx;
+  }
+
+  .td__info-row {
+    padding: 10rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .td__info-label {
+    width: 150rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .td__info-value {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1f2533;
+    line-height: 38rpx;
+  }
+
+  .td__grid {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .td__image {
+    width: 200rpx;
+    height: 200rpx;
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    border-radius: 16rpx;
+  }
+
+  .td__no-hazard {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .td__no-hazard-title {
+    font-size: 28rpx;
+    color: #41c76d;
+    font-weight: 500;
+  }
+
+  .td__no-hazard-desc {
+    margin-top: 6rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .td__reply-meta {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .td__reply-user {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .td__reply-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .td__verify {
+    margin-top: 8rpx;
+  }
+
+  .td__verify-meta {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .td__verify-status {
+    font-size: 28rpx;
+    color: #41c76d;
+    font-weight: 500;
+  }
+
+  .td__verify-status--reject {
+    color: #d93b33;
+  }
+
+  .td__verify-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+</style>

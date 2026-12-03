@@ -1,0 +1,1947 @@
+<template>
+  <!--
+    安全检查管理处 · 迁移自 pages/work/index.vue（1,683 行：模板 282 + 脚本 802 + 样式 599）
+
+    迁移点：
+    1. 选项式 → <script setup>；async/await → Promise 链；mounted → onMounted
+    2. AppHeader → app-header；SafetyRoleForm → app-safety-role-form；AppDialog → app-dialog（无 ref）
+    3. uni-icons → app-icon（名称沿用 uni-icons 的 type 名，由组件内的别名表负责映射）
+    4. `gap`（12 处）→ 子元素 margin：ucss 不支持 gap，写了也不报错、只是不生效，
+       表现为所有元素挤在一起，最容易误判成"样式没编译进去"
+    5. 关系选择器（8 处）→ 平铺成独立类名 + 模板里按条件加类：
+       `.period-card--blocked .period-card__range` 这类写法在 App 端整条规则被丢弃，
+       父类上的 `--blocked` 只保留改背景色这一件事，文字色改由子元素自己的 `--blocked` 承担
+    6. `min(86vh, 690px)` → `86vh`；`flex: 0 0 64rpx` → `width + flex-shrink: 0`
+    7. `:style="{ background: role.color }"` → 字符串绑定（ucss 对对象式 style 支持不稳）
+    8. `<view>` 内直接写文本 → 包 `<text>`（否则渲染层自动包 text，我们的类名样式会失效）
+
+    ★ 角色入口的跳转（已恢复为迁移前的做法）：
+       老工程 `openRole(role)` 跳 `/pages/safetyInspection/<role>/index`，一个角色一页，
+       页内只有 AppHeader + 该角色的表。迁移时这 4 个路由被删、改成"本页弹底部卡片预览"，
+       结果是一张长表被压进不能整屏看的浮层里。
+       现恢复为独立页：4 个角色共用 `pages/safetyInspection/roleForm/index?role=<key>`，
+       不再抄 4 份同样的骨架，管理员点角色仍然"进到那张表里"。
+  -->
+  <view class="work-page">
+    <!-- inset-status-bar：本页 navigationStyle 是 custom，页面从 y=0 开始画，必须自己让出状态栏 -->
+    <app-header :inset-status-bar="true" :compact="true" />
+
+    <!-- 内容区统一容器：横向留白与「上浮叠压」都由它一次给全，各区块只负责自己的上下间距。
+         上浮写 -48rpx 而不是 -24rpx：下面每个区块都自带 24rpx 上外边距（首块也不例外），
+         若只给 -24，首块会被自己的 margin 顶回原处，叠压根本不生效。 -->
+    <view class="work-body">
+
+      <view class="work-head">
+        <view class="work-head__main">
+          <text class="work-head__title">安全管理</text>
+          <text v-if="legacyEntryLayout" class="work-head__period">{{ periodRangeText('daily') }}</text>
+        </view>
+        <view v-if="legacyEntryLayout" class="work-head__records" @click="openRecordMenu">
+          <text class="work-head__records-text">记录</text>
+          <app-icon name="right" :size="28" color="#1d6df2" />
+        </view>
+      </view>
+
+      <template v-if="isAssigned">
+        <!-- ===== 本周期概览 =====
+             一行回答「这周期该填哪张表、填了没、能不能填」，把原本只有表格才承载的
+             周期感搬进收起态，页面才不会只剩几个入口悬在顶上。
+             ★ 表名/周期/状态全部由 gateForm + formStatus 推出来，不写死"周巡表" ——
+               安全员是日检表、第一责任人是月调度表，同一套模板要都能用。 -->
+        <view v-if="periodCard" class="period-card" :class="periodCard.blocked ? 'period-card--blocked' : ''">
+          <view class="period-card__top">
+            <text class="period-card__range" :class="periodCard.blocked ? 'period-card__range--blocked' : ''">{{ periodCard.rangeText }}</text>
+            <text class="period-card__status" :class="'period-card__status--' + periodCard.statusTone">{{ periodCard.statusText }}</text>
+          </view>
+          <text class="period-card__title" :class="periodCard.blocked ? 'period-card__title--blocked' : ''">{{ periodCard.title }}</text>
+          <text class="period-card__hint" :class="periodCard.blocked ? 'period-card__hint--blocked' : ''">{{ periodCard.hint }}</text>
+          <!-- 铺开态（日检表）表格就在下面，不再给按钮：点了也是原地打转 -->
+          <view
+            v-if="periodCard.ctaText"
+            class="period-card__cta"
+            :class="periodCard.ghostCta ? 'period-card__cta--ghost' : ''"
+            @click="onPeriodCta"
+          >
+            <text class="period-card__cta-text" :class="periodCard.ghostCta ? 'period-card__cta-text--ghost' : ''">{{ periodCard.ctaText }}</text>
+          </view>
+        </view>
+
+        <!-- 锁定：给出具体原因与主操作（loading 态由概览卡自己的"检查中"承担，不再重复一张卡）。
+             ★ 2026-11-11 起序列门禁全局关闭（utils/task-form-linkage.js#SUPERVISOR_GATED_ROLES），
+               gateState 不会再是 'locked'，本卡与「去审核下级任务卡片」按钮实际不会出现；
+               保留结构是为了恢复门禁时不必重写首屏布局。 -->
+        <view v-if="gateState === 'locked'" class="gate-card gate-card--locked">
+          <view class="gate-card__head">
+            <app-icon name="locked-filled" :size="40" color="#a86a1f" />
+            <text class="gate-card__title gate-card__title--locked">{{ lockCardTitle }}</text>
+          </view>
+          <text class="gate-card__reason">{{ lockReason }}</text>
+          <view class="gate-card__actions">
+            <view class="gate-btn" @click="goReviewSubordinateCards">
+              <text class="gate-btn__text">去审核下级任务卡片</text>
+            </view>
+          </view>
+        </view>
+
+        <!-- ★ 门禁「结论未出」（loading）时**不再把表单藏起来**。
+             藏起来的后果是首屏空一块白：切 tab 过来先看到白，等探针回来才长出表格 ——
+             这正是"切 tab 闪白屏、再点一下才好"的来源（第二下落在 onShow 节流窗口内，
+             页面不再重置，已渲染的内容自然就留住了）。
+             改成「照常渲染 + 按住写操作」，与 error 态同一策略：能看、能读本机草稿、能滚，
+             但保存/提交在门禁确认前一律被 gateLocked 挡住，业务上仍然"没确认就不能填"。
+             只有真正轮不到填写（locked）才整块收掉，那时下方锁定卡会说清原因。 -->
+        <view v-else class="gate-body">
+          <view v-if="gateState === 'error'" class="gate-banner" @click="loadPendingFormTasks">
+            <app-icon name="info" :size="32" color="#a86a1f" />
+            <text class="gate-banner__text">未能确认填写条件，暂不可提交。点击重试。</text>
+          </view>
+
+          <!-- ★ 首屏骨架：本页首次被创建时（冷启动后第一次点这个 tab），要和首帧一起
+               解析 app-safety-role-form / app-safety-form-table 两个大组件，同步渲染会把首帧拖成
+               一片空白 —— 这就是"第一次打开软件切过来白闪一下"的来源（之后页面常驻，不再复现）。
+               先铺一层和真实版式同构的灰块，表格推到下一帧再挂：用户看到的是"在加载"，
+               不再是从纯白跳到内容。★ 只在首次生效（onMounted 只跑一次，tab 页常驻）。 -->
+          <view v-if="!formReady" class="form-skeleton">
+            <view class="form-skeleton__bar form-skeleton__bar--title"></view>
+            <view class="form-skeleton__card">
+              <view v-for="n in SKELETON_ROWS" :key="n" class="form-skeleton__bar form-skeleton__bar--row"></view>
+            </view>
+          </view>
+
+          <!-- 周巡表 / 月调度表：默认收起，由概览卡的按钮弹出卡片；日检表仍直接铺开 -->
+          <template v-else-if="formCollapsed">
+            <view v-if="formCardOpen" class="sheet">
+              <view class="sheet__mask" @click="closeFormCard"></view>
+              <view class="sheet__panel" @click.stop>
+                <view class="sheet__head">
+                  <text class="sheet__title">{{ roleFormName }}</text>
+                  <view class="sheet__close" @click="closeFormCard">
+                    <app-icon name="closeempty" :size="40" color="#9aa3b1" />
+                  </view>
+                </view>
+                <scroll-view class="sheet__body" direction="vertical">
+                  <app-safety-role-form
+                    :role-key="accountRoleKey"
+                    :task-id="formTaskId"
+                    :identity-shown="true"
+                    :gate-locked="formGateLocked"
+                    :gate-locked-reason="formGateLockedReason"
+                  />
+                </scroll-view>
+              </view>
+            </view>
+          </template>
+
+          <!-- form-host 只负责底部留白：独立角色页靠外层 .safety-role-page 的
+               padding-bottom 撑开，本页没有那个外层，不补的话最后一行说明会贴着 tabBar。 -->
+          <view v-else class="form-host">
+            <app-safety-role-form
+              :role-key="accountRoleKey"
+              :task-id="formTaskId"
+              :identity-shown="true"
+              :gate-locked="formGateLocked"
+              :gate-locked-reason="formGateLockedReason"
+            />
+          </view>
+        </view>
+      </template>
+
+      <template v-else>
+        <view class="section-head">
+          <text class="section-head__title">安全检查管理处</text>
+        </view>
+
+        <!-- 身份权限卡：在角色入口之前，先把「我是什么身份、什么等级、能做什么」讲清楚。
+             为什么放在最上面：用户点进角色界面才发现没有操作按钮，是本页最典型的体验问题。
+             这里按 permission.state 渲染五种状态（见 utils/safety-role.js 的枚举说明）。 -->
+        <view class="perm-card" :class="'perm-card--' + permission.state">
+          <view class="perm-card__head">
+            <text class="perm-card__title">{{ identityTitle }}</text>
+            <text class="perm-card__badge" :class="'perm-card__badge--' + permission.state">{{ identityBadge }}</text>
+          </view>
+
+          <!-- 三级权限阶梯：高亮当前账号所在层级，让「我在哪一层」一眼可见。
+               管理员 / 未分配账号不占层级，故三层全部置灰（不 highlight 比乱猜一个层级诚实）。 -->
+          <view class="ladder">
+            <view
+              v-for="(item, idx) in levelLadder"
+              :key="item.level"
+              class="ladder__item"
+              :class="{ 'ladder__item--gap': idx > 0, 'ladder__item--active': item.active }"
+            >
+              <text class="ladder__name" :class="item.active ? 'ladder__name--active' : ''">{{ item.name }}</text>
+            </view>
+          </view>
+
+          <!-- 后端下发的原始角色：只在「识别不到身份」时露出。
+               这是排查用的关键信息 —— 能让用户/实施人员区分「后端没配角色」与「配了但名字对不上」，
+               两种情况的修复动作完全不同。识别正常时收起，避免干扰。 -->
+          <view v-if="showRawRoles" class="perm-card__raw">
+            <text class="perm-card__raw-label">后端下发的角色（{{ permission.rawRoles.length }}）</text>
+            <view class="perm-card__raw-chips">
+              <text
+                v-for="(item, idx) in permission.rawRoles"
+                :key="idx"
+                class="perm-card__raw-chip"
+              >{{ item }}</text>
+            </view>
+          </view>
+        </view>
+
+        <!-- 角色入口：assigned → 已改为直达填表页，本分支恒为管理员；
+               admin → 全部四个；其余 → 不渲染 -->
+        <view v-if="entries.length" class="role-list">
+          <view
+            v-for="(role, idx) in entries"
+            :key="role.key"
+            class="role-entry"
+            :class="idx > 0 ? 'role-entry--gap' : ''"
+            @click="openRole(role)"
+          >
+            <view class="role-entry__icon" :style="'background-color:' + role.color">
+              <app-icon :name="role.icon" :size="48" color="#ffffff" />
+            </view>
+            <view class="role-entry__main">
+              <view class="role-entry__title-row">
+                <text class="role-entry__name">{{ role.name }}</text>
+                <text class="role-entry__level">{{ role.levelName }}</text>
+                <text v-if="role.isSelf" class="role-entry__self">当前身份</text>
+              </view>
+              <text class="role-entry__duty">{{ role.duty }}</text>
+            </view>
+            <app-icon name="right" :size="36" color="#9aa3b1" />
+          </view>
+        </view>
+
+        <view v-else class="empty-box">
+          <view class="empty-box__icon">
+            <app-icon :name="emptyIcon" :size="60" color="#9aa3b1" />
+          </view>
+          <text class="empty-box__title">{{ emptyTitle }}</text>
+        </view>
+
+        <view v-if="subordinates.length" class="subordinate-box">
+          <text class="subordinate-box__title">链条下级</text>
+          <view class="subordinate-list">
+            <text
+              v-for="item in subordinates"
+              :key="item.key"
+              class="subordinate-chip"
+            >{{ item.name }}</text>
+          </view>
+        </view>
+      </template>
+
+      <!-- 日检表的记录入口由页头菜单提供，其余身份沿用页尾分组。 -->
+      <view v-if="!legacyEntryLayout && showSubordinateReviewEntry" class="entry-group">
+        <text class="entry-group__head">下级提交</text>
+        <view class="entry-group__body">
+          <view class="record-entry" @click="goSubordinateReview">
+            <view class="record-entry__icon">
+              <app-icon name="calendar" :size="40" color="#1d6df2" />
+            </view>
+            <view class="record-entry__main">
+              <text class="record-entry__title">{{ reviewEntryTitle }}</text>
+            </view>
+            <app-icon name="right" :size="32" color="#9aa3b1" />
+          </view>
+        </view>
+      </view>
+
+      <view v-if="!legacyEntryLayout && showMyRecordEntry" class="entry-group">
+        <text class="entry-group__head">我的记录</text>
+        <view class="entry-group__body">
+          <view v-if="showMyRecordEntry" class="record-entry" @click="goMyRecords">
+            <view class="record-entry__icon">
+              <app-icon name="folder-add" :size="40" color="#1d6df2" />
+            </view>
+            <view class="record-entry__main">
+              <text class="record-entry__title">我的记录</text>
+              <text class="record-entry__sub">存在服务端，含提交与审核状态</text>
+            </view>
+            <app-icon name="right" :size="32" color="#9aa3b1" />
+          </view>
+        </view>
+      </view>
+
+      <!-- 页面收口：一句确定的事实（身份 · 表 · 刷新粒度），不塞业务断言 -->
+      <view v-if="!legacyEntryLayout && pageMeta" class="page-meta">
+        <text class="page-meta__text">{{ pageMeta }}</text>
+      </view>
+
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch, onMounted } from 'vue'
+  import { useUserStore } from '@/store'
+  import {
+    SAFETY_PERMISSION_LEVELS,
+    SAFETY_PERMISSION_STATE,
+    getVisibleSafetyRoleEntries
+  } from '@/utils/safety-role'
+  import { fetchTaskPage } from '@/utils/task-list'
+  import { getFormByRoleKey } from '@/utils/safety-forms'
+  import {
+    PENDING_FORM_TASK_KEY,
+    LINKAGE_GATE,
+    buildFillPageUrl,
+    getLinkageTaskId,
+    requiresSupervisorGate,
+    resolveSupervisorFormGate
+  } from '@/utils/task-form-linkage'
+  // 日检表「检查记录」的刷新广播（见 scheduleRefresh：从安全检查发布页 / 任务详情返回后必刷）
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
+  // 本周期这张表的服务端状态：概览卡与门禁共用同一个探针（见 loadMyFormStatus）
+  import { getMyInspectionForm } from '@/api/inspectionForm'
+  // 状态探针必须按**本周期**取：不带时间窗时后端按默认排序回一条，可能是上一周/上一天的记录，
+  // 于是"本周还没填"被误判成"已提交"（周巡表改为提交即确认后，'2' 的记录会明显变多，这个坑更明显）
+  import { periodRange, periodRangeText } from '@/utils/safety-form-period'
+  // 概览卡上的状态词与色号：三张表"提交即确认"的口径已在工具里统一过，页面不再自己写 if
+  import { getFormStatusMetaOf, formatDateTime } from '@/utils/inspection-constant'
+  // 跳「我发起的 · 待审核」的目标键与页面路径（唯一来源，见 utils/task-stats.js）
+  import { WORK_PAGE_URL, WORK_TAB_TARGET_KEY, WORK_TASK_TAB } from '@/utils/task-stats'
+
+  /** 角色检查表页（按 query 传角色 key，替代迁移前的 4 个独立路由） */
+  const ROLE_FORM_PAGE_URL = '/pages/safetyInspection/roleForm/index'
+
+  /** 任务状态：已审核通过（与 utils/task-list.js#TASK_STATUS_MAP 的 '2' 同口径） */
+  const APPROVED_ISSUE_STATUS = '2'
+
+  /** 待填清单最多列几条 —— 本块是"提醒"不是"清单页"，超出部分引导用户去任务中心 */
+  const PENDING_MAX = 3
+
+  /** 命中项若不在第一页会误判成"未解锁"（表现为"我明明审过了，页面还说没轮到"）。 */
+  const GATE_PROBE_SIZE = 50
+
+  /**
+   * onShow 刷新的最小间隔（ms）。
+   * ★ 切 tab 会反复触发 onShow，而本页 onShow 要打门禁探针 + 检查记录（最多 7 个接口）。
+   *   窗口内的重复刷新改变不了任何结论，却会让列表反复重建 —— 这是"切 tab 一卡一卡"的直接来源。
+   *   3s 足够覆盖来回切 tab 的抖动；真正需要立刻看到变化的场景（提交后返回）走的是
+   *   onShow 之后的第二次进入，或页面内的显式刷新入口（重试 / 下拉 / 提交回调）。
+   */
+  const SHOW_REFRESH_MIN_INTERVAL = 3000
+
+  /** 首屏骨架的行数（v-for 遍历数组而不是数字：数字 v-for 在 uvue 里支持度不稳） */
+  const SKELETON_ROWS = [1, 2, 3, 4, 5, 6]
+
+  /** 待我提交检查表的任务（已审核通过 + 与当前身份岗位表一致；两个来源合并后） */
+  const pendingFormTasks = ref([])
+  /** 序列门禁结论（utils/task-form-linkage.js#resolveSupervisorFormGate 的返回值）。 */
+  const supervisorGate = ref(null)
+  const gateProbeState = ref('idle')
+  /** 周巡表 / 月调度表卡片是否展开（默认收起，见模板） */
+  const formCardOpen = ref(false)
+  /** 本周期这张表的状态码（'' = 确实还没交；null 语义用 formStatusState 表达，不混用） */
+  const myFormStatus = ref('')
+  /** 本周期记录的服务端主键 —— 「查看已提交」要用它跳详情页，不能靠组件自己再查一遍 */
+  const myFormId = ref('')
+  /** 本周期记录的提交时间（原样存，展示时格式化） */
+  const myFormTime = ref('')
+  /** 本周期记录条数 —— 月调度表一个月可交多张，靠它算「本月 N 张」；null = 没取到 */
+  const myFormCount = ref(null)
+  /** 状态探针的取数态：idle / loading / ok / error —— error 时不拿"待填写"冒充 */
+  const formStatusState = ref('idle')
+  /**
+   * 是否已经拿到过一次门禁结论。
+   * ★ 只有「首次」探测才允许把 gateProbeState 打回 loading —— 模板对 locked 之前是
+   *   `v-else`，一旦打回 loading 就会把整张 app-safety-role-form
+   *   （含 863 行的检查记录表）**卸载**，结论回来后再整套重建。切一次 tab 重建一次，
+   *   既慢，也会让用户正在填、尚未落草稿的内容凭空消失。
+   */
+  const gateProbed = ref(false)
+  /**
+   * 表格是否已可挂载（首帧只铺骨架，下一帧再挂表单）。
+   * ★ 本页是 tabBar 页，冷启动时**不会**被创建，用户第一次点「安全管理」才创建：
+   *   那一刻既要建 webview，又要解析 app-safety-role-form + app-safety-form-table 两个大组件，
+   *   同步渲染会把首帧拖成空白 —— 就是"第一次打开软件切过来白闪一下"。
+   *   分帧后首帧只画骨架，用户看到"在加载"而不是"白了一下"。
+   */
+  const formReady = ref(false)
+
+  /** 上一次 onShow 刷新的时间戳（0 = 还没刷过），供 SHOW_REFRESH_MIN_INTERVAL 节流 */
+  let lastShowRefreshAt = 0
+  /** 节流窗口内被压下的那次刷新（窗口结束时补执行，见 scheduleRefresh） */
+  let pendingRefreshTimer = null
+
+  /** 当前账号的 roles（登录时由 getInfo 写入 store；未登录/未就绪时为空数组）。 */
+  const currentRoles = computed(() => {
+    try {
+      return useUserStore().roles || []
+    } catch (e) {
+      return []
+    }
+  })
+
+  /** 账号唯一身份 key（由 store 按 roles 现算，见 store/modules/user.js）。 */
+  const accountRoleKey = computed(() => {
+    try {
+      return useUserStore().accountRoleKey || ''
+    } catch (e) {
+      return ''
+    }
+  })
+
+  /** 权限状态 + 应当展示的角色入口，全部由 utils/safety-role.js 的单一来源推出来 */
+  const permission = computed(() => getVisibleSafetyRoleEntries(currentRoles.value))
+
+  /** 是否「直达填表界面」—— 本页两条渲染分支的总开关。 */
+  const isAssigned = computed(
+    () =>
+      permission.value.state === SAFETY_PERMISSION_STATE.ASSIGNED &&
+      !!permission.value.accountKey
+  )
+
+  /** 可见的角色入口（assigned → 已改走填表分支，恒为空；admin → 全部；其余 → 空数组） */
+  const entries = computed(() => permission.value.entries)
+
+  /** 当前账号可下发的下级角色（无下发权 -> 空数组） */
+  const subordinates = computed(() => permission.value.subordinates)
+
+  /**
+   * 本身份是否需要序列门禁。
+   * ★ 2026-11-11 业务决定：全部身份取消该门禁，故这里恒为 false
+   *   （判据仍在 utils/task-form-linkage.js#SUPERVISOR_GATED_ROLES，留作可恢复的开关）。
+   */
+  const gateRequired = computed(() => requiresSupervisorGate(accountRoleKey.value))
+
+  /** 界面上真正消费的门禁态 —— 把"不适用"压缩成一个值，模板只判这一个。 */
+  const gateState = computed(() => (gateRequired.value ? gateProbeState.value : 'idle'))
+
+  /** 我（当前身份）的岗位表定义；无表返回 null */
+  const gateForm = computed(() => getFormByRoleKey(accountRoleKey.value))
+
+  /**
+   * 本表是否以「一行按钮 + 弹出卡片」的形式呈现。
+   * 周巡表 / 月调度表默认收起，避免一进页就被整张表淹没；日检表仍直接铺开。
+   */
+  const formCollapsed = computed(() => {
+    const form = gateForm.value
+    return !!form && (form.key === 'weekly' || form.key === 'monthly')
+  })
+
+  /** 日检表直接铺开，历史记录统一从页头菜单进入。 */
+  const legacyEntryLayout = computed(() => isAssigned.value && !formCollapsed.value)
+
+  /** 弹出卡片上的表名（来自 schema，不写死中文） */
+  const roleFormName = computed(() => {
+    const form = gateForm.value
+    return form ? form.name : '检查表'
+  })
+
+  /** 未解锁时的原因（优先用门禁给的具体文案，缺省才用兜底句） */
+  // ★ 2026-11-11：门禁已全局关闭，本兜底句不会再出现在用户面前；
+  //   文案改成中性描述，避免以后有人只看字符串就以为"仍然要求先审核下级卡片"。
+  const lockReason = computed(
+    () =>
+      (supervisorGate.value && supervisorGate.value.reason) ||
+      '当前不满足填写条件，请稍后重试或联系管理员。'
+  )
+
+  /**
+   * 表单是否「按住写操作」（不是隐藏）。
+   * loading 与 error 都算：门禁结论未出 / 取数失败时都不能提交，但**页面要照常渲染** ——
+   * 隐藏表单会让首屏空一块白（切 tab 时表现为闪白屏），也会把用户正在填的本机草稿藏起来。
+   */
+  const formGateLocked = computed(
+    () => gateState.value === 'loading' || gateState.value === 'error'
+  )
+
+  /** 按住写操作的原因：loading 与 error 说的不是一件事，不能共用锁卡那句文案。 */
+  const formGateLockedReason = computed(() =>
+    gateState.value === 'loading'
+      ? '正在确认本次填写条件，确认前暂不可提交。'
+      : lockReason.value
+  )
+
+  /** 锁定卡标题：表名取自岗位表定义，不在这里写死"日检表" */
+  const lockCardTitle = computed(() => {
+    const form = gateForm.value
+    return '暂不可填写' + (form ? form.name : '本表')
+  })
+
+  /**
+   * 本周期概览卡的全部展示数据（模板只消费这个对象，不再各自拼文案）。
+   *
+   * 状态优先级：门禁态 > 表单状态 > 默认「待填写」。
+   * 为什么门禁排前面：门禁是"能不能填"的前提，表已提交但门禁未过时，
+   * 说"已提交"会让用户以为没事了，实际下次周期仍被卡住。
+   */
+  const periodCard = computed(() => {
+    const form = gateForm.value
+    if (!form) return null
+    // 日检表直接显示日期与表单，周巡、月调度表通过概览卡进入。
+    if (legacyEntryLayout.value) return null
+
+    const rangeText = periodRangeText(form.key)
+    const state = gateState.value
+    let statusText = '检查中'
+    let statusTone = 'muted'
+    let hint = '正在确认本周期是否可以填写'
+    let ctaText = ''
+    let ctaAction = ''
+    let ghostCta = false
+    let blocked = false
+
+    if (state === 'locked') {
+      blocked = true
+      statusText = '暂不可填写'
+      statusTone = 'warn'
+      // 具体原因由下方锁定卡给，这里只说结论 —— 两处都写全因会撑高首屏且重复
+      hint = '暂时还轮不到本表，下方有具体原因和下一步'
+    } else if (state === 'error') {
+      blocked = true
+      statusText = '状态未知'
+      statusTone = 'warn'
+      hint = '填写条件未确认，先重新检查再填写'
+      ctaText = '重新检查'
+      ctaAction = 'retry'
+    } else if (
+      state !== 'loading' &&
+      (formStatusState.value === 'ok' || formStatusState.value === 'error')
+    ) {
+      if (form.key === 'monthly') {
+        // ★ 月调度表：一个月可以开多次调度会 → 可以交多张。
+        //   所以这里**不能**说「本期已提交」，也不能因为它已提交就不给入口，
+        //   只报「本月已交几张」，按钮永远是「新建」。
+        const count = myFormCount.value
+        if (count === null) {
+          statusText = '张数未知'
+          statusTone = 'muted'
+          hint = '未能读取本月已交张数，仍可新建一份'
+        } else if (count > 0) {
+          statusText = '本月 ' + count + ' 张'
+          statusTone = 'info'
+          hint = '本月可继续新建，每次调度会议单独一份'
+        } else {
+          statusText = '本月未提交'
+          statusTone = 'warn'
+          hint = '填完提交即生效，无需再找上级签字'
+        }
+        ctaText = '新建调度会议纪要'
+        ctaAction = 'sheet'
+      } else if (formStatusState.value === 'error') {
+        // ★ 取数失败 ≠ 没交过：不显示"待填写"，否则用户会重复填一张已提交的表
+        statusText = '状态未知'
+        statusTone = 'warn'
+        hint = '未能读取本周期填写状态，点进去可查看明细'
+        if (formCollapsed.value) {
+          ctaText = '打开' + form.name
+          ctaAction = 'sheet'
+        }
+      } else if (myFormStatus.value) {
+        const meta = getFormStatusMetaOf(form.key, myFormStatus.value)
+        statusText = meta.name
+        statusTone = meta.tone
+        if (meta.editable) {
+          // 草稿 / 已驳回：还能改，按钮要说"继续填"而不是"查看已提交"
+          hint = '草稿尚未提交，提交后才算完成本周期'
+          if (formCollapsed.value) {
+            ctaText = '继续填写' + form.name
+            ctaAction = 'sheet'
+          }
+        } else {
+          // 已提交：带上提交时间，让这张卡自己就是"回执"，而不只是一句状态词
+          const submittedAt = formatDateTime(myFormTime.value)
+          hint = submittedAt
+            ? '已于 ' + submittedAt + ' 提交，无需重复填写'
+            : '本周期已提交，无需重复填写'
+          if (formCollapsed.value) {
+            ctaText = '查看已提交的' + form.name
+            // ★ 走只读详情页，不打开那张可编辑表单：表单的只读化依赖
+            //   hydrate（会因 taskId 绑定跳过、/detail 失败只 warn 而静默空白），
+            //   详情页有完整的加载/错误态和流转痕迹，才是"看已提交件"该待的地方。
+            ctaAction = 'detail'
+            ghostCta = true
+          }
+        }
+      } else {
+        statusText = '待填写'
+        statusTone = 'warn'
+        hint = '填完提交即生效，无需再找上级签字'
+        if (formCollapsed.value) {
+          ctaText = '去填写' + form.name
+          ctaAction = 'sheet'
+        }
+      }
+    }
+
+    return {
+      rangeText,
+      title: form.name,
+      statusText,
+      statusTone,
+      hint,
+      ctaText,
+      ctaAction,
+      ghostCta,
+      blocked
+    }
+  })
+
+  /** 页尾一句收口 —— 只用确定的事实（身份 / 表 / 刷新粒度），不写业务断言 */
+  const pageMeta = computed(() => {
+    if (!isAssigned.value) return ''
+    const form = gateForm.value
+    if (!form) return ''
+    const matched = permission.value.matchedRoles
+    const role = matched.length ? matched[0].name : ''
+    // 月调度表按「月」归属但一个月可交多张，别写成"按自然月刷新"（会被读成一个月一张）
+    const cycleMap = {
+      daily: '按自然日刷新',
+      weekly: '按自然周刷新',
+      monthly: '按月归属，可多份'
+    }
+    const cycle = cycleMap[form.key] || ''
+    return [role, form.name, cycle].filter(Boolean).join(' · ')
+  })
+
+  /**
+   * 是否显示「下级表单」入口：
+   * · 链上有下级的身份（安全员 / 安全总监 / 第一责任人）—— 判据直接用 subordinates，
+   *   不再写死角色名：2026-11-17 网格员上线后，安全员第一次需要这个入口，
+   *   而写死的白名单里没有他，会让"网格员交上来的表在哪看"变成无解。
+   * · 管理员（isAdmin）也放出来 —— 他能看全部，入口却消失会让人以为"没这功能"
+   */
+  const showSubordinateReviewEntry = computed(() => {
+    if (permission.value.isAdmin === true) return true
+    return subordinates.value.length > 0
+  })
+
+  /** 入口标题：安全总监只看日检表；第一责任人 / 管理员看链上所有人的多张表 */
+  const reviewEntryTitle = computed(() => {
+    if (permission.value.isAdmin === true) return '下级检查表'
+    // 安全员只该看到网格员的日检表，标题直接点名"网格员"，比笼统的"下级"更能说明内容
+    if (accountRoleKey.value === 'safety_officer') return '网格员日检表'
+    return accountRoleKey.value === 'first_responsible' ? '下级检查表' : '下级日检表'
+  })
+
+  /** 三级权限阶梯，高亮当前账号所在层级 */
+  const levelLadder = computed(() => {
+    const active = permission.value.level
+    return SAFETY_PERMISSION_LEVELS.map(item => ({
+      level: item.level,
+      name: item.name,
+      active: item.level === active
+    }))
+  })
+
+  const formTaskId = computed(() => {
+    const gate = supervisorGate.value
+    if (gate && gate.unlocked === true && gate.taskId) return String(gate.taskId)
+    const list = pendingFormTasks.value || []
+    const first = list.find(item => item && item.__source !== 'supervisor')
+    return first ? getLinkageTaskId(first) : ''
+  })
+
+  /** 是否处于「识别不到身份」的状态（需要露出后端原始角色供排查） */
+  const showRawRoles = computed(() => {
+    const state = permission.value.state
+    const needInspect =
+      state === SAFETY_PERMISSION_STATE.UNRECOGNIZED ||
+      state === SAFETY_PERMISSION_STATE.UNASSIGNED
+    return needInspect && permission.value.rawRoles.length > 0
+  })
+
+  /**
+   * 是否显示页首「我的记录」入口。
+   * ★ 除未登录外一律显示：该页按身份分两条通道（三张表负责人 → 本身份的表单；
+   *   其余身份 → 已完成任务记录），身份未识别/未分配时也有可查的内容，
+   *   入口消失只会让用户以为"记录丢了"。
+   */
+  const showMyRecordEntry = computed(
+    () => permission.value.state !== SAFETY_PERMISSION_STATE.ANONYMOUS
+  )
+
+  /** 身份卡标题 */
+  const identityTitle = computed(() => {
+    const state = permission.value.state
+    const matched = permission.value.matchedRoles
+    if (state === SAFETY_PERMISSION_STATE.ASSIGNED) {
+      // 单账号单身份：matchedRoles 已按账号唯一身份收窄，恒为 1 项
+      return matched.length ? matched[0].name : '安全检查角色'
+    }
+    if (state === SAFETY_PERMISSION_STATE.ADMIN) return '管理员'
+    if (state === SAFETY_PERMISSION_STATE.UNRECOGNIZED) return '未识别到安全检查身份'
+    if (state === SAFETY_PERMISSION_STATE.UNASSIGNED) return '账号未分配安全检查角色'
+    return '未获取到登录信息'
+  })
+
+  /** 身份卡右上角徽章：assigned 显示层级名，其余显示状态标签 */
+  const identityBadge = computed(() => {
+    const state = permission.value.state
+    const levelInfo = permission.value.levelInfo
+    if (state === SAFETY_PERMISSION_STATE.ASSIGNED) {
+      return levelInfo ? levelInfo.name : '已分配'
+    }
+    if (state === SAFETY_PERMISSION_STATE.ADMIN) return '管理员视角'
+    if (state === SAFETY_PERMISSION_STATE.ANONYMOUS) return '未登录'
+    return '未分配'
+  })
+
+  const emptyIcon = computed(() =>
+    permission.value.state === SAFETY_PERMISSION_STATE.ANONYMOUS ? 'person' : 'locked'
+  )
+
+  const emptyTitle = computed(() =>
+    permission.value.state === SAFETY_PERMISSION_STATE.ANONYMOUS
+      ? '请先登录'
+      : '暂无可进入的角色界面'
+  )
+
+  /** 账号唯一身份变了 → 门禁结论**立即作废**并重算。 */
+  watch(accountRoleKey, (value, oldValue) => {
+    if (value === oldValue) return
+    gateProbeState.value = 'idle'
+    // 换了身份 = 换了一张表：上一轮的门禁结论作废，新表要重新走一次「首次探测」
+    gateProbed.value = false
+    supervisorGate.value = null
+    pendingFormTasks.value = []
+    formCardOpen.value = false
+    // 换了身份 = 换了一张表，上一个身份的状态必须作废，
+    // 否则概览卡会拿"A 的已提交"去描述"B 的表"
+    myFormStatus.value = ''
+    myFormId.value = ''
+    myFormTime.value = ''
+    myFormCount.value = null
+    formStatusState.value = 'idle'
+    loadPendingFormTasks()
+  })
+
+  // 首帧先画骨架（见 formReady），下一帧再挂表单。
+  // 老实现用 $nextTick + requestAnimationFrame；uni-app x 里没有 rAF
+  // （老代码自己就有 setTimeout 兜底分支），这里直接用兜底那条路径。
+  onMounted(() => {
+    setTimeout(() => {
+      formReady.value = true
+    }, 16)
+  })
+
+  // 本机上下文（推送/扫码带过来的待填任务）不产生请求，且有过期风险，必须每次都消费
+  onShow(() => {
+    consumePendingFormContext()
+    scheduleRefresh()
+  })
+
+  onHide(() => {
+    clearPendingRefresh()
+  })
+
+  onUnload(() => {
+    clearPendingRefresh()
+  })
+
+  /**
+   * 节流刷新（尾部补一次）。
+   * ★ 切 tab 会频繁触发 onShow：窗口内的重复刷新结论不变，却要把整表重新取一遍再合并，
+   *   所以要节流；但**不能直接把窗口内的触发丢掉** —— 「审核完 3 秒内切回来」
+   *   正是最需要看到新结论的时刻，丢掉就会看到旧的"暂不可填写"。
+   *   窗口内的触发合并成一次，窗口结束时补执行。
+   */
+  function scheduleRefresh() {
+    const now = Date.now()
+    const elapsed = now - lastShowRefreshAt
+    if (elapsed >= SHOW_REFRESH_MIN_INTERVAL) {
+      clearPendingRefresh()
+      lastShowRefreshAt = now
+      loadPendingFormTasks()
+      notifyCheckRowsRefresh()
+      return
+    }
+    if (pendingRefreshTimer) return
+    pendingRefreshTimer = setTimeout(() => {
+      pendingRefreshTimer = null
+      lastShowRefreshAt = Date.now()
+      loadPendingFormTasks()
+      notifyCheckRowsRefresh()
+    }, SHOW_REFRESH_MIN_INTERVAL - elapsed)
+  }
+
+  function clearPendingRefresh() {
+    if (pendingRefreshTimer) {
+      clearTimeout(pendingRefreshTimer)
+      pendingRefreshTimer = null
+    }
+  }
+
+  /**
+   * 概览卡主按钮。
+   * · 门禁未得结论 → 重试探测（不要放用户进一个不能提交的表）
+   * · 收起态 → 弹出表格卡片；铺开态（日检表）本就没有按钮，兜底不做动作
+   */
+  function onPeriodCta() {
+    const card = periodCard.value
+    if (!card) return
+    const action = card.ctaAction
+    if (action === 'retry') {
+      loadPendingFormTasks()
+      return
+    }
+    if (action === 'detail') {
+      goMyFormDetail()
+      return
+    }
+    if (action === 'sheet') {
+      openFormCard()
+    }
+  }
+
+  /**
+   * 打开「本周期已提交的那张表」的只读详情。
+   * ★ 不用 sheet：那是可编辑表单，它的只读化依赖 hydrate 二次取数，
+   *   任何一步静默失败就变成"一片空白但写着已提交"。详情页有加载态、错误态、流转痕迹。
+   * 兜底：拿不到 formId 时退回 sheet，至少能看见当前状态而不是点了没反应。
+   */
+  function goMyFormDetail() {
+    const formId = myFormId.value
+    if (!formId) {
+      openFormCard()
+      return
+    }
+    uni.navigateTo({
+      url: '/pages/safety/formDetail/index?formId=' + encodeURIComponent(formId),
+      fail: () => {
+        uni.showToast({ title: '打开详情失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  /** 打开周巡表 / 月调度表卡片 */
+  function openFormCard() {
+    formCardOpen.value = true
+  }
+
+  /** 关闭卡片（回到收起态，表格内容仍在本机草稿里） */
+  function closeFormCard() {
+    formCardOpen.value = false
+    // 卡片里可能刚提交过 → 概览卡的状态 / 张数要跟着变。
+    // sheet 是页内组件，提交不会触发 onShow，只能在这里补一次「只刷状态」的取数
+    // （不走 loadPendingFormTasks，避免把门禁态打回 loading 让卡片闪一下）。
+    const roleKey = accountRoleKey.value
+    const form = roleKey ? getFormByRoleKey(roleKey) : null
+    if (!form) return
+    formStatusState.value = 'loading'
+    loadMyFormStatus(roleKey, form)
+  }
+
+  /**
+   * 打开角色入口。
+   * ★ 老实现是 `uni.navigateTo({ url: role.page })`，跳到已删除的 safetyInspection 路由。
+   *   改为在页内用底部卡片打开该角色的表单，见文件头的「一处行为调整」。
+   */
+  function openRole(role) {
+    if (!role || !role.key) {
+      uni.showToast({ title: '该角色入口不可用', icon: 'none' })
+      return
+    }
+    // 与迁移前一致：每个角色进自己的页面填表（pages/safetyInspection/<role>/index），
+    // 这里合并成一页、用 query 传角色，避免再抄 4 份相同骨架
+    uni.navigateTo({
+      url: ROLE_FORM_PAGE_URL + '?role=' + role.key,
+      fail: () => {
+        uni.showToast({ title: '打开检查表失败，请稍后重试', icon: 'none' })
+      }
+    })
+  }
+
+  function openRecordMenu() {
+    const labels = []
+    const actions = []
+    if (showMyRecordEntry.value) {
+      labels.push('我的记录（含提交与审核状态）')
+      actions.push(goMyRecords)
+    }
+    if (showSubordinateReviewEntry.value) {
+      labels.push(reviewEntryTitle.value)
+      actions.push(goSubordinateReview)
+    }
+    if (!labels.length) return
+    uni.showActionSheet({
+      itemList: labels,
+      success: (res) => {
+        const action = actions[res.tapIndex]
+        if (action) action()
+      }
+    })
+  }
+
+  /** 检查表记录读出口，使用二级页面。 */
+  function goMyRecords() {
+    uni.navigateTo({ url: '/pages/safety/my/index' })
+  }
+
+  /**
+   * 跳到「下级交上来的表」。
+   * ★ 不再拼 ?formKey=：页内 tab 由「我的角色 + 链上所有下级提交哪张表」推出来，
+   *   第一责任人进去默认落在日检表（近 7 天），周巡表按月份收纳在同一页。
+   */
+  function goSubordinateReview() {
+    uni.navigateTo({
+      url: '/pages/safety/dailyReview/index',
+      fail: () => {
+        uni.showToast({ title: '打开下级表单失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  /* ---------------- 待填检查表（联动 · 阶段 C） ---------------- */
+
+  /** 消费「带任务进入本 tab」的上下文桥（一次性载荷）。 */
+  function consumePendingFormContext() {
+    let raw = null
+    try {
+      raw = uni.getStorageSync(PENDING_FORM_TASK_KEY)
+      if (!raw) return
+      uni.removeStorageSync(PENDING_FORM_TASK_KEY)
+    } catch (e) {
+      return
+    }
+    const taskId = typeof raw === 'object' && raw ? raw.taskId : raw
+    const url = buildFillPageUrl(taskId)
+    if (!url) return
+    uni.navigateTo({
+      url,
+      fail: () => {
+        uni.showToast({ title: '打开填写页失败，请重试', icon: 'none' })
+      }
+    })
+  }
+
+  /**
+   * 门禁/待填结论的请求序号（审计 P1-6）：
+   * onShow 节流补刷、错误条重试、身份变更 watch 可能在 1~3 秒内各发一轮，
+   * 先发后到的响应会把 unlocked 打回 locked、把 pendingFormTasks 覆盖成旧列表。
+   * 每轮开始 ++，所有写状态前比对，只让最后一轮的结论生效。
+   */
+  let gateLoadSeq = 0
+
+  function loadPendingFormTasks() {
+    const seq = ++gateLoadSeq
+    const roleKey = accountRoleKey.value
+    const myForm = roleKey ? getFormByRoleKey(roleKey) : null
+
+    if (!roleKey || !myForm) {
+      pendingFormTasks.value = []
+      supervisorGate.value = null
+      gateProbeState.value = 'idle'
+      myFormStatus.value = ''
+      myFormId.value = ''
+      myFormTime.value = ''
+      myFormCount.value = null
+      formStatusState.value = 'idle'
+      // 身份没了 → 上一轮的门禁结论作废，换回身份时要重新走一次 loading
+      gateProbed.value = false
+      return Promise.resolve()
+    }
+
+    const needGate = requiresSupervisorGate(roleKey)
+    // ★ 只有首次探测才回到 loading。已有结论时保持现值静默刷新 —— 打回 loading 会让模板
+    //   把整张表单卸载重建（见 gateProbed 的说明），这是切 tab 卡顿的主因。
+    if (needGate && !gateProbed.value) gateProbeState.value = 'loading'
+
+    // 概览卡的状态词同理：已取到过的结果先留着，刷新回来再覆盖，避免切一次 tab 闪一次"检查中"
+    if (formStatusState.value !== 'ok') formStatusState.value = 'loading'
+
+    // ① 本周期这张表的状态 与 ② 待我处理·已完成 —— 两者互不依赖，并发取数，
+    //    把概览卡的"检查中"从两轮往返压到一轮（弱网下差别可感知）
+    const statusTask = loadMyFormStatus(roleKey, myForm)
+    const recordTask = fetchTaskPage({ relation: 'assignee', status: 'completed' })
+      .then(res => ({ list: res.list }))
+      .catch(error => {
+        console.warn('[work] 待填检查表 · 待我处理路取数失败(已忽略):', error)
+        return { list: [] }
+      })
+
+    return Promise.all([statusTask, recordTask])
+      .then(results => {
+        // 本轮已被更新的请求取代 → 丢弃，不写任何状态
+        if (seq !== gateLoadSeq) return
+        const recordResult = results[1]
+        const mine = recordResult.list.filter(item => {
+          if (String(item.issueStatus) !== APPROVED_ISSUE_STATUS) return false
+          if (!item.formKey) return false
+          return item.formKey === myForm.key
+        })
+
+        if (!needGate) {
+          supervisorGate.value = null
+          gateProbeState.value = 'idle'
+          pendingFormTasks.value = mine.slice(0, PENDING_MAX)
+          return
+        }
+
+        // ③ 门禁探测：我发起的 · 已完成（依赖 ① 的 myFormStatus，故排在并发之后）
+        return probeSupervisorGate(roleKey).then(gate => {
+          if (seq !== gateLoadSeq) return
+          supervisorGate.value = gate
+
+          if (!gate) {
+            if (mine.length > 0) {
+              gateProbeState.value = 'unlocked'
+              pendingFormTasks.value = mine.slice(0, PENDING_MAX)
+              return
+            }
+            // 两条路都没有依据、且门禁路还没结论 → 不放行（见模板注释）
+            gateProbeState.value = 'error'
+            pendingFormTasks.value = []
+            return
+          }
+
+          // 我本周期这张表已流转（已提交/已确认/已归档）→ 视为"已解锁"，
+          // 让只读表单照常显示，而不是弹一张"还没轮到你"的锁定卡（那与事实相反）
+          if (gate.gate === LINKAGE_GATE.FORM_DONE) {
+            gateProbeState.value = 'unlocked'
+            pendingFormTasks.value = []
+            return
+          }
+
+          const unlocked = gate.unlocked === true || mine.length > 0
+          gateProbeState.value = unlocked ? 'unlocked' : 'locked'
+          pendingFormTasks.value = buildPendingList(mine, myForm, unlocked)
+        })
+      })
+      .catch(error => {
+        // 老实现是 try/finally（没有 catch）：一旦上面任何一环抛出，就会变成
+        // unhandled rejection —— 页面停在 loading，概览卡永远显示"检查中"。
+        // 这里显式落到 error 态，语义与「取不到结论」一致，用户至少能点「重新检查」。
+        if (seq !== gateLoadSeq) return
+        console.warn('[work] 待填检查表取数失败:', error)
+        gateProbeState.value = 'error'
+      })
+      .then(() => {
+        // 只有最后一轮才有资格标记"探测过一次"（否则旧轮次会把新轮次的 loading 结论盖掉）
+        if (seq !== gateLoadSeq) return
+        // 无论成功失败，本轮都算"探测过一次" —— 下一轮 onShow 才允许静默刷新（不再卸载表单）
+        gateProbed.value = true
+      })
+  }
+
+  /**
+   * 探测"我审核通过的下级卡片任务"这条解锁信号。
+   * @returns {Promise<Object|null>} 门禁结论；**失败返回 null**（调用方据此进 error 态）
+   */
+  function probeSupervisorGate(roleKey) {
+    return fetchTaskPage({
+      // 门禁探测的是「我发起的已完成任务」，必须收窄到 creator
+      relation: 'creator',
+      status: 'completed',
+      pageSize: GATE_PROBE_SIZE
+    })
+      .then(res =>
+        // 我本周期这张表的状态：已提交/已确认/已归档 → 不该再催填（见 resolveSupervisorFormGate ①）
+        // ★ 复用 loadMyFormStatus 的结果，不在这里重复请求一次 /my：
+        //   同一次 onShow 里打两遍同一个接口，弱网下会把"正在检查"拉长到可感知。
+        //   取数失败时 formStatusState='error'、myFormStatus=''，与原来"按未知处理"同一口径。
+        resolveSupervisorFormGate(res.list, {
+          accountRoleKey: roleKey,
+          formStatus: myFormStatus.value || ''
+        })
+      )
+      .catch(error => {
+        console.warn('[work] 门禁探测 · 我发起的路取数失败:', error)
+        return null
+      })
+  }
+
+  /**
+   * 取「我本周期这张表」的服务端状态 —— 概览卡与门禁共用的唯一探针。
+   *
+   * 成功无记录 → myFormStatus=''（**确实没交**）；
+   * 取数失败   → formStatusState='error'（**不知道**，页面显示"状态未知"而不是"待填写"）。
+   * 两者绝不能合并成同一个值，否则用户会重复填一张已提交的表。
+   */
+  /** 本周期表单状态探针的请求序号：与门禁序号独立，防止两个并发路径互相覆盖结论 */
+  let myFormStatusSeq = 0
+
+  function loadMyFormStatus(roleKey, myForm) {
+    const seq = ++myFormStatusSeq
+    const range = periodRange(myForm.key)
+    const params = {
+      formKey: myForm.key,
+      submitRoleKey: roleKey,
+      pageNum: 1,
+      pageSize: 1
+    }
+    if (range) {
+      params.beginTime = range.beginTime
+      params.endTime = range.endTime
+    }
+    return getMyInspectionForm(params, { silent: true })
+      .then(res => {
+        if (seq !== myFormStatusSeq) return
+        const rows = res && Array.isArray(res.rows) ? res.rows : []
+        const first = rows[0] || null
+        myFormStatus.value =
+          first && first.formStatus !== undefined && first.formStatus !== null
+            ? String(first.formStatus)
+            : ''
+        // 主键与提交时间一并留下：已提交时「查看」要跳详情页，没有 formId 就只能退回可编辑表单
+        myFormId.value = first ? String(first.formId || first.id || '') : ''
+        myFormTime.value = first
+          ? String(first.submitTime || first.updateTime || first.createTime || '')
+          : ''
+        // 张数用 total（后端分页总数），不用 rows.length —— pageSize 固定 1，行数恒为 1
+        myFormCount.value = Number.isFinite(Number(res && res.total))
+          ? Number(res.total)
+          : rows.length
+        formStatusState.value = 'ok'
+      })
+      .catch(error => {
+        if (seq !== myFormStatusSeq) return
+        console.warn('[work] 本周期表单状态取数失败:', error)
+        myFormStatus.value = ''
+        myFormId.value = ''
+        myFormTime.value = ''
+        myFormCount.value = null
+        formStatusState.value = 'error'
+      })
+  }
+
+  /** 组装待填任务清单。 */
+  function buildPendingList(mine, myForm, unlocked) {
+    const list = mine.slice()
+    const gate = supervisorGate.value
+
+    if (unlocked && gate && gate.unlocked && gate.taskId) {
+      list.unshift({
+        issueId: gate.taskId,
+        taskId: gate.taskId,
+        formKey: myForm.key,
+        description: gate.taskTitle || '你审核通过的下级任务卡片',
+        __source: 'supervisor'
+      })
+    }
+
+    // 去重：同一条任务理论上不会同时出现在两路，兜一手防重复条目
+    const seen = new Set()
+    return list
+      .filter(item => {
+        const key =
+          getLinkageTaskId(item) || String((item && (item.issueId || item.taskId)) || '')
+        if (!key) return true
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .slice(0, PENDING_MAX)
+  }
+
+  /** 锁定卡的主操作：去审核下级提交的任务卡片。 */
+  function goReviewSubordinateCards() {
+    try {
+      uni.setStorageSync(WORK_TAB_TARGET_KEY, { tab: WORK_TASK_TAB, status: 'pending' })
+    } catch (e) {
+      // 写本机失败不阻断跳转：退化为"打开任务中心"，用户仍能自己切到待审核栏
+      console.warn('[work] 写入跳转目标失败:', e)
+    }
+    uni.navigateTo({
+      url: WORK_PAGE_URL,
+      fail: () => {
+        uni.showToast({ title: '打开任务中心失败，请稍后重试', icon: 'none' })
+      }
+    })
+  }
+</script>
+
+<style lang="scss">
+  .work-head {
+    padding-top: 24rpx;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .work-head__main {
+    flex: 1;
+  }
+
+  .work-head__title {
+    font-size: 38rpx;
+    font-weight: 600;
+    color: #1f2533;
+  }
+
+  .work-head__period {
+    margin-top: 8rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .work-head__records {
+    min-height: 88rpx;
+    padding-left: 24rpx;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .work-head__records-text {
+    font-size: 28rpx;
+    color: #1d6df2;
+    margin-right: 8rpx;
+  }
+  .work-page {
+    width: 100%;
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: #f5f6fa;
+  }
+
+  /* 本页唯一的横向留白来源：区块内部一律 margin 左右为 0。
+     原来 11 个区块各自写 `margin: ... 24rpx 0`，其中 5 个写的不是 24（20/26/30/34），
+     于是同屏出现四种左边线，卡片边缘参差不齐。
+     ★ 不再写 margin-top: -48rpx 做叠压：头部已吸顶（fixed + z-index 90），
+       内容上移会钻到头部底下被盖住；现在靠头部宿主的占位高度自然分开。 */
+  .work-body {
+    display: flex;
+    flex-direction: column;
+    padding: 0 24rpx;
+  }
+
+  /* ===== 首屏骨架 =====
+     只在页面第一次被创建时出现一帧（见 formReady），版式与真实表单同构，
+     目的是让"首帧"有东西可画，而不是一片白。颜色取比页面底色深一档的灰，
+     与卡片白底形成层次，一眼能看出是占位而不是内容。 */
+  .form-skeleton {
+    /* 横向留白已由 .work-body 承担 */
+    padding: 0;
+  }
+
+  .form-skeleton__bar {
+    border-radius: 16rpx;
+    background-color: #e9edf3;
+  }
+
+  .form-skeleton__bar--title {
+    width: 220rpx;
+    height: 32rpx;
+    margin: 24rpx;
+  }
+
+  .form-skeleton__card {
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+  }
+
+  /* 原来靠 .form-skeleton__bar--row:last-child 去掉最后一行间距 ——
+     App 端不支持 :last-child，改为每行都给间距、卡片底部内边距收窄一档补回来 */
+  .form-skeleton__bar--row {
+    height: 28rpx;
+    margin-bottom: 24rpx;
+  }
+
+  /* ===== 本周期概览卡 =====
+     整页唯一一块"有底色"的区域：它是行动区，不是导航区。
+     浅蓝底 + 白字按钮，与下方白卡的查看类入口形成主次，不用加粗/放大也能看出来。 */
+  .period-card {
+    margin: 24rpx 0 0;
+    padding: 24rpx;
+    background-color: #e8f0ff;
+    border-radius: 24rpx;
+  }
+
+  /* 锁定 / 状态未知：换成暖色，和"待办"的蓝底区分开，一眼看出不是正常态 */
+  .period-card--blocked {
+    background-color: #fdf6ec;
+  }
+
+  /* gap: 16rpx 不支持 → 右侧状态自己带左边距 */
+  .period-card__top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .period-card__range {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  /* 原本写作 `.period-card--blocked .period-card__range`（后代选择器整条失效），平铺成一个类 */
+  .period-card__range--blocked {
+    color: #a86a1f;
+  }
+
+  .period-card__status {
+    flex-shrink: 0;
+    margin-left: 16rpx;
+    font-size: 20rpx;
+    color: #9aa3b1;
+    background-color: #eef1f6;
+    border-radius: 999rpx;
+    padding: 5rpx 16rpx;
+  }
+
+  /* 色号与 utils/inspection-constant.js 的 tone 一一对应，新增 tone 时这里要跟着加 */
+  .period-card__status--info {
+    color: #1d6df2;
+    background-color: #dbe7ff;
+  }
+
+  .period-card__status--success {
+    color: #22a06b;
+    background-color: #d9f0e4;
+  }
+
+  .period-card__status--warn {
+    color: #a86a1f;
+    background-color: #fbe8cf;
+  }
+
+  .period-card__status--danger {
+    color: #d93b33;
+    background-color: #fbe0de;
+  }
+
+  .period-card__title {
+    margin-top: 12rpx;
+    font-size: 38rpx;
+    font-weight: 500;
+    color: #1f2533;
+  }
+
+  .period-card__title--blocked {
+    color: #a86a1f;
+  }
+
+  .period-card__hint {
+    margin-top: 8rpx;
+    font-size: 24rpx;
+    line-height: 1.55;
+    color: #1d6df2;
+  }
+
+  .period-card__hint--blocked {
+    color: #a86a1f;
+  }
+
+  /* 按钮改用 flex 居中而不是 line-height + text-align：文字外包了 <text>，
+     line-height 落在容器上时不同机型基线会有 1–2rpx 偏差 */
+  .period-card__cta {
+    margin-top: 24rpx;
+    height: 82rpx;
+    border-radius: 41rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 已提交 / 只是去看：降级成描边按钮，不再抢"去填写"的位置 */
+  .period-card__cta--ghost {
+    background-color: #ffffff;
+  }
+
+  .period-card__cta-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+
+  .period-card__cta-text--ghost {
+    color: #1d6df2;
+  }
+
+  /* ===== 页尾分组 =====
+     一组一张白卡，组内用分隔线而不是卡片间距：
+     4 个独立卡片会变成 4 个孤立的碎片，分组后才有"板块"的节奏。 */
+  .entry-group {
+    margin: 32rpx 0 0;
+  }
+
+  .entry-group__head {
+    margin: 0 0 12rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .entry-group__body {
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    overflow: hidden;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  /* 组内的一行：去掉原来独立卡片的外边距/圆角/阴影，交给分组容器 */
+  .record-entry {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 24rpx;
+  }
+
+  /* 分隔线只在组内生效 —— 原来写作
+     `.entry-group__body .record-entry + .record-entry`（后代 + 相邻兄弟，App 端整条丢弃），
+     改为模板里按"上面还有一行"的条件加这个类 */
+
+  /* 旧版独立卡（仅安全员）：各自一张卡、各自留间距 */
+  .record-entry--card {
+    margin: 24rpx 0 0;
+    padding: 20rpx 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  /* gap 不支持 → 图标与正文各带右边距；
+     老实现旧版卡 gap 是 16rpx、新版 18rpx，合并成 18rpx（2rpx 肉眼不可辨，不值得多两个类） */
+  .record-entry__icon {
+    width: 64rpx;
+    height: 64rpx;
+    flex-shrink: 0;
+    margin-right: 18rpx;
+    border-radius: 16rpx;
+    background-color: #eef2fb;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 图标也回到 56rpx：新版分组行放大到 64rpx，旧版卡不跟着变，安全员页面才和改动前一致 */
+  .record-entry__icon--sm {
+    width: 56rpx;
+    height: 56rpx;
+    border-radius: 16rpx;
+  }
+
+  .record-entry__main {
+    flex: 1;
+    min-width: 0rpx;
+    margin-right: 18rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .record-entry__title {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  /* 副标题：一句话说明这条入口的数据在哪（本机 / 云端），避免两个相似入口被混读 */
+  .record-entry__sub {
+    margin-top: 4rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .section-head {
+    margin: 24rpx 0 4rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 原来是 34rpx/700 的页面大标题 —— 但头部已经写了姓名与职称，
+     一进页面又是一个同样体量的大标题，等于把同一件事说了两遍，还挤掉了首屏一张卡的位置。
+     降级成分组标签：24rpx 灰字，只起「下面这块是什么」的作用 */
+  .section-head__title {
+    color: #9aa3b1;
+    font-size: 24rpx;
+    font-weight: 400;
+  }
+
+  .section-head__sub {
+    margin-top: 8rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  /* ===== 身份权限卡 ===== */
+  .perm-card {
+    margin: 24rpx 0 0;
+    padding: 24rpx 24rpx 12rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    border-left: 6rpx solid #c8d0dc;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  /* 已分配角色：蓝色主色，与「正常态」对应 */
+  .perm-card--assigned {
+    border-left: 6rpx solid #1d6df2;
+  }
+
+  /* 管理员视角：橙色，提醒这不是普通身份而是越权可及的视角 */
+  .perm-card--admin {
+    border-left: 6rpx solid #db6d36;
+  }
+
+  /* 未识别 / 未分配：红色，属于需要处理的状态 */
+  .perm-card--unrecognized {
+    border-left: 6rpx solid #d93b33;
+  }
+
+  .perm-card--unassigned {
+    border-left: 6rpx solid #d93b33;
+  }
+
+  /* 未登录：灰色，属于中间态而非错误 */
+  .perm-card--anonymous {
+    border-left: 6rpx solid #c8d0dc;
+  }
+
+  .perm-card__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .perm-card__title {
+    flex: 1;
+    min-width: 0rpx;
+    color: #1f2533;
+    font-size: 32rpx;
+    font-weight: 500;
+  }
+
+  .perm-card__badge {
+    flex-shrink: 0;
+    margin-left: 16rpx;
+    font-size: 20rpx;
+    color: #1d6df2;
+    background-color: #eef2fb;
+    border-radius: 999rpx;
+    padding: 5rpx 16rpx;
+  }
+
+  /* 原来是 `.perm-card--admin .perm-card__badge` 这类后代选择器，平铺成徽章自己的状态类 */
+  .perm-card__badge--admin {
+    color: #a86a1f;
+    background-color: #fdf1e8;
+  }
+
+  .perm-card__badge--unrecognized {
+    color: #d93b33;
+    background-color: #fdeceb;
+  }
+
+  .perm-card__badge--unassigned {
+    color: #d93b33;
+    background-color: #fdeceb;
+  }
+
+  .perm-card__badge--anonymous {
+    color: #9aa3b1;
+    background-color: #f0f2f5;
+  }
+
+  /* ===== 三级权限阶梯 ===== */
+  .ladder {
+    display: flex;
+    flex-direction: row;
+    margin-top: 24rpx;
+  }
+
+  /* gap 不支持 → 除第一格外，每格带左边距（用条件类，避免最后一格多出右边距破坏三等分） */
+  .ladder__item {
+    flex: 1;
+    padding: 14rpx 12rpx;
+    border-radius: 16rpx;
+    background-color: #f7f8fa;
+    border: 1rpx solid transparent;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ladder__item--gap {
+    margin-left: 12rpx;
+  }
+
+  /* 当前层级：高亮描边 + 蓝底，与未命中的灰底形成对比 */
+  .ladder__item--active {
+    background-color: #eef2fb;
+    border: 1rpx solid #1d6df2;
+  }
+
+  .ladder__name {
+    font-size: 24rpx;
+    font-weight: 600;
+    color: #9aa3b1;
+  }
+
+  .ladder__name--active {
+    color: #1d6df2;
+  }
+
+  /* ===== 后端原始角色（排查用） ===== */
+  .perm-card__raw {
+    margin-top: 24rpx;
+    padding-top: 18rpx;
+    border-top: 1rpx solid #eef1f6;
+  }
+
+  .perm-card__raw-label {
+    color: #9aa3b1;
+    font-size: 22rpx;
+  }
+
+  /* flex-wrap 场景下 gap 同样不支持：横向、纵向间距都由子元素自带。
+     最后一行底部多出的 12rpx 落在容器自身下内边距上，视觉上无从分辨，故不做负 margin 抵消。 */
+  .perm-card__raw-chips {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-top: 12rpx;
+  }
+
+  .perm-card__raw-chip {
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    background-color: #f0f2f5;
+    border-radius: 8rpx;
+    padding: 6rpx 14rpx;
+  }
+
+  /* ===== 角色入口 ===== */
+  .role-list {
+    margin: 24rpx 0 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .role-entry {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .role-entry--gap {
+    margin-top: 16rpx;
+  }
+
+  .role-entry__icon {
+    width: 68rpx;
+    height: 68rpx;
+    flex-shrink: 0;
+    border-radius: 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    margin-right: 20rpx;
+  }
+
+  .role-entry__main {
+    flex: 1;
+    min-width: 0rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .role-entry__title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .role-entry__name {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .role-entry__level {
+    margin-left: 12rpx;
+    font-size: 20rpx;
+    color: #1d6df2;
+    background-color: #eef2fb;
+    border-radius: 6rpx;
+    padding: 3rpx 12rpx;
+  }
+
+  /* 「当前身份」标记：让用户一眼看出哪个入口是自己的 */
+  .role-entry__self {
+    margin-left: 12rpx;
+    font-size: 20rpx;
+    color: #22a06b;
+    background-color: #e8f6ef;
+    border-radius: 6rpx;
+    padding: 3rpx 12rpx;
+  }
+
+  .role-entry__duty {
+    margin-top: 4rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 1.5;
+  }
+
+  .gate-card {
+    margin: 24rpx 0 0;
+    padding: 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .gate-card--locked {
+    border-left: 6rpx solid #db9a3c;
+  }
+
+  /* 说明条：门禁"未得结论"时贴在表单上方（不是整页替换，见模板注释） */
+  .gate-banner {
+    margin: 16rpx 0 0;
+    padding: 16rpx 20rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #fdf6ec;
+    border-radius: 16rpx;
+  }
+
+  .gate-banner__text {
+    flex: 1;
+    min-width: 0rpx;
+    margin-left: 10rpx;
+    font-size: 22rpx;
+    line-height: 1.5;
+    color: #a86a1f;
+  }
+
+  .gate-card__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .gate-card__title {
+    margin-left: 12rpx;
+    font-size: 28rpx;
+    font-weight: 500;
+    color: #5f6b7d;
+  }
+
+  .gate-card__title--locked {
+    color: #a86a1f;
+  }
+
+  .gate-card__reason {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    line-height: 1.6;
+    color: #5f6b7d;
+  }
+
+  .gate-card__tips {
+    margin-top: 16rpx;
+    padding: 16rpx 18rpx;
+    background-color: #fdf6ec;
+    border-radius: 16rpx;
+  }
+
+  .gate-card__tip {
+    font-size: 22rpx;
+    line-height: 1.6;
+    color: #a86a1f;
+  }
+
+  .gate-card__actions {
+    margin-top: 24rpx;
+  }
+
+  .gate-btn {
+    height: 84rpx;
+    border-radius: 42rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gate-btn__text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+
+  /* ===== 填表分支的外层：只承担底部留白 ===== */
+  .form-host {
+    /* ★ 抵消 .work-body 的 24rpx 内边距：app-safety-role-form 的每个块自带 24rpx 左右外边距，
+       不抵消的话表单会比其它卡片多缩进一倍（48rpx），左边线对不齐 */
+    margin-left: -24rpx;
+    margin-right: -24rpx;
+    padding-bottom: 60rpx;
+  }
+
+  /* 门禁态容器：只是把 error 条与表单包在一起，不承担布局，故不加任何间距 */
+  .gate-body {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ===== 页尾收口 =====
+     一行确定的事实（身份 · 表 · 刷新粒度），给页面一个结束点，
+     不写"下周记得交"这类业务断言 —— 说错比不说更糟。 */
+  .page-meta {
+    margin: 32rpx 0 0;
+    padding-bottom: 40rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .page-meta__text {
+    font-size: 20rpx;
+    color: #9aa3b1;
+  }
+
+  /* ===== 表格卡片（覆盖层） =====
+     内容区独立滚动：表格很长，整页滚动会带着背景一起跑。
+     老实现底部留 env(safe-area-inset-bottom)，本工程统一用固定留白（见 formDetail 底部栏）。 */
+  .sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 950;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-end;
+  }
+
+  .sheet__mask {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.45);
+  }
+
+  /* `min(86vh, 690px)` 不支持 min()；而 vh 整个不支持，故改用百分比 ——
+     height 是少数接受百分比的属性，父级 .sheet 是 fixed + 四边 0，高度确定，86% 能正确解析 */
+  .sheet__panel {
+    position: relative;
+    width: 100%;
+    height: 86%;
+    display: flex;
+    flex-direction: column;
+    background-color: #f5f6fa;
+    border-top-left-radius: 24rpx;
+    border-top-right-radius: 24rpx;
+    padding-bottom: 32rpx;
+    overflow: hidden;
+  }
+
+  .sheet__head {
+    flex-shrink: 0;
+    padding: 24rpx 24rpx 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    background-color: #ffffff;
+  }
+
+  .sheet__title {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 700;
+  }
+
+  .sheet__close {
+    width: 56rpx;
+    height: 56rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 高 0 + flex:1：scroll-view 必须拿到确定的可用高度才能滚动 */
+  .sheet__body {
+    flex: 1;
+    height: 0;
+  }
+
+  /* ===== 空状态（无可进入的角色界面） ===== */
+  .empty-box {
+    margin: 24rpx 0 0;
+    padding: 48rpx 32rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .empty-box__icon {
+    width: 96rpx;
+    height: 96rpx;
+    border-radius: 50%;
+    background-color: #f5f6fa;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-box__title {
+    margin-top: 16rpx;
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 600;
+  }
+
+  .empty-box__desc {
+    margin-top: 16rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 1.65;
+    text-align: center;
+  }
+
+  /* ===== 可下发下级一览 ===== */
+  .subordinate-box {
+    margin: 32rpx 0 0;
+    padding: 24rpx;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .subordinate-box__title {
+    color: #1f2533;
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .subordinate-list {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-top: 16rpx;
+  }
+
+  .subordinate-chip {
+    margin-right: 12rpx;
+    margin-bottom: 12rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+    background-color: #eaf3ff;
+    border-radius: 24rpx;
+    padding: 8rpx 22rpx;
+  }
+</style>

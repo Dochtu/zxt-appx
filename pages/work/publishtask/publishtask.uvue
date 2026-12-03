@@ -1,0 +1,3438 @@
+<template>
+  <!--
+    安全检查发布 · 迁移自 pages/work/publishtask/publishtask.vue
+    （1,838 行 = 模板 285 + 脚本 1,549 + 外置样式 static/scss/publishtask.scss 304）
+
+    迁移点（按风险从高到低）：
+    1. **人员状态从「4 个按 type 索引的对象」改成「3 个人员的数组」**
+       老实现用 personSource / personCandidates / personSearching / personSearched / personDropdown
+       五个对象 + `this[field.name]` 动态键。蒸汽模式下没有 `this`，UTS 又是类型化的，
+       动态键索引会一路踩类型检查。改成每人一个对象、函数收对象而不是收 type 字符串，
+       字段名与 userId 都挂在对象上，payload 里按固定下标取。
+    2. **`uni-datetime-picker` 换成 date + time 两个原生 picker**
+       那是 uni_modules 组件，uni-app x 没有。拆成 `mode="date"` 与 `mode="time"` 两个 picker，
+       `deadline` 由两段拼成（仍保持 `YYYY-MM-DD HH:mm:ss` 的提交格式）。
+    3. **自研 ScanModal（301 行）→ utils/app-scan.js**
+       那个组件的相机 UI 全在 `v-if="isH5"` 里，App 端本来就只调 uni.scanCode。
+    4. **`uni-icons` → `app-icon`**；`CheckpointPopup` → `app-checkpoint-popup`（已迁为组件）
+    5. **水印**：~~本地 canvas 重绘~~ → **2026-11-03 起改由后端合成**。
+       前端只把水印文本（团队/人/时间/位置）随上传一起提交，见 `buildWatermarkPayload()`；
+       旧的 canvas 重绘在 uni-app x 上会被"输出尺寸不可控"坑成白图（docs/后端水印叠加方案.md），
+       页面里的 canvasCtx / `<canvas>` 仅作回滚退路保留。
+    6. `gap`（8 处）→ 子元素 margin；关系选择器 / `:first-of-type` / `:active` / `::before` 全部平铺或去掉
+       （`::before` 画的"必查红点"改成真的 `<view>` 元素）
+    7. `@mousedown.prevent`（隐患类型下拉）→ `@click`：App 端没有 mousedown
+    8. 隐患类型候选的演进（三次改动，前后结论都写在这里，别再走回头路）：
+       ① 老工程 `position: absolute` 挂在输入行里 → Android 按父框裁剪，点了没反应
+       ② 改成就地下拉（`overflow-y: auto` → 换 scroll-view）→ 列表滚到顶后
+          剩余位移交给页面滚动容器，页面跟着滑；`.stop` / `.stop.prevent` /
+          `android-overscroll` 都拦不住（真机实测）
+       ③ 现为**底部选择弹层**（遮罩 + 卡片）：遮罩带 `@touchmove.stop.prevent` 吃掉手势，
+          页面不再跟着动；列表仍在弹层内滚动（最多 8 行），边界处再按需 preventDefault 兜一层
+
+    行为不变的关键判定（都是踩过的坑，逐条照搬）：
+    - 每张照片独立保存本地路径和上传回执，失败可单独重试
+    - loading 必须在「是否 AI 识别」确认框之前关掉（自绘弹窗盖不住系统 loading 遮罩）
+    - 责任人未绑定 userId 时不允许提交 —— 那一个字段决定任务派给谁
+    - 「无隐患」豁免 描述/措施/等级/照片 四项校验，但要与标签、上报开关一致
+  -->
+  <view class="upload-task-container">
+    <!-- 检查点选择（扫码失败或现场无二维码时的兜底入口） -->
+    <view id="publish-point" class="checkpoint-fallback-section">
+      <view class="section-row">
+        <text class="row-label">检查点<text class="field-req">*</text></text>
+        <view class="row-value">
+          <text class="checkpoint-fallback-value text-ellipsis">{{ checkpointFallbackText }}</text>
+          <view class="checkpoint-pick-btn" @click="openCheckpointPicker">
+            <app-icon name="search" :size="32" color="#1d6df2" />
+            <text class="checkpoint-pick-text">选择检查点</text>
+          </view>
+        </view>
+      </view>
+        <view class="scan-btn-inline" @click="onScanTap">
+          <app-icon name="scan" :size="40" color="#1d6df2" />
+          <text class="scan-btn-text">扫一扫</text>
+        </view>
+      <text class="section-tip">
+        无法扫码时可在此手动选择检查点，用于自动带出楼宇、房间用途与责任人信息；未选检查点无法提交。
+      </text>
+    </view>
+
+    <!-- 扫码信息展示 -->
+    <view v-if="checkpointDisplayName || checkpointLocation || pointPurpose" class="checkpoint-extra-section">
+      <view class="section-title small-title">
+        <text class="section-title-text small-title-text">检查点信息</text>
+      </view>
+      <view class="section-row">
+        <text class="row-label">检查点名称</text>
+        <text class="row-value text-ellipsis">{{ checkpointDisplayName || '—' }}</text>
+      </view>
+      <view class="section-row section-row--gap">
+        <text class="row-label">房间用途</text>
+        <text class="row-value text-ellipsis">{{ pointPurpose || checkpointLocation || '—' }}</text>
+      </view>
+    </view>
+
+    <view class="task-section">
+      <text class="section-title-text">检查结果</text>
+      <view class="severity-levels">
+        <view class="severity-btn" :class="isNoHazard ? 'severity-btn--active' : ''" @click="setInspectionResult(true)">
+          <text class="severity-btn-text" :class="isNoHazard ? 'severity-btn-text--active' : ''">无隐患</text>
+        </view>
+        <view class="severity-btn" :class="!isNoHazard ? 'severity-btn--active' : ''" @click="setInspectionResult(false)">
+          <text class="severity-btn-text" :class="!isNoHazard ? 'severity-btn-text--active' : ''">发现隐患</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 隐患描述 -->
+    <view v-if="!isNoHazard" id="publish-description" class="task-section">
+      <view class="section-title">
+        <text class="section-title-text">隐患描述<text class="field-req">*</text></text>
+      </view>
+      <view class="description-box">
+        <textarea
+          v-model="taskDescription"
+          :placeholder="DESC_PLACEHOLDER"
+          class="box-textarea"
+          placeholder-class="placeholder"
+          :maxlength="100"
+          @input="onDescInput"
+        />
+        <text class="char-count">{{ taskDescription.length }} / 100</text>
+        <!-- #ifndef APP-IOS -->
+        <text v-if="aiDescGenerated" class="ai-tag">(此内容为AI识别生成)</text>
+        <!-- #endif -->
+      </view>
+      <!-- 二级匹配命中提示 -->
+      <text v-if="tagMatchHint" class="tag-match-hint">{{ tagMatchHint }}</text>
+    </view>
+
+    <!-- 整改措施 -->
+    <view v-if="!isNoHazard" id="publish-solution" class="rectification-section">
+      <view class="section-title">
+        <text class="section-title-text">整改措施<text class="field-req">*</text></text>
+      </view>
+      <view class="rectification-box">
+        <textarea
+          v-model="rectificationMeasures"
+          :placeholder="RECT_PLACEHOLDER"
+          class="box-textarea"
+          placeholder-class="placeholder"
+          :maxlength="200"
+          @input="onRectInput"
+        />
+        <text class="char-count">{{ rectificationMeasures.length }} / 200</text>
+        <!-- #ifndef APP-IOS -->
+        <text v-if="aiRectGenerated" class="ai-tag">(此内容为AI识别生成)</text>
+        <!-- #endif -->
+      </view>
+    </view>
+
+    <!-- 上传照片（本模块只收照片，不收视频）：有隐患时必填（判定与追溯凭证）；
+         选「无隐患」时无隐患可拍，标记随之改为选填。
+         格式/大小/张数的约束必须写在界面上 —— 否则用户只能靠"传失败"来反推规则。 -->
+    <view id="publish-photos" class="upload-section">
+      <view class="section-title">
+        <text class="section-title-text">上传照片<text v-if="isNoHazard" class="field-opt">选填</text><text v-else class="field-req">*</text></text>
+        <!-- #ifndef APP-IOS -->
+        <view v-if="uploadedPhotos.length && !isNoHazard" class="ai-analyze-btn" @click="analyzeUploadedPhotos">
+          <app-icon name="gear" :size="32" color="#1d6df2" />
+          <text class="ai-analyze-text">AI识别</text>
+        </view>
+        <!-- #endif -->
+      </view>
+      <text class="upload-hint">支持 {{ photoFormatText }}；单张不超过 {{ photoMaxSizeText }}；最多 {{ maxPhotoCount }} 张</text>
+      <view class="photo-list">
+        <view v-for="(photo, i) in photos" :key="photo.id" class="photo-item">
+          <image :src="photo.path" class="photo-img" mode="aspectFill" @click="previewPhoto(i)" />
+          <view class="photo-state" @click="retryPhoto(photo)">
+            <text class="photo-state-text">{{ photo.url ? '已上传' : photo.status === 'uploading' ? '上传中' : photo.status === 'failed' ? '失败 · 点此重试' : '待传 · 点此上传' }}</text>
+          </view>
+          <view class="photo-actions">
+            <!-- #ifndef APP-IOS -->
+            <view v-if="!isNoHazard" class="photo-analyze" @click="analyzeSinglePhoto(i)">
+              <app-icon name="search" :size="28" color="#ff3b30" />
+            </view>
+            <!-- #endif -->
+            <view class="photo-delete" @click="deletePhoto(i)">
+              <app-icon name="close" :size="28" color="#ffffff" />
+            </view>
+          </view>
+        </view>
+        <view v-if="uploadedPhotos.length < maxPhotoCount" class="photo-add" @click="handleAddPhoto({})">
+          <app-icon name="plus" :size="80" color="#9aa3b1" />
+          <text class="photo-add-text">添加照片</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 检查项标签（该检查点在后台检查点管理模块中配置的检查要点标签项） -->
+    <view v-if="tagSectionVisible && !isNoHazard" class="tag-section">
+      <view class="tag-section-head">
+        <text class="tag-section-title">检查项标签<text class="field-opt">选填</text></text>
+        <text v-if="requiredTagCount > 0" class="tag-required-badge">必查 {{ requiredTagCount }}</text>
+      </view>
+      <view class="tag-list">
+        <view
+          v-for="tag in tagItems"
+          :key="tag.tagId"
+          class="tag-chip"
+          :class="{ 'tag-chip--active': String(selectedTagId) === String(tag.tagId) }"
+          @click="toggleTagItem(tag)"
+        >
+          <!-- ::before 画的必查红点改成真元素：App 端不支持伪元素 -->
+          <view v-if="tag.required" class="tag-dot"></view>
+          <text class="tag-chip-text" :class="{ 'tag-chip-text--active': String(selectedTagId) === String(tag.tagId) }">{{ tag.tagName }}</text>
+        </view>
+      </view>
+      <text class="tag-section-tip">点击标签可快速带入检查内容与隐患类型；不选也能提交，提交前会再确认一次</text>
+    </view>
+
+    <!-- 隐患类型 -->
+    <view v-if="!isNoHazard" id="publish-category" class="issue-type-section">
+      <view class="section-row">
+        <text class="row-label">隐患类型<text class="field-req">*</text></text>
+        <view class="issue-type-autocomplete">
+          <!-- 输入框只负责「手填」：点它就是要打字，不再自动弹选择层 ——
+               弹层会盖住输入框并把键盘顶回去，反而打断输入。要选类型走右侧箭头。 -->
+          <input
+            v-model="issueType"
+            placeholder="输入或选择隐患类型"
+            placeholder-class="issue-type-placeholder"
+            class="issue-type-input"
+            @input="onIssueTypeInput"
+          />
+          <!-- 箭头做成独立可点区块（左侧有分隔线）：老工程的「搜索式自动补全」在 App 端
+               没有任何可发现的入口，用户不知道这一格能选。用图标而非字符 ▾ ——
+               字符在不同字体下基线不一致，容易看着偏上或偏小。 -->
+          <view class="issue-type-caret" @click="openIssueTypePicker">
+            <app-icon name="down" :size="24" color="#5f6b7d" />
+          </view>
+        </view>
+      </view>
+      <text class="section-tip">可直接手填，也可点右侧箭头从字典中选择（会按已输入的关键字过滤）；选「无隐患」时不生成整改任务，直接完成</text>
+    </view>
+
+    <!-- 严重等级 -->
+    <view v-if="!isNoHazard" id="publish-level" class="severity-section">
+      <text class="row-label row-label--block">问题严重等级<text v-if="isNoHazard" class="field-opt">选填</text><text v-else class="field-req">*</text></text>
+      <view class="severity-levels">
+        <view
+          v-for="lv in severityOptions"
+          :key="lv.key"
+          class="severity-btn"
+          :class="severityBtnClass(lv.key)"
+          @click="onSeveritySelect(lv.key)"
+        >
+          <text class="severity-btn-text" :class="severityBtnTextClass(lv.key)">{{ lv.label }}</text>
+        </view>
+      </view>
+      <text class="section-tip">{{ isNoHazard ? '无隐患不涉及等级，保持默认即可' : '请按现场实际情况确认或点选一个等级' }}</text>
+    </view>
+
+    <view id="publish-assignee" class="assignee-section">
+      <view class="assignee-section-head">
+        <text class="assignee-section-title">人员信息</text>
+        <view class="scan-btn-inline" @click="onScanTap">
+          <app-icon name="scan" :size="40" color="#1d6df2" />
+          <text class="scan-btn-text">扫码填充</text>
+        </view>
+      </view>
+      <text class="section-tip assignee-section-tip">
+        输入姓名后从下拉列表中选择对应人员。任务将派发给所选的「责任人」；现场无二维码或扫码失败也可直接手填。
+      </text>
+
+      <view v-for="(p, pIndex) in persons" :key="p.type" class="assignee-row" :class="pIndex > 0 ? 'assignee-row--gap' : ''">
+        <view class="assignee-row-head">
+          <text class="assignee-label">{{ p.label }}</text>
+          <!-- 必填只画 *（与顶部图例同源），选填写胶囊 —— 不再拼一句
+               「必填 / 选填」的中文，避免与页面其它字段出现两套长相。 -->
+          <text v-if="p.required" class="field-req">*</text>
+          <text v-else class="field-opt">选填</text>
+        </view>
+
+        <view class="assignee-input-line">
+          <text class="assignee-input-label">姓名</text>
+          <input
+            class="assignee-input"
+            :value="p.name"
+            :placeholder="'请输入' + p.label + '姓名'"
+            placeholder-class="assignee-placeholder"
+            :maxlength="30"
+            @input="onPersonInput(p, $event)"
+            @focus="onPersonFocus(p)"
+            @blur="onPersonBlur(p)"
+          />
+        </view>
+        <!-- 候选面板必须留在**文档流**内（与「隐患类型」同一成因）：
+             输入行只有 80rpx 高，绝对定位的面板整块落在父框之外，
+             Android 原生渲染会按父框裁剪 → 表现为「输了姓名也没有候选」。 -->
+        <view v-if="isPersonDropdownVisible(p)" class="assignee-dropdown">
+          <view v-if="p.searching" class="assignee-dropdown-tip">
+            <text class="assignee-dropdown-tip-text">正在检索人员…</text>
+          </view>
+          <template v-else>
+            <view
+              v-for="candidate in p.candidates"
+              :key="candidate.userId"
+              class="assignee-option"
+              @click="selectPerson(p, candidate)"
+            >
+              <text class="assignee-option__name">{{ candidate.userName }}</text>
+              <text v-if="candidate.metaText" class="assignee-option__meta">{{ candidate.metaText }}</text>
+            </view>
+            <view v-if="!p.candidates.length" class="assignee-dropdown-tip">
+              <text class="assignee-dropdown-tip-text">未找到匹配人员，请核对姓名</text>
+            </view>
+          </template>
+        </view>
+
+        <text v-if="p.tip" class="section-tip">{{ p.tip }}</text>
+        <text v-if="p.source === 'scan'" class="section-tip assignee-source-tip">已由扫码自动填充，可直接修改</text>
+        <text v-else-if="p.name && p.userId" class="section-tip assignee-matched-tip">已匹配系统账号{{ p.required ? '，任务将派发给该责任人' : '' }}</text>
+        <text v-else-if="p.name && p.required" class="section-tip assignee-unmatched-tip">
+          未匹配到系统账号，提交前请从下拉列表中选择正确的责任人
+        </text>
+      </view>
+    </view>
+
+    <!-- 上报安全处 -->
+    <view v-if="!isNoHazard" class="safety-section">
+      <view class="section-row">
+        <text class="row-label">上报安全处<text class="field-opt">选填</text></text>
+        <view class="row-value">
+          <view class="custom-switch" :class="{ 'custom-switch--on': isReported === 1 }" @click="toggleReported">
+            <view class="custom-switch-handle" :class="{ 'custom-switch-handle--on': isReported === 1 }" />
+          </view>
+        </view>
+      </view>
+      <text class="section-tip">默认关闭；隐患类型选「消防设施隐患」时会自动开启。开启后整改任务同步上报至安全处审核</text>
+    </view>
+
+    <!-- 专项检查 -->
+    <view class="issue-type-section">
+      <view class="section-row">
+        <text class="row-label">专项检查<text class="field-opt">选填</text></text>
+        <picker
+          :value="specialCheckIndex"
+          :range="specialCheckList"
+          range-key="specialCheckName"
+          @change="onSpecialCheckChange"
+          class="issue-type-picker"
+        >
+          <view class="issue-type-value" @click="loadSpecialCheckList(true)">
+            <text class="selected-text">{{ specialCheckName || '不关联专项检查' }}</text>
+            <app-icon name="forward" :size="32" color="#9aa3b1" />
+          </view>
+        </picker>
+      </view>
+    </view>
+
+    <!-- 截止时间 -->
+    <view v-if="!isNoHazard" class="deadline-section">
+      <view class="section-row">
+        <text class="row-label">截止时间<text class="field-req">*</text></text>
+        <view class="row-value">
+          <picker mode="date" :value="deadlineDate" @change="onDeadlineDateChange">
+            <text class="deadline-time">{{ deadlineDate }}</text>
+          </picker>
+          <picker mode="time" :value="deadlineTime" @change="onDeadlineTimeChange">
+            <text class="deadline-time deadline-time--gap">{{ deadlineTime }}</text>
+          </picker>
+        </view>
+      </view>
+      <text class="section-tip">默认截止时间为北京时间当天 24:00（次日 00:00），可手动修改。</text>
+    </view>
+
+    <!-- 底部操作 -->
+    <view class="bottom-action">
+      <text v-if="draftAvailable" class="draft-discard" @click="discardReport">放弃本次草稿</text>
+      <view class="submit-btn" @click="handleSubmit">
+        <text class="submit-btn-text">{{ isNoHazard ? '提交检查记录' : '提交整改任务' }}</text>
+      </view>
+    </view>
+
+    <!-- 隐藏 Canvas（水印）：★ 已停用。2026-11-03 起水印由后端合成，
+         这里连同 canvasCtx 仅作为回滚退路保留，不参与任何流程。 -->
+    <canvas id="uploadWatermarkCanvas" :style="canvasStyle" />
+
+    <app-checkpoint-popup
+      v-if="showCheckpointModal"
+      :checkpoint-id="activeCheckpointId"
+      :from-scan="checkpointEnterMode === 'scan'"
+      :prefill="activeCheckpointPrefill"
+      border-color-value="#d29a24"
+      @save="onCheckpointSave"
+      @confirm="onCheckpointConfirm"
+      @close="closeCheckpointModal"
+    />
+    <!-- ===== 隐患类型选择弹层 =====
+         ★ 为什么从「输入框下方就地展开」改成固定弹层：
+         面板内的 scroll-view 滚到边界后，剩余位移会被交给页面滚动容器（App 端滚动链），
+         就地展开时没有任何手段挡住页面跟着滑（.stop / .prevent / android-overscroll 都试过）。
+         弹层化之后，占屏面最大的是遮罩层 —— 它带 @touchmove.stop.prevent，手势根本不进页面；
+         面板本身也不再随页面滚动而位移，视觉上页面是"冻住"的。
+
+         ★ 必须挂在页面根节点这一层：Android 原生渲染按父容器边界裁剪子元素，
+         放进卡片里（祖先有 padding/overflow）会被裁掉，和当年"绝对定位下拉被裁"是同一个坑。
+
+         ★ 列表复用 .dropdown-item / .dropdown-divider 那套样式，视觉与就地展开时一致。 -->
+    <view v-if="showIssueDropdown" class="itp">
+      <view class="itp__mask" @touchmove.stop.prevent="noop" @click="closeIssueTypePicker"></view>
+      <view class="itp__panel">
+        <view class="itp__head">
+          <text class="itp__title">选择隐患类型</text>
+          <view class="itp__head-right">
+            <!-- 输入框打了字再点箭头时，列表只显示匹配项。
+                 入口在遮罩背后、清不掉关键字，给一个「显示全部」的出口，
+                 否则会出现「只看到两条，想看全部只能先关弹层」的死胡同。 -->
+            <view v-if="issueKeyword" class="itp__clear" @click="clearIssueKeyword">
+              <text class="itp__clear-text">显示全部</text>
+            </view>
+            <view class="itp__cancel" @click="closeIssueTypePicker">
+              <text class="itp__cancel-text">取消</text>
+            </view>
+          </view>
+        </view>
+        <!-- 高度仍由条数决定（最多 8 行），边界处按需 preventDefault：
+             遮罩挡住了大部分手势，但落在列表上的手势只有这里能拦。 -->
+        <scroll-view
+          class="itp__scroll"
+          direction="vertical"
+          :style="'height:' + issueDropdownHeight"
+          @scroll="onIssueDropdownScroll"
+          @touchstart="onIssueDropdownTouchStart"
+          @touchmove="onIssueDropdownTouchMove"
+        >
+          <!-- 外层 view 只负责分隔线：ucss 不支持 :first-child / 相邻兄弟选择器，
+               所以用 idx 判断把线做成真实元素，避免首项也顶一条线 -->
+          <view v-for="(item, idx) in filteredIssueTypes" :key="idx">
+            <view v-if="idx > 0" class="dropdown-divider"></view>
+            <view
+              class="dropdown-item"
+              :class="isIssueTypeSelected(item) ? 'dropdown-item--active' : ''"
+              @click="selectIssueType(item)"
+            >
+              <text
+                class="dropdown-item-text"
+                :class="isIssueTypeSelected(item) ? 'dropdown-item-text--active' : ''"
+              >{{ item.desc }}</text>
+              <!-- 已选项打勾：列表展开时用户需要一眼看到自己当前选的是哪条 -->
+              <text v-if="isIssueTypeSelected(item)" class="dropdown-item-check">✓</text>
+            </view>
+          </view>
+          <!-- 空态必须可见：字典没取到时不能只留一个「没有反应」的输入框 -->
+          <view v-if="!filteredIssueTypes.length" class="dropdown-item dropdown-item--empty" @click="onDropdownEmptyTap">
+            <text class="dropdown-item-text dropdown-item-text--empty">{{ dropdownEmptyText }}</text>
+          </view>
+        </scroll-view>
+      </view>
+    </view>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, reactive, nextTick, watch } from 'vue'
+  import { getUserProfile } from '@/api/system/user'
+  // #ifndef APP-IOS
+  import { analyzeImage } from '@/api/imageAnalysis'
+  // #endif
+  // rpx2px：隐患类型面板判断「列表是否需要滚动」时要拿 px 做比较（见 onIssueDropdownTouchMove）
+  import { rpx2px } from '@/utils/rpx'
+  import {
+    getHazardCategories,
+    getIssueLevels,
+    getUnfinishedSpecialChecks,
+    reportIssue,
+    uploadIssueImage,
+    getRepairmenList
+  } from '@/api/issue'
+  import { updateBadgeCount } from '@/utils/badge'
+  // 提交成功后通知日检表重取一次（返回前就广播，让「检查记录」那一行在用户回到台账时已经在了）
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
+  // 等级展示统一走 hazardLevelDisplay：**以字典码值为准**取中文名（文案仅兜底），
+  // 这样字典 dictLabel 无论写成「事故重大隐患」还是「重大风险」，界面都显示
+  // 「重大事故隐患」这一现行口径（见 utils/safety-forms.js#HAZARD_LEVELS）。
+  import { hazardLevelDisplay, HAZARD_LEVELS } from '@/utils/safety-forms'
+  import { scanPointQr, getCheckpointTagItems } from '@/api/checkpoint'
+  import { openFieldDraft, keepDraftPhoto, sendDraftPhoto, removeDraftPhotoFile } from '@/utils/field-draft'
+  import { scanAndDispatch } from '@/utils/app-scan'
+  import { buildCollegeOverviewUrl, parseScanDeptQrResult } from '@/utils/scan-dept-qr'
+  import { normalizeCheckpoint, formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
+  import { normalizeTagItems, matchTagItem } from '@/utils/tag-matcher'
+  import { getSafetyRole } from '@/utils/safety-role'
+  // 人员信息手动填写：按姓名检索系统账号，拿到真实 userId 才能把任务派给「手填的那个人」
+  import { searchSafetyAppointments, searchDeptUsers } from '@/api/safetyAppointment'
+  import { useUserStore } from '@/store'
+  import { alertDialog, confirmDialog } from '@/utils/app-dialog'
+  import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+  import {
+    getStoredWatermarkSettings,
+    getNowDatetime,
+    buildWatermarkPayload,
+    notifyWatermarkMiss
+  } from '@/utils/watermark-helper'
+
+  /**
+   * iOS 上架版不提供生成式 AI 能力，输入提示文案按平台分发。
+   * 必须用编译期条件编译而非运行时开关：运行时开关只藏按钮，
+   * 接口路径与 AI 字样仍留在包内，审核仍可能判定为含未备案的生成式 AI 功能。
+   * 备案完成后恢复：撤掉本页所有 APP-IOS 条件编译标记即可。
+   */
+  // #ifdef APP-IOS
+  const DESC_PLACEHOLDER = '请输入隐患描述'
+  const RECT_PLACEHOLDER = '请输入整改措施和建议'
+  // #endif
+  // #ifndef APP-IOS
+  const DESC_PLACEHOLDER = '请输入隐患描述（可以上传图片AI识别）'
+  const RECT_PLACEHOLDER = '请输入整改措施和建议（可以上传图片AI识别）'
+  // #endif
+
+  const MAX_PHOTO_COUNT = 9
+  /**
+   * 照片上传约束 —— 三档限制各管一段，缺一档都会让用户"传不上去但不知道原因"：
+   * 1) 数量：界面只放 9 个格子，超出的直接截断并提示；
+   * 2) 格式：与后端 /issue/upload/image 的扩展名白名单对齐（见 api/issue.js）；
+   * 3) 大小：手机直出 12MP 约 3–6MB，20MB 能容纳未压缩原图；
+   *    再大的多是截图拼接/扫描件，压缩后仍显著拉低弱网下的成功率。
+   */
+  const MAX_PHOTO_SIZE = 20 * 1024 * 1024
+  /**
+   * ★ 2026-11-03 收窄：去掉 webp。
+   *   WebP 前端能选、能传，但后端用 JDK `ImageIO` 解码 —— **ImageIO 没有内置 WebP reader**，
+   *   解码失败后会静默走"降级存原图"，结果就是这张照片没有水印，而用户完全无感
+   *   （与 iPhone HEIC 是同一类漏口）。前端挡在门外，比传上去再无声降级好。
+   *   若后端后续加了 WebP 解码插件（twelvemonkeys-imageio-webp），这里可以再加回来。
+   */
+  const PHOTO_ALLOWED_EXTS = ['jpg', 'jpeg', 'png']
+  const PHOTO_FORMAT_TEXT = 'JPG / PNG'
+  // 上传超时与失败重试统一在 api/issue.js 里定（60 秒），这里只管重试次数
+  const PHOTO_UPLOAD_RETRY = 1
+
+  const MAJOR_RISK_CODE = 'C'
+  const ISSUE_LEVEL_ORDER = ['L', 'M', 'H', 'C']
+  const PRIMARY_RESPONSIBLE_PUSH_PAGE = '/pages/taskReply/index'
+  const DETAIL_PUSH_PAGE = '/pages/taskView/index'
+  const PUBLISH_TASK_PHOTOS_KEY = 'publish_task_startup_photos'
+  const PUBLISH_TASK_SCAN_RESULT_KEY = 'publish_task_startup_scan_result'
+
+  /** 人员信息来源标记：scan=扫码自动填充，manual=用户手动录入 */
+  const PERSON_SOURCE = { EMPTY: '', SCAN: 'scan', MANUAL: 'manual' }
+
+  /** 人员数组的固定下标（替代老实现的 PERSON_FIELD_MAP 动态键） */
+  const P_ASSIGNEE = 0
+  const P_SECONDARY = 1
+  const P_SECRETARY = 2
+
+  /** 取小写扩展名；H5 的 blob: 路径、安卓 content:// 可能取不到，返回 '' 交给后端判定 */
+  function getFileExt(path) {
+    const clean = String(path || '').split('?')[0].split('#')[0]
+    const name = clean.substring(clean.lastIndexOf('/') + 1)
+    const dot = name.lastIndexOf('.')
+    if (dot < 0 || dot === name.length - 1) return ''
+    return name.substring(dot + 1).toLowerCase()
+  }
+
+  /** 拿文件大小：chooseImage 的回包自带 size，扫码带起的本地缓存路径没有，只能现查 */
+  function resolvePhotoSize(path, knownSize) {
+    if (typeof knownSize === 'number' && knownSize > 0) return Promise.resolve(knownSize)
+    return new Promise(resolve => {
+      uni.getFileInfo({
+        filePath: path,
+        success: res => resolve(res.size || 0),
+        fail: () => resolve(0)
+      })
+    })
+  }
+
+  /**
+   * 把上传失败的原因翻译成用户能行动的话。
+   * upload() 的 reject 值可能是 Error、字符串错误码（'500'）或数字码，
+   * 直接 e.message 会拿到 undefined —— 这也是过去一律提示「图片上传失败」的原因。
+   */
+  function describeUploadError(error) {
+    const raw = error && error.message ? error.message : typeof error === 'string' ? error : ''
+    if (/未找到图片地址/.test(raw)) return '已传到服务器，但接口没返回图片地址，请联系管理员核对上传接口'
+    if (/timeout|超时/i.test(raw)) return '网络超时，请检查网络后重试'
+    if (/Network Error|连接异常|连接失败/i.test(raw)) return '网络连接异常，请检查网络后重试'
+    if (/解析失败/.test(raw)) return '服务器响应异常，请稍后重试'
+    if (/^5\d\d$/.test(raw)) return '服务器处理失败，请稍后重试'
+    return raw || '请稍后重试'
+  }
+
+  /** 用户 ID 的提交形态。 */
+  function toUserIdValue(value) {
+    if (value === undefined || value === null) return null
+    const text = String(value).trim()
+    if (!text) return null
+    if (!/^\d+$/.test(text)) return text
+    const numeric = Number(text)
+    return Number.isSafeInteger(numeric) ? numeric : text
+  }
+
+  function getDefaultDeadlineDate() {
+    // 先按 UTC+8 取北京时间的日历日期，再取次日，避免受设备时区影响。
+    const beijingTomorrow = new Date(Date.now() + (8 + 24) * 60 * 60 * 1000)
+    return beijingTomorrow.toISOString().substring(0, 10)
+  }
+
+  function normalizeIssueEnums(list) {
+    const out = []
+    const source = Array.isArray(list) ? list : []
+    for (let i = 0; i < source.length; i++) {
+      const item = source[i]
+      const code = item && item.code ? String(item.code) : ''
+      const desc = item && item.desc ? String(item.desc) : ''
+      if (code && desc) out.push({ code: code, desc: desc })
+    }
+    return out
+  }
+
+  function sortIssueLevels(levels) {
+    const list = Array.isArray(levels) ? levels.slice() : []
+    return list.sort((a, b) => {
+      const ai = ISSUE_LEVEL_ORDER.indexOf(a.code)
+      const bi = ISSUE_LEVEL_ORDER.indexOf(b.code)
+      const an = ai === -1 ? Number.MAX_SAFE_INTEGER : ai
+      const bn = bi === -1 ? Number.MAX_SAFE_INTEGER : bi
+      return an - bn
+    })
+  }
+
+  function getListFromResponse(data) {
+    if (Array.isArray(data)) return data
+    if (!data || typeof data !== 'object') return []
+    const list = data.records || data.list || data.rows || data.items
+    return Array.isArray(list) ? list : []
+  }
+
+  /** 按候选键顺序取第一个非空值（替代老实现的 getFirstValue(source, keys) 动态键） */
+  function pickFirst(source) {
+    if (!source || typeof source !== 'object') return ''
+    const keys = ['checkpointId', 'checkpoint_id', 'id', 'pointId', 'checkPointId']
+    for (let i = 0; i < keys.length; i++) {
+      const value = source[keys[i]]
+      if (value !== undefined && value !== null && value !== '') return String(value)
+    }
+    return ''
+  }
+
+  function normalizeSpecialCheckList(data) {
+    const rows = getListFromResponse(data)
+    const out = []
+    for (let i = 0; i < rows.length; i++) {
+      const item = rows[i]
+      if (!item || typeof item !== 'object') {
+        out.push({ specialCheckId: item, specialCheckName: String(item || '') })
+        continue
+      }
+      const id = item.specialCheckId || item.special_check_id || item.id || item.checkId || ''
+      const name = item.specialCheckName || item.special_check_name || item.name || item.title || item.checkName || ''
+      if (!name && !id) continue
+      out.push({ specialCheckId: id, specialCheckName: name || String(id || '') })
+    }
+    return out
+  }
+
+  function parseQueryParams(text) {
+    const source = String(text || '')
+    const queryText = source.indexOf('?') >= 0 ? source.split('?').pop() : source
+    const result = {}
+    const pairs = queryText.split('&')
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i]
+      if (!pair) continue
+      const eq = pair.indexOf('=')
+      const rawKey = eq >= 0 ? pair.substring(0, eq) : pair
+      const rawValue = eq >= 0 ? pair.substring(eq + 1) : ''
+      if (!rawKey) continue
+      try {
+        result[decodeURIComponent(rawKey)] = decodeURIComponent(rawValue)
+      } catch (e) {
+        result[rawKey] = rawValue
+      }
+    }
+    return result
+  }
+
+  function parseCheckpointQrResult(result) {
+    const text = String(result || '').trim()
+    if (!text) return null
+
+    let data = null
+    try {
+      data = JSON.parse(text)
+    } catch (e) {
+      data = null
+    }
+
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const type = String(data.type || data.qrType || data.codeType || '').trim().toLowerCase()
+      if (type === 'dept') return null
+      if (type === 'point' || type === 'checkpoint') {
+        return { checkpointId: pickFirst(data) }
+      }
+    }
+
+    if (data !== null && (typeof data !== 'object' || Array.isArray(data))) {
+      data = { checkpointId: text }
+    }
+
+    if (!data) {
+      const matched = text.match(/\/checkpoint\/scanPointQr\/([^/?#&\s]+)/i)
+      if (matched) data = { checkpointId: matched[1] }
+    }
+
+    if (!data && (text.indexOf('?') >= 0 || text.indexOf('&') >= 0)) {
+      data = parseQueryParams(text)
+    }
+
+    if (!data) data = { checkpointId: text }
+    return { checkpointId: pickFirst(data) }
+  }
+
+  /** 浅拷贝（.uvue 里不用对象展开，见文件头第 1 条） */
+  function shallowCopy(src) {
+    const out = {}
+    if (src && typeof src === 'object') {
+      Object.keys(src).forEach(k => {
+        out[k] = src[k]
+      })
+    }
+    return out
+  }
+
+  function mergeObjects(base, extra) {
+    const out = {}
+    if (base && typeof base === 'object') {
+      Object.keys(base).forEach(k => {
+        out[k] = base[k]
+      })
+    }
+    if (extra && typeof extra === 'object') {
+      Object.keys(extra).forEach(k => {
+        out[k] = extra[k]
+      })
+    }
+    return out
+  }
+
+  function createPerson(type, label, required, tip) {
+    return {
+      type: type,
+      label: label,
+      required: required,
+      tip: tip,
+      name: '',
+      userId: null,
+      source: PERSON_SOURCE.EMPTY,
+      candidates: [],
+      searching: false,
+      searched: false,
+      dropdown: false,
+      /** 检索防抖定时器 / 请求序号（挂在人身上，避免按 type 索引的全局表） */
+      _timer: null,
+      _seq: 0
+    }
+  }
+
+  /** 表单主体 */
+  const taskDescription = ref('')
+  const rectificationMeasures = ref('')
+  const photos = ref([])
+  const photoBusy = ref(false)
+  const uploadedPhotos = computed(() => photos.value.map(photo => photo.path))
+  const draftAvailable = ref(false)
+  let draft = null
+  let draftClosed = false
+  const maxPhotoCount = MAX_PHOTO_COUNT
+
+  const issueType = ref('')
+  const issueTypeCode = ref('')
+  const issueTypeIndex = ref(-1)
+  const issueTypeOptions = ref([])
+  const issueTypes = ref([])
+  /**
+   * 用户**实际输入**的关键字（与 issueType 分离）。
+   *
+   * issueType 是"输入框里的文本"，它同时承载两种语义：用户正在搜的词、以及选中后回填的类型名。
+   * 若直接用 issueType 过滤候选，选完「消防设施隐患」后再点开面板，列表只剩这一条，
+   * 想换类型必须先删字 —— 这正是"选过之后要删掉才能再选"的成因。
+   * 拆出 issueKeyword 后：只有用户打字才过滤；选中/程序带入一律清空，面板始终给全量并高亮当前值。
+   */
+  const issueKeyword = ref('')
+  /**
+   * 隐患类型字典的加载状态：'loading' | 'ok' | 'failed'。
+   * 必须显式建模 —— 下拉面板改成就地展开后，「面板打开但一条都没有」有三种成因
+   * （还在加载 / 字典为空或接口失败 / 关键字无匹配），不给状态就只能让用户看一个空框。
+   */
+  const issueEnumsState = ref('loading')
+  const severityOptions = ref([])
+  const severityLevel = ref('')
+  const showIssueDropdown = ref(false)
+
+  const isReported = ref(0)
+  const maintainer = ref('无')
+
+  // 截止时间：拆成日期 + 时间两段（uni-app x 没有 uni-datetime-picker）
+  const deadlineDate = ref(getDefaultDeadlineDate())
+  const deadlineTime = ref('00:00')
+  let deadlineCustomized = false
+
+  const checkpointId = ref(null)
+  const unitName = ref('')
+  const buildingName = ref('')
+  const buildingId = ref('')
+  const buildingFloor = ref('')
+  const roomNum = ref('')
+  const checkpointName = ref('')
+  const checkpointLocation = ref('')
+  const pointPurpose = ref('')
+  const pointPurposeId = ref('')
+  const pointLevelId = ref('')
+  const checkInspection = ref('')
+  const statue = ref('')
+
+  // 检查点标签项（一级匹配结果）
+  const tagItems = ref([])
+  const tagItemsLoading = ref(false)
+  const tagItemsLoaded = ref(false)
+  const tagLoadedCheckpointId = ref('')
+  const selectedTagId = ref('')
+  const selectedTagName = ref('')
+  const tagMatchHint = ref('')
+
+  const specialCheckList = ref([])
+  const specialCheckId = ref(null)
+  const specialCheckName = ref('')
+  const specialCheckIndex = ref(-1)
+  const specialCheckLoading = ref(false)
+
+  const publishRoleKey = ref('')
+
+  const showCheckpointModal = ref(false)
+  const activeCheckpointId = ref('')
+  /** 'scan' —— 扫码进入，检查点由二维码唯一确定 → 卡片自动填充、不展示手动选择入口 */
+  const checkpointEnterMode = ref('manual')
+  /** 扫码进入时随卡片一起带下去的完整检查点数据（scanPointQr 原样结果，已归一化）。 */
+  const activeCheckpointPrefill = ref(null)
+
+  const aiDescGenerated = ref(false)
+  const aiRectGenerated = ref(false)
+
+  const persons = ref([
+    createPerson('assignee', '责任人', true, ''),
+    createPerson('secondary', '二级责任人', false, ''),
+    createPerson('secretary', '学院领导', false, '如若超时将上报学院领导')
+  ])
+
+  /** 页面是否已卸载（水印 / 启动载荷的异步回调要据此放弃） */
+  let pageUnloaded = false
+  /** 提交防重入 */
+  let submitting = false
+  /** 当前账号的水印信息（团队 / 姓名 / 时间） */
+  const watermarkData = reactive(shallowCopy(getStoredWatermarkSettings().watermarkData))
+
+  /**
+   * 水印 canvas 的宿主 shim。
+   * utils/watermark-helper.js#addWatermarkToPhoto 需要 `ctxThis.uploadCanvasWidth/Height`
+   * 与 `ctxThis.$nextTick` —— 组合式里没有 this，用 reactive 对象顶上：
+   * 尺寸变化要能驱动 canvas 的 :style，所以必须是 reactive 而不是普通对象。
+   */
+  const canvasCtx = reactive({
+    uploadCanvasWidth: 0,
+    uploadCanvasHeight: 0,
+    $nextTick: cb => nextTick(cb)
+  })
+
+  const canvasStyle = computed(
+    () =>
+      'width:' + canvasCtx.uploadCanvasWidth + 'px;' +
+      'height:' + canvasCtx.uploadCanvasHeight + 'px;' +
+      'position:fixed;left:-9999px;top:-9999px;'
+  )
+
+  const buildingCheckpointName = computed(() => {
+    if (buildingName.value && checkpointName.value) return buildingName.value + checkpointName.value
+    return buildingName.value || checkpointName.value || ''
+  })
+
+  /**
+   * 检查点名称（展示用）：单位名称 · 所属楼宇 · 房间号。
+   * 与 app-checkpoint-popup 共用 formatCheckpointAddress，避免两处各拼一套口径；
+   * 三段全空时该函数回退到 checkpointName，保证降级展示不为空。
+   */
+  const checkpointDisplayName = computed(() => {
+    // 显式构造成员，避免在 UTS 里向函数直接推入对象字面量时的类型推断问题
+    const parts = {
+      unitName: unitName.value,
+      buildingName: buildingName.value,
+      roomNum: roomNum.value,
+      checkpointName: checkpointName.value
+    }
+    return formatCheckpointAddress(parts)
+  })
+
+  const checkpointFallbackText = computed(
+    () => checkpointDisplayName.value || '未选择'
+  )
+
+  const noHazardSelected = ref(false)
+  const isNoHazard = computed(() => noHazardSelected.value || issueType.value === '无隐患')
+
+  function setInspectionResult(noHazard) {
+    noHazardSelected.value = noHazard
+    if (!noHazard && issueType.value === '无隐患') {
+      issueType.value = ''
+      issueTypeCode.value = ''
+      issueTypeIndex.value = -1
+      issueKeyword.value = ''
+    }
+  }
+
+  /** 界面上的格式/大小约束与代码里的校验共用同一常量，避免文案与实现漂移 */
+  const photoFormatText = computed(() => PHOTO_FORMAT_TEXT)
+  const photoMaxSizeText = computed(() => Math.round(MAX_PHOTO_SIZE / 1024 / 1024) + 'MB')
+
+  const filteredIssueTypes = computed(() => {
+    // 只按「用户输入的关键字」过滤，不按输入框当前文本 —— 后者在选中后被回填成类型名，
+    // 会让面板只剩一条，逼用户先删字才能换一个类型
+    const keyword = String(issueKeyword.value || '').trim()
+    if (!keyword) return issueTypeOptions.value
+    return issueTypeOptions.value.filter(
+      item => item.desc.indexOf(keyword) >= 0 || item.code.indexOf(keyword) >= 0
+    )
+  })
+
+  /** 下拉面板：单行高度与最大高度（rpx）。超出在面板内滚动，不把整页撑长 */
+  const ISSUE_DROPDOWN_ROW_HEIGHT = 84
+  // 8 行：改成弹层后下方不再有内容要挤，多给两行能少滚一屏
+  const ISSUE_DROPDOWN_MAX_HEIGHT = 672
+
+  /** 面板高度（rpx 数值）按候选条数自适应，最多 8 行 —— 条数少时不滚动也不留白 */
+  const issueDropdownHeightRpx = computed(() => {
+    const count = filteredIssueTypes.value.length
+    // 空态文案可能换行，给一行半的余量，避免文字被裁掉
+    const raw = count > 0 ? count * ISSUE_DROPDOWN_ROW_HEIGHT : 96
+    return raw > ISSUE_DROPDOWN_MAX_HEIGHT ? ISSUE_DROPDOWN_MAX_HEIGHT : raw
+  })
+
+  const issueDropdownHeight = computed(() => issueDropdownHeightRpx.value + 'rpx')
+
+  /**
+   * 列表内容实际高度（rpx）：每行 84rpx + 行间 1rpx 分隔线（首行不画线）。
+   * 不读 DOM —— App 端拿 scrollHeight 要等滚动事件，首屏/短列表根本不会触发，
+   * 而这里的行高是写死的常量，直接算比测量更可靠。
+   */
+  const issueDropdownContentRpx = computed(() => {
+    const count = filteredIssueTypes.value.length
+    if (count <= 0) return 96
+    return count * ISSUE_DROPDOWN_ROW_HEIGHT + (count - 1)
+  })
+
+  /** 下拉面板打开但无候选时显示的那句话（区分「加载中 / 加载失败 / 无匹配」） */
+  const dropdownEmptyText = computed(() => {
+    if (issueEnumsState.value === 'loading') return '隐患类型加载中…'
+    if (issueEnumsState.value === 'failed') return '隐患类型加载失败，点此重试'
+    if (!issueTypeOptions.value.length) return '隐患类型字典为空，点此重试'
+    return '无匹配项，可直接输入名称，或选择「无隐患」'
+  })
+
+  /** 标签区块是否展示：已成功加载，且该检查点确实配置了标签项 */
+  const tagSectionVisible = computed(
+    () => tagItemsLoaded.value && tagItems.value.length > 0
+  )
+
+  /** 必查标签项数量（区块标题角标） */
+  const requiredTagCount = computed(() => tagItems.value.filter(item => item.required).length)
+
+  /** 提交用的截止时间（格式与老实现一致：YYYY-MM-DD HH:mm:ss） */
+  const deadline = computed(() => deadlineDate.value + ' ' + deadlineTime.value + ':00')
+
+  watch(issueType, val => {
+    if (val === '消防设施隐患') {
+      isReported.value = 1
+      fetchRepairmen()
+    } else {
+      maintainer.value = '无'
+    }
+  })
+
+  const draftFields = {
+    taskDescription, rectificationMeasures, noHazardSelected, issueType, issueTypeCode,
+    severityLevel, isReported, aiDescGenerated, aiRectGenerated, deadlineDate, deadlineTime,
+    checkpointId, unitName, buildingName, buildingId, buildingFloor, roomNum, checkpointName,
+    checkpointLocation, pointPurpose, pointPurposeId, pointLevelId, checkInspection, statue,
+    selectedTagId, selectedTagName, specialCheckId, specialCheckName
+  }
+
+  function reportSnapshot() {
+    const fields = {}
+    Object.keys(draftFields).forEach(key => { fields[key] = draftFields[key].value })
+    return {
+      fields, photos: photos.value, deadlineCustomized,
+      persons: persons.value.map(person => ({ name: person.name, source: person.source, userId: person.userId }))
+    }
+  }
+
+  function saveReport() {
+    if (!draft || draftClosed || !draft.active()) return
+    const state = reportSnapshot()
+    if (!draftAvailable.value && !state.photos.length && !state.persons.some(p => p.name) &&
+        !checkpointId.value && !taskDescription.value && !rectificationMeasures.value &&
+        !noHazardSelected.value && !issueType.value && !deadlineCustomized &&
+        !specialCheckId.value && !isReported.value) return
+    draft.write(state)
+    draftAvailable.value = true
+  }
+
+  function saveReportQuietly() {
+    try { saveReport() } catch (err) {
+      uni.showToast({ title: '本机草稿保存失败，请检查可用空间', icon: 'none' })
+    }
+  }
+
+  function restoreReport() {
+    const state = draft.read()
+    if (!state || !state.fields) return
+    Object.keys(draftFields).forEach(key => {
+      if (state.fields[key] !== undefined) draftFields[key].value = state.fields[key]
+    })
+    deadlineCustomized = !!state.deadlineCustomized
+    if (Array.isArray(state.persons)) state.persons.forEach((saved, index) => {
+      if (saved && persons.value[index]) {
+        persons.value[index].name = saved.name || ''
+        persons.value[index].source = saved.source || PERSON_SOURCE.EMPTY
+        persons.value[index].userId = saved.userId || null
+      }
+    })
+    photos.value = (state.photos || []).filter(photo => photo && photo.path).map(photo => ({
+      ...photo, status: photo.url ? 'uploaded' : 'pending'
+    }))
+    draftAvailable.value = true
+    if (checkpointId.value) loadCheckpointTagItems(checkpointId.value, true)
+    uni.showToast({ title: '已恢复本次巡检草稿', icon: 'none' })
+  }
+
+  async function discardReport() {
+    if (submitting || photoBusy.value || !draft || !draft.active()) return
+    if (!await confirmDialog({ title: '放弃本次草稿？', content: '将清除本次填写内容和照片。', tone: 'danger', confirmText: '放弃草稿' })) return
+    if (submitting || photoBusy.value || !draft.active()) return
+    draft.clear(photos.value)
+    draftClosed = true
+    uni.navigateBack()
+  }
+
+  watch(reportSnapshot, saveReportQuietly, { deep: true })
+
+  onLoad(() => {
+    draft = openFieldDraft('publish', 'current')
+    try { restoreReport() } catch (error) {
+      uni.showToast({ title: '无法读取本机巡检草稿', icon: 'none' })
+    }
+    loadWatermarkUserInfo()
+    loadIssueEnums()
+    loadSpecialCheckList(false)
+    resolvePublishRole()
+    consumeStartupPayload()
+  })
+
+  // 账号身份变化后本页未必会被重新创建（各 tab 有独立页面栈），
+  // 发布身份要跟着 store 走，否则「由谁下发」会停在旧身份。
+  onShow(() => {
+    if (draft && !draft.active()) {
+      uni.reLaunch({ url: '/pages/home/index' })
+      return
+    }
+    refreshDefaultDeadline()
+    resolvePublishRole()
+  })
+
+  onHide(saveReportQuietly)
+
+  onUnload(() => {
+    saveReportQuietly()
+    if (draft) draft.dispose()
+    pageUnloaded = true
+    // 收尾：把还挂着的检索/失焦定时器清掉，避免卸载后回调仍去改已释放的响应式对象
+    for (let i = 0; i < persons.value.length; i++) {
+      const p = persons.value[i]
+      if (p._timer) {
+        clearTimeout(p._timer)
+        p._timer = null
+      }
+      if (p._blurTimer) {
+        clearTimeout(p._blurTimer)
+        p._blurTimer = null
+      }
+    }
+  })
+
+  /** 记录当前账号的发布身份（只写 publishRoleKey，不再解析下级角色）。 */
+  function resolvePublishRole() {
+    let roleKey = ''
+    try {
+      roleKey = useUserStore().accountRoleKey || ''
+    } catch (e) {
+      roleKey = ''
+    }
+    const role = getSafetyRole(roleKey)
+    publishRoleKey.value = role ? role.key : ''
+  }
+
+  // ---------- 启动载荷 ----------
+  function consumeStartupPayload() {
+    const photoPaths = takeStartupPhotoPaths()
+    const scanResult = takeStartupScanResult()
+    if (!photoPaths.length && !scanResult) return
+
+    nextTick(() => {
+      setTimeout(() => {
+        if (pageUnloaded) return
+        if (photoPaths.length) {
+          handleSelectedPhotos(photoPaths)
+          return
+        }
+        handleScanResultText(scanResult)
+      }, 300)
+    })
+  }
+
+  function takeStartupPhotoPaths() {
+    const value = uni.getStorageSync(PUBLISH_TASK_PHOTOS_KEY)
+    uni.removeStorageSync(PUBLISH_TASK_PHOTOS_KEY)
+    if (!Array.isArray(value)) return []
+    return value.filter(Boolean)
+  }
+
+  function takeStartupScanResult() {
+    const value = uni.getStorageSync(PUBLISH_TASK_SCAN_RESULT_KEY)
+    uni.removeStorageSync(PUBLISH_TASK_SCAN_RESULT_KEY)
+    return value || ''
+  }
+
+  // ---------- 输入事件 ----------
+  function onDescInput(event) {
+    const value = event && event.detail ? event.detail.value : ''
+    taskDescription.value = value === undefined || value === null ? '' : String(value)
+    // 输入检查内容时自动匹配标签项（二级匹配）
+    autoMatchTagByInput(taskDescription.value)
+  }
+
+  function onRectInput(event) {
+    const value = event && event.detail ? event.detail.value : ''
+    rectificationMeasures.value = value === undefined || value === null ? '' : String(value)
+  }
+
+  /**
+   * 箭头点击：打开隐患类型选择弹层。
+   * 弹层是模态的（有遮罩），所以只留「打开 / 关闭」两个动作，不再是 toggle ——
+   * 弹层打开时箭头本身被遮罩盖住，toggle 的另一半永远点不到。
+   */
+  function openIssueTypePicker() {
+    // 键盘如果还立着，会把底部弹层顶掉一截；先收起来再展开
+    try {
+      uni.hideKeyboard()
+    } catch (err) {
+    }
+    resetIssueDropdownScroll()
+    showIssueDropdown.value = true
+  }
+
+  function closeIssueTypePicker() {
+    showIssueDropdown.value = false
+  }
+
+  /** 弹层里点「显示全部」：清掉输入框带过来的筛选关键字，回到全量字典 */
+  function clearIssueKeyword() {
+    issueKeyword.value = ''
+  }
+
+  /** 遮罩层的 touchmove 占位：只用于阻断背后页面滚动（同 app-dialog / app-time-wheel-picker） */
+  function noop() {
+  }
+
+  /**
+   * 隐患类型面板 · 手势边界处理
+   *
+   * 现象：列表滑到顶/底后继续拖，页面跟着一起滑（滚动链）。
+   * 为什么不能一刀切写 @touchmove.stop.prevent：那会把列表自己的滚动也拦掉，
+   * 十几条类型就再也翻不动了。所以改成**只在列表已到边界、且手指还在往同一方向拖时**
+   * 才调 preventDefault —— 列表还有滚动余量时一律放行。
+   * （uni-app x 4.51+ 在 App 端支持 touch 事件通过 preventDefault 阻止滚动）
+   */
+  let issueListScrollTop = 0
+  let issueListScrollHeight = 0
+  let issueDragLastY = 0
+
+  function touchY(e) {
+    const touches = (e && e.touches) || (e && e.changedTouches) || []
+    if (!touches.length) return 0
+    const t = touches[0]
+    if (typeof t.clientY === 'number') return t.clientY
+    if (typeof t.pageY === 'number') return t.pageY
+    return 0
+  }
+
+  /** 记录手指起点：没有起点就算不出方向，边界判断会永远放行 */
+  function onIssueDropdownTouchStart(e) {
+    issueDragLastY = touchY(e)
+  }
+
+  /** 列表滚动位置：只用于判断「是否已经到顶/到底」 */
+  function onIssueDropdownScroll(e) {
+    const detail = e && e.detail
+    if (!detail) return
+    issueListScrollTop = Number(detail.scrollTop) || 0
+    const height = Number(detail.scrollHeight) || 0
+    if (height > 0) issueListScrollHeight = height
+  }
+
+  function onIssueDropdownTouchMove(e) {
+    const y = touchY(e)
+    if (y === 0) return
+    const dy = y - issueDragLastY
+    issueDragLastY = y
+    if (dy === 0) return
+    if (!isIssueListAtEdge(dy)) return
+    if (!e) return
+    // 老版本没有 preventDefault：降级为「什么都不做」，与修复前表现一致，不会更糟
+    try {
+      e.preventDefault()
+    } catch (err) {
+    }
+  }
+
+  /**
+   * 列表是否已在本次拖动方向上到边界。
+   * 「内容装得下」的情况一律算到边界：列表自身没有滚动能力，不拦就会一拖就带动页面。
+   */
+  function isIssueListAtEdge(dy) {
+    const boxPx = rpx2px(issueDropdownHeightRpx.value)
+    // 优先用滚动事件报上来的真实内容高度（px）；还没滚过时退回按行高算的值
+    const contentPx = issueListScrollHeight > 0 ? issueListScrollHeight : rpx2px(issueDropdownContentRpx.value)
+    if (contentPx <= boxPx + 1) return true
+    if (dy > 0 && issueListScrollTop <= 0) return true
+    if (dy < 0 && issueListScrollTop + boxPx >= contentPx - 1) return true
+    return false
+  }
+
+  /** 收起面板时把滚动位置归零，否则下次展开的边界判断会用上一次的旧值 */
+  function resetIssueDropdownScroll() {
+    issueListScrollTop = 0
+    issueListScrollHeight = 0
+    issueDragLastY = 0
+  }
+
+  watch(showIssueDropdown, open => {
+    if (!open) resetIssueDropdownScroll()
+  })
+
+  /** 空态行点击：加载中忽略；失败或字典为空时重试；有字典只是无匹配则不动（提示已写在文案里） */
+  function onDropdownEmptyTap() {
+    if (issueEnumsState.value === 'loading') return
+    if (issueEnumsState.value === 'ok' && issueTypeOptions.value.length) return
+    loadIssueEnums()
+  }
+
+  function onIssueTypeInput(event) {
+    const value = event && event.detail ? event.detail.value : ''
+    issueType.value = value === undefined || value === null ? '' : String(value)
+    // 用户真的在打字 → 用它过滤候选（这是唯一会修改 issueKeyword 的入口）。
+    // 打完字点箭头，弹层直接按这个关键字过滤，不必再输一遍
+    issueKeyword.value = String(issueType.value)
+    issueTypeCode.value = ''
+    issueTypeIndex.value = -1
+  }
+
+  /** 候选项是否等于当前已选项（用于高亮与打勾）。按 desc 比较：字典项没有稳定主键，desc 是唯一展示值 */
+  function isIssueTypeSelected(item) {
+    if (!item) return false
+    const current = String(issueType.value || '').trim()
+    if (!current) return false
+    return current === String(item.desc || '').trim()
+  }
+
+  function selectIssueType(item) {
+    if (!item) return
+    if (item.desc === '无隐患') {
+      setInspectionResult(true)
+      closeIssueTypePicker()
+      return
+    }
+    issueType.value = item.desc
+    issueTypeCode.value = item.code
+    issueTypeIndex.value = issueTypeOptions.value.findIndex(o => o.code === item.code)
+    // 选中后清空关键字：再次点开面板应看到全部类型（并高亮当前项），
+    // 而不是被刚选中的名字过滤成一条
+    issueKeyword.value = ''
+    showIssueDropdown.value = false
+    // 消防设施隐患自动勾选上报安全处，并获取维保人
+    if (item.desc === '消防设施隐患') {
+      isReported.value = 1
+      fetchRepairmen()
+    } else {
+      maintainer.value = '无'
+    }
+  }
+
+  function fetchRepairmen() {
+    return getRepairmenList()
+      .then(res => {
+        const list = res && res.data ? res.data : res && res.rows ? res.rows : []
+        if (Array.isArray(list) && list.length > 0) {
+          const names = list.map(item => item.nickName || '').filter(Boolean)
+          maintainer.value = names.length ? names.join('、') : '无'
+        } else {
+          maintainer.value = '无'
+        }
+      })
+      .catch(() => {
+        maintainer.value = '无'
+      })
+  }
+
+  function toggleReported() {
+    isReported.value = isReported.value === 1 ? 0 : 1
+  }
+
+  // ---------- 严重等级 ----------
+  function severityBtnClass(key) {
+    const active = severityLevel.value === key
+    return {
+      'severity-btn--active': active && key !== MAJOR_RISK_CODE,
+      'severity-btn--danger': active && key === MAJOR_RISK_CODE
+    }
+  }
+
+  function severityBtnTextClass(key) {
+    const active = severityLevel.value === key
+    return {
+      'severity-btn-text--active': active
+    }
+  }
+
+  function onSeveritySelect(level) {
+    severityLevel.value = level
+  }
+
+  function getSeverityLabel(level) {
+    const normalizedLevel = level === 'E' ? MAJOR_RISK_CODE : level
+    const option = findSeverityOption(normalizedLevel, level)
+    return option && option.label ? option.label : level || '未知'
+  }
+
+  function normalizeSeverityLevel(level) {
+    const normalizedLevel = level === 'E' ? MAJOR_RISK_CODE : level
+    const option = findSeverityOption(normalizedLevel, level)
+    return option && option.key ? option.key : normalizedLevel
+  }
+
+  /** 选项反查：码值 → 字典原文 → 展示文案，三者都要认。 */
+  function findSeverityOption(key, originalValue) {
+    const options = severityOptions.value || []
+    let hit = options.find(item => item.key === key)
+    if (hit) return hit
+    hit = options.find(item => item.rawLabel === originalValue)
+    if (hit) return hit
+    hit = options.find(item => item.label === originalValue)
+    return hit || null
+  }
+
+  // ---------- 照片 ----------
+  /** 添加入口：拍照 / 相册由系统选择器决定，这里只负责数量闸门 */
+  async function handleAddPhoto(options) {
+    if (photoBusy.value || submitting || draftClosed || !draft || !draft.active()) return
+    const opts = options || {}
+    const remainingCount = maxPhotoCount - uploadedPhotos.value.length
+    if (remainingCount <= 0) {
+      uni.showToast({ title: '最多上传 ' + maxPhotoCount + ' 张照片', icon: 'none' })
+      return
+    }
+    const sourceType = Array.isArray(opts.sourceType) ? opts.sourceType : ['camera', 'album']
+    const picked = await choosePhotos(remainingCount, sourceType)
+    if (!picked.length) return
+    await handleSelectedPhotos(picked)
+  }
+
+  async function handleSelectedPhotos(items) {
+    if (photoBusy.value || submitting || !draft || !draft.active() || draftClosed) return
+    photoBusy.value = true
+    try {
+      await addSelectedPhotos(items)
+    } catch (err) {
+      if (draft.active()) uni.showToast({ title: err.message || '保存照片失败，请检查存储空间', icon: 'none' })
+    } finally {
+      photoBusy.value = false
+    }
+  }
+
+  async function addSelectedPhotos(items) {
+    const source = Array.isArray(items) ? items : []
+    const remainingCount = maxPhotoCount - uploadedPhotos.value.length
+    if (remainingCount <= 0) {
+      uni.showToast({ title: '最多上传 ' + maxPhotoCount + ' 张照片', icon: 'none' })
+      return
+    }
+
+    if (source.length > remainingCount) {
+      uni.showToast({
+        title: '最多还能添加 ' + remainingCount + ' 张，已截取前 ' + remainingCount + ' 张',
+        icon: 'none'
+      })
+    }
+    const selected = source.slice(0, remainingCount)
+    if (!selected.length) return
+
+    // ---- 1. 前置校验：格式 + 大小 ----
+    const validated = await validatePhotos(selected)
+    const valid = validated.valid
+    const rejected = validated.rejected
+    if (rejected.length) {
+      const lines = rejected.map(item => item.index + 1 + '. ' + item.reason).join('\n')
+      await alertDialog({
+        title: '部分照片无法上传',
+        content:
+          '以下照片不符合上传要求，已跳过：\n' + lines + '\n\n要求：' +
+          PHOTO_FORMAT_TEXT + '，单张不超过 ' + photoMaxSizeText.value,
+        tone: 'warning'
+      })
+    }
+    if (!valid.length) return
+
+    // 先保存全部原图，再发出网络请求，弱网下也可离开页面。
+    const watermark = buildWatermarkPayload({ data: watermarkData, location: checkpointLocation.value })
+    const added = []
+    for (const path of valid) {
+      if (!draft.active()) return
+      const photo = await keepDraftPhoto(path, watermark)
+      if (!draft.active()) {
+        removeDraftPhotoFile(photo)
+        return
+      }
+      photos.value.push(photo)
+      saveReport()
+      added.push(photos.value[photos.value.length - 1])
+    }
+    let failures = 0
+    let lastError = ''
+    for (const photo of added) {
+      if (!draft.active()) return
+      try { await uploadQueuedPhoto(photo) } catch (err) {
+        if (!draft.active()) return
+        failures++
+        lastError = err.message || ''
+      }
+    }
+    if (!draft.active()) return
+    if (failures) {
+      uni.showToast({ title: lastError || (failures + ' 张照片待重试'), icon: 'none' })
+      return
+    }
+    // #ifndef APP-IOS
+    if (!isNoHazard.value && await confirmDialog({
+      title: '照片处理', content: '照片已上传，是否立即识别安全隐患？',
+      tone: 'primary', confirmText: 'AI识别', cancelText: '暂时不识别'
+    }) && draft.active()) await analyzePhotosWithAI(added.map(photo => photo.path), null)
+    // #endif
+  }
+
+  async function uploadQueuedPhoto(photo) {
+    const upload = (path, watermark) => uploadOnePhoto(path, photos.value.indexOf(photo), photos.value.length, watermark)
+    const result = await sendDraftPhoto(photo, upload, saveReport, draft.active)
+    if (result && photo.watermark && result.watermarked === false) notifyWatermarkMiss(1, photo.url)
+  }
+
+  async function retryPhoto(photo) {
+    if (!draft || !draft.active() || photo.url || photoBusy.value || submitting || draftClosed) return
+    photoBusy.value = true
+    try { await uploadQueuedPhoto(photo) } catch (err) {
+      if (draft.active()) uni.showToast({ title: err.message || '上传失败，请重试', icon: 'none' })
+    } finally {
+      photoBusy.value = false
+    }
+  }
+
+  /**
+   * 逐张校验格式与大小。
+   * 扩展名取不到的（H5 的 blob:、安卓 content://）**不拦**，交给后端判，
+   * 否则会把本可上传的照片挡在门口。
+   */
+  async function validatePhotos(items) {
+    const valid = []
+    const rejected = []
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      const path = typeof item === 'string' ? item : item && item.path ? item.path : ''
+      if (!path) continue
+
+      const ext = getFileExt(path)
+      if (ext && PHOTO_ALLOWED_EXTS.indexOf(ext) < 0) {
+        rejected.push({
+          index: i,
+          reason: '格式不支持（' + ext.toUpperCase() + '），仅支持 ' + PHOTO_FORMAT_TEXT
+        })
+        continue
+      }
+
+      const size = await resolvePhotoSize(path, typeof item === 'string' ? 0 : item.size)
+      if (size > MAX_PHOTO_SIZE) {
+        rejected.push({
+          index: i,
+          reason: '超过 ' + photoMaxSizeText.value + '（当前 ' + (size / 1024 / 1024).toFixed(1) + 'MB）'
+        })
+        continue
+      }
+      valid.push(path)
+    }
+    return { valid: valid, rejected: rejected }
+  }
+
+  function choosePhotos(count, sourceType) {
+    return new Promise(resolve => {
+      uni.chooseImage({
+        count: count,
+        sizeType: ['compressed'],
+        sourceType: Array.isArray(sourceType) ? sourceType : ['camera', 'album'],
+        success: res => {
+          const paths = res.tempFilePaths || []
+          const files = res.tempFiles || []
+          // 带上 size：后面校验大小要用，避免再多一次 getFileInfo
+          const out = []
+          for (let i = 0; i < paths.length; i++) {
+            out.push({ path: paths[i], size: (files[i] && files[i].size) || 0 })
+          }
+          resolve(out)
+        },
+        fail: err => {
+          // 用户主动取消不该弹提示；没权限 / 相机不可用则必须说清楚，否则就是"点了没反应"
+          const message = (err && err.errMsg) || ''
+          if (!/cancel/i.test(message)) {
+            uni.showToast({ title: '无法打开相机或相册，请检查系统权限', icon: 'none' })
+          }
+          resolve([])
+        }
+      })
+    })
+  }
+
+  /**
+   * 水印已迁到后端合成（2026-11-03）。
+   *
+   * 这里原来有两个函数：
+   *   · getWatermarkOptions() —— 在本地算出要画哪几行字 + 样式
+   *   · addWatermarks()       —— 逐张调 canvas 重绘，产出带水印的本地文件
+   * 现在统一被 utils/watermark-helper.js#buildWatermarkPayload() + 后端叠加取代：
+   * 前端只负责把「团队/人/时间/位置」这一份文本交给上传接口，像素处理全部由服务端完成。
+   * 页面里的 <canvas> 与 canvasCtx 暂时保留（已不参与流程），仅为回滚留一条退路。
+   */
+
+  async function uploadOnePhoto(path, index, total, watermark) {
+    const sessionVersion = getSessionVersion()
+    let lastError = null
+    for (let attempt = 0; attempt <= PHOTO_UPLOAD_RETRY; attempt++) {
+      if (sessionVersion !== getSessionVersion()) throw createSessionChangedError()
+      try {
+        // watermark 为空串时接口按"不叠水印"处理，原图入库（与后端约定一致）
+        const result = await uploadIssueImage(path, { watermark })
+        if (!result || !result.url) throw new Error('服务器未返回图片地址')
+        return result
+      } catch (e) {
+        if (e && e.sessionChanged) throw e
+        lastError = e
+        // 解析类错误重试也不会变好，直接中止避免白传
+        if (e && e.noRetry) break
+      }
+    }
+    const label = total > 1 ? '第 ' + (index + 1) + ' 张照片' : '照片'
+    throw new Error(label + '上传失败：' + describeUploadError(lastError))
+  }
+
+  function previewPhoto(i) {
+    uni.previewImage({ current: i, urls: uploadedPhotos.value })
+  }
+
+  function deletePhoto(i) {
+    if (photoBusy.value || submitting || draftClosed) return
+    const photo = photos.value[i]
+    confirmDialog({
+      title: '删除照片',
+      content: '确定删除这张照片吗？删除后需要重新拍照上传。',
+      tone: 'danger',
+      confirmText: '删除'
+    }).then(ok => {
+      if (!ok || photoBusy.value || submitting || draftClosed || !draft.active()) return
+      const at = photos.value.indexOf(photo)
+      if (at < 0) return
+      photos.value.splice(at, 1)
+      saveReport()
+      removeDraftPhotoFile(photo)
+    })
+  }
+
+  // ---------- 人员信息（手动输入 / 检索匹配 / 扫码填充） ----------
+  function onPersonInput(p, event) {
+    if (!p) return
+    const value = event && event.detail && event.detail.value !== undefined ? event.detail.value : ''
+    p.name = value === undefined || value === null ? '' : String(value)
+    p.userId = null
+    p.source = PERSON_SOURCE.MANUAL
+    p.dropdown = true
+    scheduleSearchPerson(p, p.name, 320)
+  }
+
+  /** 聚焦：若已有姓名但还没检索过，补一次检索，避免下拉为空 */
+  function onPersonFocus(p) {
+    if (!p) return
+    p.dropdown = true
+    const name = String(p.name || '').trim()
+    if (name && !p.candidates.length && !p.searching) {
+      scheduleSearchPerson(p, name, 0)
+    }
+  }
+
+  function onPersonBlur(p) {
+    if (!p) return
+    // ★ 定时器必须挂在行对象上并在 onUnload 清理（审计 P2-10）：
+    //   旧写法每失焦都新建一个匿名定时器，页面返回/提交后 220ms 仍会去改已卸载页面的状态，
+    //   连续快速进出还会累积多个未清理定时器。
+    if (p._blurTimer) clearTimeout(p._blurTimer)
+    p._blurTimer = setTimeout(() => {
+      p._blurTimer = null
+      if (pageUnloaded) return
+      p.dropdown = false
+    }, 220)
+    bindPersonIfExactName(p)
+  }
+
+  /** 下拉是否展示：检索中 / 有候选 / 已检索但无结果，三态都要给用户反馈 */
+  function isPersonDropdownVisible(p) {
+    if (!p || !p.dropdown) return false
+    if (p.searching) return true
+    if (p.candidates.length) return true
+    return p.searched
+  }
+
+  /** 输入防抖：停止输入 320ms 后再请求，避免逐字打字打出十几次请求 */
+  function scheduleSearchPerson(p, keyword, delay) {
+    if (p._timer) clearTimeout(p._timer)
+    const kw = String(keyword || '').trim()
+    if (!kw) {
+      p.candidates = []
+      p.searching = false
+      p.searched = false
+      return
+    }
+    p.searching = true
+    p._timer = setTimeout(() => {
+      p._timer = null
+      searchPersons(p, kw)
+    }, delay)
+  }
+
+  /** 检索人员并把结果落到界面状态。 */
+  async function searchPersons(p, keyword) {
+    const kw = String(keyword || '').trim()
+    if (!kw) {
+      p.candidates = []
+      p.searching = false
+      p.searched = false
+      return []
+    }
+    p._seq = (p._seq || 0) + 1
+    const seq = p._seq
+    p.searching = true
+    try {
+      const list = await fetchPersonCandidates(kw)
+      if (p._seq !== seq) return []
+      p.candidates = list
+      p.searched = true
+      return list
+    } catch (e) {
+      if (p._seq === seq) {
+        p.candidates = []
+        p.searched = true
+      }
+      return []
+    } finally {
+      if (p._seq === seq) p.searching = false
+    }
+  }
+
+  /**
+   * 拉取候选人员：任职名单（全校）+ 本部门用户（兜底），按 userId 去重。
+   */
+  async function fetchPersonCandidates(keyword) {
+    const kw = String(keyword || '').trim()
+    if (!kw) return []
+
+    const results = await Promise.all([
+      searchSafetyAppointments(kw).catch(() => []),
+      searchDeptUsers(kw).catch(() => [])
+    ])
+    const appointments = Array.isArray(results[0]) ? results[0] : []
+    const deptUsers = Array.isArray(results[1]) ? results[1] : []
+
+    const list = []
+    const seen = []
+    const push = (userId, userName, metaText) => {
+      const id = userId === undefined || userId === null ? '' : String(userId).trim()
+      const name = String(userName === undefined || userName === null ? '' : userName).trim()
+      if (!id || !name || seen.indexOf(id) >= 0) return
+      seen.push(id)
+      list.push({
+        userId: id,
+        userName: name,
+        metaText: String(metaText || '').trim()
+      })
+    }
+
+    // ① 任职名单：全校范围，userId 为字符串（不会丢精度），且带「单位 · 职位」
+    for (let i = 0; i < appointments.length; i++) {
+      const row = appointments[i]
+      if (!row || typeof row !== 'object') continue
+      if (String(row.status || 'active').toLowerCase() !== 'active') continue
+      const meta = [row.scopeName, row.positionName].filter(Boolean).join(' · ')
+      push(row.userId, row.userName, meta)
+    }
+
+    // ② 本部门用户兜底：覆盖任职名单之外的普通教职工（如检查点责任人）
+    for (let i = 0; i < deptUsers.length; i++) {
+      const row = deptUsers[i]
+      if (!row || typeof row !== 'object') continue
+      const rawId = row.userId
+      // 超过 2^53 的数值 ID 在 JSON 解析阶段就已丢精度 —— 宁可不出现在候选里，
+      // 也不能拿一个"看起来差不多"的数字把任务派给另一个人。
+      if (typeof rawId === 'number' && !Number.isSafeInteger(rawId)) continue
+      push(rawId, row.nickName || row.userName, row.deptName)
+    }
+
+    return list
+  }
+
+  /** 点击候选项：姓名 + 账号一起绑定 */
+  function selectPerson(p, candidate) {
+    if (!p || !candidate) return
+    bindPerson(p, candidate)
+    p.source = PERSON_SOURCE.MANUAL
+  }
+
+  /** 绑定人员账号（姓名与 userId 必须同时写入，缺一不可） */
+  function bindPerson(p, candidate) {
+    if (!p || !candidate) return
+    p.name = candidate.userName
+    p.userId = String(candidate.userId)
+    p.dropdown = false
+    p.candidates = []
+    p.searched = false
+    p.searching = false
+  }
+
+  /** 按「完整姓名精确命中唯一一人」自动绑定。 */
+  async function bindPersonIfExactName(p) {
+    if (!p) return
+    const name = String(p.name || '').trim()
+    if (!name || p.userId) return
+    const pending = searchPersons(p, name)
+    const seq = p._seq
+    const list = await pending
+    // 切换检查点、修改姓名或已选人后，旧检索结果不能重新绑定旧账号。
+    if (p._seq !== seq || p.userId || String(p.name || '').trim() !== name) return
+    const exact = (list || []).filter(item => item.userName === name)
+    if (exact.length === 1) bindPerson(p, exact[0])
+  }
+
+  /**
+   * 提交前确认责任人已绑定到真实账号 —— 本页派发的**唯一前置条件**。
+   * @returns {Promise<string>} '' = 通过；非空 = 直接展示给用户的原因
+   */
+  async function ensureAssigneeResolved() {
+    const p = persons.value[P_ASSIGNEE]
+    const name = String(p.name || '').trim()
+    if (!name) return '请填写责任人姓名'
+    if (p.userId) return ''
+
+    const pending = searchPersons(p, name)
+    const seq = p._seq
+    const list = await pending
+    if (p._seq !== seq || String(p.name || '').trim() !== name) {
+      return '检查点或责任人已变更，请核对后重新提交'
+    }
+    if (p.userId) return ''
+    const exact = (list || []).filter(item => item.userName === name)
+    if (exact.length === 1) {
+      bindPerson(p, exact[0])
+      return ''
+    }
+    p.dropdown = true
+    if (exact.length > 1) {
+      return (
+        '「' + name + '」匹配到 ' + exact.length +
+        ' 位人员，请从下拉列表中选择本次任务的责任人 —— 任务会派发给所选人员。'
+      )
+    }
+    return '未找到「' + name + '」对应的系统账号。请从下拉列表中选择正确的责任人，否则任务无法派发。'
+  }
+
+  /** 二级责任人 / 学院领导为选填：能精确匹配就顺手绑定，匹配不到不阻断提交 */
+  async function resolveOptionalPersons() {
+    const optional = [persons.value[P_SECONDARY], persons.value[P_SECRETARY]]
+    for (let i = 0; i < optional.length; i++) {
+      const p = optional[i]
+      const name = String(p.name || '').trim()
+      if (!name || p.userId) continue
+      try {
+        await bindPersonIfExactName(p)
+      } catch (e) {
+        // 选填项，失败不影响提交
+      }
+    }
+  }
+
+  // ---------- 检查点 ----------
+  /** 手动选择检查点（现场无二维码 / 扫码失败时的兜底入口） */
+  function openCheckpointPicker() {
+    checkpointEnterMode.value = 'manual'
+    activeCheckpointPrefill.value = null
+    activeCheckpointId.value = checkpointId.value || ''
+    showCheckpointModal.value = true
+  }
+
+  /** 关闭检查点卡片：顺手清掉扫码预填，避免下次手动打开时被陈旧数据顶替 */
+  function closeCheckpointModal() {
+    showCheckpointModal.value = false
+    activeCheckpointPrefill.value = null
+  }
+
+  // ---------- 水印用户信息 ----------
+  async function loadWatermarkUserInfo() {
+    watermarkData.datetime = getNowDatetime()
+    try {
+      const res = await getUserProfile()
+      const data = res ? res.data : null
+      if (data) {
+        const team = (data.dept && data.dept.deptName) || data.deptName
+        const user = data.nickName || data.userName
+        if (team) watermarkData.teamName = team
+        if (user) watermarkData.userName = user
+      }
+    } catch (e) {
+      // 取不到就用水印设置里已存的团队/姓名
+    }
+  }
+
+  // ---------- 扫码 ----------
+  /** 「扫一扫」按钮：原生扫码 → 楼栋码由 utils/app-scan 直接跳转，其余按检查点码处理 */
+  function onScanTap() {
+    return scanAndDispatch().then(result => {
+      // '' = 用户取消 / 已跳转学院总览
+      if (!result) return
+      return handleCheckpointScan(result)
+    })
+  }
+
+  /** 启动载荷里的扫码结果（不走 scanAndDispatch，需要自己判楼栋码） */
+  function handleScanResultText(result) {
+    if (!result) {
+      uni.showToast({ title: '扫码结果为空', icon: 'none' })
+      return
+    }
+    const deptQr = parseScanDeptQrResult(result)
+    if (deptQr && deptQr.deptId) {
+      uni.navigateTo({ url: buildCollegeOverviewUrl(deptQr.deptId) })
+      return
+    }
+    return handleCheckpointScan(result)
+  }
+
+  function handleCheckpointScan(result) {
+    const checkpoint = parseCheckpointQrResult(result)
+    if (!checkpoint || !checkpoint.checkpointId) {
+      uni.showToast({ title: '未识别到检查点信息', icon: 'none' })
+      return
+    }
+    return openCheckpointPageByScan(checkpoint)
+  }
+
+  async function openCheckpointPageByScan(checkpoint) {
+    uni.showLoading({ title: '校验检查点...', mask: true })
+    try {
+      const res = await scanPointQr(checkpoint.checkpointId, { silent: true })
+      const data = res && res.data ? res.data : res
+      const resolvedId = pickFirst(data) || checkpoint.checkpointId
+      // 归一化：以接口返回体为准，二维码解析出的字段作兜底（后端少返主键时仍能定位）；
+      // 响应体的各种包装形态（{data:[...]} / {checkpoint:{...}} 等）由归一化工具统一解包。
+      const qrFallback = shallowCopy(checkpoint)
+      qrFallback.checkpointId = resolvedId
+      checkpointEnterMode.value = 'scan'
+      activeCheckpointPrefill.value = normalizeCheckpoint(data, qrFallback)
+      activeCheckpointId.value = resolvedId
+      showCheckpointModal.value = true
+    } catch (error) {
+      const message =
+        typeof error === 'string' || typeof error === 'number' ? String(error) : error && error.message ? error.message : ''
+      uni.showToast({ title: message || '无权限扫描该学院检查点', icon: 'none' })
+    } finally {
+      uni.hideLoading()
+    }
+  }
+
+  function onCheckpointSave(checkpoint) {
+    applyCheckpointInfo(checkpoint || {})
+  }
+
+  function onCheckpointConfirm(checkpoint) {
+    applyCheckpointInfo(checkpoint || {})
+    closeCheckpointModal()
+  }
+
+  function applyCheckpointInfo(rawCheckpoint) {
+    // ★ 统一走归一化工具，消除「扫码 / 手动选择 / 周期巡检」三个入口的字段名差异。
+    //   历史问题：本方法原先只认 pointPurpose，而 app-checkpoint-popup 输出的是
+    //   pointPurposeDisplay，导致房间用途恒为空、界面显示「—」。
+    const cp = normalizeCheckpoint(rawCheckpoint || {})
+    const isSameCheckpoint = String(cp.checkpointId || '') === String(checkpointId.value || '')
+
+    checkpointId.value = cp.checkpointId || checkpointId.value
+    unitName.value = cp.unitName || cp.deptName || unitName.value
+    checkpointName.value = cp.checkpointName || checkpointName.value
+    buildingName.value = cp.buildingName || buildingName.value
+    buildingId.value = cp.buildingId || buildingId.value
+    buildingFloor.value = cp.buildingFloor !== '' ? cp.buildingFloor : buildingFloor.value
+    roomNum.value = cp.roomNum || roomNum.value
+    checkpointLocation.value = cp.checkpointLocation || checkpointLocation.value
+    pointPurpose.value = cp.pointPurpose || cp.pointPurposeDisplay || pointPurpose.value
+    pointPurposeId.value = cp.pointPurposeId !== '' ? cp.pointPurposeId : pointPurposeId.value
+    pointLevelId.value = cp.pointLevelId !== '' ? cp.pointLevelId : pointLevelId.value
+    checkInspection.value = cp.checkInspection || checkInspection.value
+    statue.value = cp.statue !== '' ? cp.statue : statue.value
+
+    // 人员信息（保持原有「手动输入优先」策略不变）
+    applyPersonFromCheckpoint(cp, persons.value[P_ASSIGNEE], !isSameCheckpoint)
+    applyPersonFromCheckpoint(cp, persons.value[P_SECONDARY], !isSameCheckpoint)
+    applyPersonFromCheckpoint(cp, persons.value[P_SECRETARY], !isSameCheckpoint)
+
+    maintainer.value = cp.maintainer || maintainer.value
+
+    // ★ 检查点变化后，重新拉取该检查点的标签项（一级匹配）
+    if (
+      checkpointId.value &&
+      String(checkpointId.value) !== String(tagLoadedCheckpointId.value || '')
+    ) {
+      loadCheckpointTagItems(checkpointId.value)
+    }
+  }
+
+  /** 将检查点返回的人员信息写入表单。 */
+  function applyPersonFromCheckpoint(cp, p, force) {
+    if (!cp || !p) return
+    // 三个角色在检查点返回体里的字段名各不相同，这里显式分支而不是拼 key 名 ——
+    // 组合式里没有 this，拼出来的 key 要去索引一个类型化的对象，容易在编译期出错
+    let scanName = ''
+    let rawUserId = null
+    if (p.type === 'assignee') {
+      scanName = String(cp.responsibleUserName || '').trim()
+      rawUserId = cp.responsibleUserId
+    } else if (p.type === 'secondary') {
+      scanName = String(cp.responsibleLevel2UserName || '').trim()
+      rawUserId = cp.responsibleLevel2UserId
+    } else {
+      scanName = String(cp.secretaryUserName || '').trim()
+      rawUserId = cp.secretaryUserId
+    }
+    const hasName = scanName !== ''
+    const hasUserId = rawUserId !== undefined && rawUserId !== null && rawUserId !== ''
+
+    const currentName = String(p.name || '').trim()
+    const isUserTyped = p.source === PERSON_SOURCE.MANUAL
+    const shouldKeepManual = isUserTyped && currentName && !force
+    if (shouldKeepManual) return
+
+    // 同一检查点的部分响应不覆盖现有人员；切换检查点则必须清除旧人员。
+    if (!force && !hasName && !hasUserId) return
+
+    if (p._timer) clearTimeout(p._timer)
+    if (p._blurTimer) clearTimeout(p._blurTimer)
+    p._timer = null
+    p._blurTimer = null
+    p._seq = (p._seq || 0) + 1
+
+    // 姓名和账号成对更新，防止新网格员姓名与上一个检查点的账号混用。
+    p.name = scanName
+    p.userId = hasUserId ? rawUserId : null
+
+    p.source = hasName || hasUserId ? PERSON_SOURCE.SCAN : PERSON_SOURCE.EMPTY
+    // 扫码结果覆盖本行时，顺手清掉该行未完成的手动检索状态，避免下拉里
+    // 还挂着上一个关键字的结果，让用户误以为扫码带来的人有多个候选。
+    p.candidates = []
+    p.searching = false
+    p.searched = false
+    p.dropdown = false
+  }
+
+  // ---------- 检查点标签项（一级 / 二级匹配） ----------
+  /** 标签项请求序号：连续扫 A（慢）再扫 B（快）时，A 的响应不能覆盖 B 的结果（审计 P2-10） */
+  let tagLoadSeq = 0
+
+  async function loadCheckpointTagItems(cpId, restoring = false) {
+    if (!cpId) return
+    const seq = ++tagLoadSeq
+    tagItemsLoading.value = true
+    try {
+      const res = await getCheckpointTagItems(cpId)
+      if (seq !== tagLoadSeq) return
+      const data = res && res.data ? res.data : res || {}
+      // 契约约定 data 为对象且含 tagItems；同时兼容后端直接返回数组的情况
+      const list = Array.isArray(data) ? data : Array.isArray(data.tagItems) ? data.tagItems : []
+
+      tagItems.value = normalizeTagItems(list)
+      tagItemsLoaded.value = true
+      tagLoadedCheckpointId.value = String(cpId)
+
+      // 切换检查点后清空上一次的标签选择，避免脏关联
+      if (!restoring || !tagItems.value.some(tag => String(tag.tagId) === String(selectedTagId.value))) {
+        selectedTagId.value = ''
+        selectedTagName.value = ''
+      }
+      tagMatchHint.value = ''
+    } catch (e) {
+      if (seq !== tagLoadSeq) return
+      // 静默降级：隐藏标签区块，隐患类型回退为全量字典
+      tagItems.value = []
+      tagItemsLoaded.value = false
+      tagLoadedCheckpointId.value = ''
+      console.warn('标签项加载失败，降级为全量隐患类型', e)
+    } finally {
+      if (seq === tagLoadSeq) tagItemsLoading.value = false
+    }
+  }
+
+  /** 二级匹配：用户输入的检查内容 → 标签项。 */
+  function autoMatchTagByInput(input) {
+    const text = String(input || '').trim()
+    tagMatchHint.value = ''
+    if (!text || !tagItems.value.length) return
+
+    const hit = matchTagItem(text, tagItems.value)
+    if (!hit) return
+
+    tagMatchHint.value = '已自动匹配标签项：' + hit.tag.tagName
+    if (!selectedTagId.value) applyTagItem(hit.tag, true)
+  }
+
+  /** 应用标签项：回填选中态，并自动推导隐患类型。 */
+  function applyTagItem(tag, auto) {
+    if (!tag) return
+    selectedTagId.value = tag.tagId
+    selectedTagName.value = tag.tagName
+
+    if (tag.hazardCode) {
+      const matched = issueTypeOptions.value.find(o => o.code === tag.hazardCode)
+      if (matched) {
+        issueType.value = matched.desc
+        issueTypeCode.value = matched.code
+        issueTypeIndex.value = issueTypeOptions.value.findIndex(o => o.code === matched.code)
+        // 程序带入视同"已选定"：清空关键字，面板展开时给全量候选
+        issueKeyword.value = ''
+        if (matched.desc === '消防设施隐患') {
+          isReported.value = 1
+          fetchRepairmen()
+        }
+      }
+    }
+
+    // 一键带内容：仅在任务描述为空时填入标签名，不覆盖用户已输入的内容
+    if (!String(taskDescription.value || '').trim()) {
+      taskDescription.value = tag.tagName
+    }
+  }
+
+  /** 点击标签 chip：已选中则取消，未选中则选中 */
+  function toggleTagItem(tag) {
+    if (!tag) return
+    if (String(selectedTagId.value) === String(tag.tagId)) {
+      selectedTagId.value = ''
+      selectedTagName.value = ''
+      return
+    }
+    applyTagItem(tag, false)
+  }
+
+  // ---------- 隐患类型 / 问题严重等级 ----------
+  /** 字典接口回包 → 数据体：兼容 {data:[...]}、{data:{rows:[]}}、直接数组 三种形态 */
+  function unwrapDictPayload(res) {
+    if (!res) return []
+    if (Array.isArray(res)) return res
+    const data = res.data
+    return data === undefined || data === null ? res : data
+  }
+
+  async function loadIssueEnums() {
+    issueEnumsState.value = 'loading'
+    try {
+      const results = await Promise.all([getHazardCategories(), getIssueLevels()])
+      const categoryRes = results[0]
+      const levelRes = results[1]
+
+      // 不再只认 `Array.isArray(res.data)`：字典接口若包一层 records/rows，
+      // 老写法会静默拿到空数组，界面上就是一个永远没有候选的输入框
+      const rawCategories = getListFromResponse(unwrapDictPayload(categoryRes))
+      const rawLevels = getListFromResponse(unwrapDictPayload(levelRes))
+
+      const issueCategories = normalizeIssueEnums(
+        rawCategories.map(item => ({ code: item.dictValue, desc: item.dictLabel }))
+      )
+      const issueLevels = sortIssueLevels(
+        normalizeIssueEnums(rawLevels.map(item => ({ code: item.dictValue, desc: item.dictLabel })))
+      )
+
+      if (issueCategories.length) {
+        issueTypeOptions.value = issueCategories
+        issueTypes.value = issueCategories.map(item => item.desc)
+      }
+
+      if (issueLevels.length) {
+        // label 由**码值**决定（保证第 4 级恒为「重大事故隐患」，不随字典文案漂移）；
+        // rawLabel 保留字典原文，供 getSeverityLabel / normalizeSeverityLevel
+        // 按原文反查选项（AI 回填、标签带入可能给的是字典原文或旧措辞）。
+        severityOptions.value = issueLevels.map(item => ({
+          key: item.code,
+          label: hazardLevelDisplay(item.code, item.desc),
+          rawLabel: item.desc
+        }))
+        if (!severityOptions.value.some(option => option.key === severityLevel.value)) severityLevel.value = issueLevels[0].code
+      }
+
+      // 类型字典为空即视为失败：提交时需要它，空着不提示只会让用户以为界面坏了
+      issueEnumsState.value = issueCategories.length ? 'ok' : 'failed'
+    } catch (e) {
+      // 字典取数失败：等级/类型保持空，提交时会被必填校验拦住；
+      // 状态置 failed，下拉面板会显示「加载失败，点此重试」而不是空框
+      issueEnumsState.value = 'failed'
+    }
+  }
+
+  // ---------- 专项检查 ----------
+  async function loadSpecialCheckList(force) {
+    if (specialCheckLoading.value) return
+    if (!force && specialCheckList.value.length) return
+    specialCheckLoading.value = true
+    try {
+      const res = await getUnfinishedSpecialChecks()
+      const list = normalizeSpecialCheckList(res && res.data ? res.data : res)
+      specialCheckList.value = list
+
+      if (specialCheckId.value) {
+        const selectedIndex = list.findIndex(
+          item => String(item.specialCheckId) === String(specialCheckId.value)
+        )
+        if (selectedIndex >= 0) {
+          specialCheckIndex.value = selectedIndex
+          specialCheckName.value = list[selectedIndex].specialCheckName
+        } else {
+          specialCheckId.value = null
+          specialCheckName.value = ''
+          specialCheckIndex.value = -1
+        }
+      }
+    } catch (e) {
+      specialCheckList.value = []
+    } finally {
+      specialCheckLoading.value = false
+    }
+  }
+
+  function onSpecialCheckChange(event) {
+    const idx = Number(event && event.detail ? event.detail.value : -1)
+    if (idx >= 0 && specialCheckList.value[idx]) {
+      const c = specialCheckList.value[idx]
+      specialCheckIndex.value = idx
+      specialCheckId.value = c.specialCheckId
+      specialCheckName.value = c.specialCheckName
+    } else {
+      specialCheckId.value = null
+      specialCheckName.value = ''
+      specialCheckIndex.value = -1
+    }
+  }
+
+  // ---------- 截止时间 ----------
+  function refreshDefaultDeadline() {
+    if (!deadlineCustomized) deadlineDate.value = getDefaultDeadlineDate()
+  }
+
+  function onDeadlineDateChange(event) {
+    const value = event && event.detail ? event.detail.value : ''
+    if (!value) return
+    deadlineDate.value = String(value)
+    deadlineCustomized = true
+  }
+
+  function onDeadlineTimeChange(event) {
+    const value = event && event.detail ? event.detail.value : ''
+    if (!value) return
+    deadlineTime.value = String(value)
+    deadlineCustomized = true
+  }
+
+  // ---------- AI 识别 ----------
+  // iOS 上架版：函数体整段不参与编译；保留函数签名与源码，
+  // 供 scripts/test-review-regressions.cjs 按签名抽取做回归断言。
+  async function analyzePhotosWithAI(photoPaths, singleIndex) {
+    // #ifndef APP-IOS
+    const sessionVersion = getSessionVersion()
+    const isSingle = singleIndex !== null && singleIndex !== undefined
+    const loadingTitle = isSingle ? '分析第' + (singleIndex + 1) + '张照片...' : '批量AI分析中...'
+    uni.showLoading({ title: loadingTitle, mask: true })
+
+    try {
+      const allParsedData = []
+      let errorCount = 0
+      /** 第一张失败的真实原因：全部失败时直接告诉用户，而不是笼统的「AI分析失败」 */
+      let firstErrorMsg = ''
+
+      for (let i = 0; i < photoPaths.length; i++) {
+        if (sessionVersion !== getSessionVersion()) throw createSessionChangedError()
+        try {
+          const result = await analyzeImage(photoPaths[i])
+          if (result && result.success && result.data) {
+            // 归一化已在 api/imageAnalysis.js 完成（后端返回泛型 Map，那里按别名收敛），
+            // 页面只负责收集。原来那段「兼容 Dify 的嵌套 text 解析」已随 Dify 下线删除。
+            allParsedData.push(result.data)
+          } else {
+            errorCount++
+            if (!firstErrorMsg) firstErrorMsg = (result && result.msg) || ''
+          }
+        } catch (error) {
+          if (error && error.sessionChanged) throw error
+          errorCount++
+          if (!firstErrorMsg && error && error.message) firstErrorMsg = error.message
+        }
+      }
+      uni.hideLoading()
+
+      if (allParsedData.length === 0) {
+        uni.showToast({ title: firstErrorMsg || 'AI分析失败，请重试', icon: 'none' })
+        return
+      }
+
+      // 构建弹窗内容
+      let modalContent = ''
+      for (let idx = 0; idx < allParsedData.length; idx++) {
+        const item = allParsedData[idx]
+        const level = getSeverityLabel(item.issueLevel)
+        const category = item.issueCategory || '安全隐患'
+        const desc = item.issueDesc || '无详细描述'
+        const suggestions =
+          item.ai_suggestions && Array.isArray(item.ai_suggestions)
+            ? item.ai_suggestions.map((s, i) => i + 1 + '. ' + s).join('\n')
+            : '无'
+
+        modalContent += '【发现问题 ' + (idx + 1) + '】\n'
+        modalContent += '问题类别：' + category + '\n'
+        modalContent += '风险等级：' + level + '\n'
+        modalContent += '问题描述：' + desc + '\n'
+        modalContent += '整改建议：\n' + suggestions + '\n\n'
+      }
+
+      if (errorCount > 0) {
+        modalContent += '\n（注：' + errorCount + '张照片分析失败，已自动忽略）'
+      }
+
+      // ★ 必须先关 loading：自绘弹窗不是原生的，盖不住系统 loading 遮罩
+      //   （原 showModal 是原生层，能压在 loading 上面）。不关的话用户会看到
+      //   "转圈还在转、弹窗躲在下面"。
+      uni.hideLoading()
+      const fill = await confirmDialog({
+        title: isSingle ? 'AI识别结果' : '批量识别结果',
+        content: modalContent,
+        tone: 'success',
+        confirmText: '确定填充',
+        cancelText: '仅复制'
+      })
+      if (sessionVersion !== getSessionVersion()) throw createSessionChangedError()
+      if (fill) {
+        smartFillForm(allParsedData)
+        uni.showToast({ title: 'AI识别已填充', icon: 'success' })
+      } else {
+        uni.setClipboardData({
+          data: modalContent,
+          success: () => uni.showToast({ title: '结果已复制', icon: 'success' })
+        })
+      }
+    } catch (error) {
+      uni.hideLoading()
+      if (error && error.sessionChanged) return
+      uni.showToast({
+        title: 'AI分析出错：' + (error && error.message ? error.message : ''),
+        icon: 'none',
+        duration: 3000
+      })
+    }
+    // #endif
+  }
+
+  // #ifndef APP-IOS
+  function smartFillForm(parsedDataList) {
+    if (!parsedDataList || parsedDataList.length === 0) return
+
+    // 1. 风险等级（取最高）
+    const priority = { C: 1, H: 2, M: 3, L: 4 }
+    let highestLevel = null
+    let bestPriority = Number.MAX_SAFE_INTEGER
+    for (let i = 0; i < parsedDataList.length; i++) {
+      const level = normalizeSeverityLevel(parsedDataList[i].issueLevel)
+      if (level && priority[level] && priority[level] < bestPriority) {
+        bestPriority = priority[level]
+        highestLevel = level
+      }
+    }
+    if (highestLevel) severityLevel.value = highestLevel
+
+    // 2. 隐患类型（AI填充，不满意可手动修改）
+    for (let i = 0; i < parsedDataList.length; i++) {
+      const item = parsedDataList[i]
+      if (!item.issueCategory) continue
+      const matched = matchIssueType(item.issueCategory)
+      if (matched) {
+        issueType.value = matched.desc
+        issueTypeCode.value = matched.code
+        issueTypeIndex.value = issueTypeOptions.value.findIndex(option => option.code === matched.code)
+        issueKeyword.value = ''
+      } else {
+        issueType.value = item.issueCategory
+        issueTypeCode.value = ''
+        issueTypeIndex.value = -1
+        issueKeyword.value = ''
+      }
+      break
+    }
+
+    // 3. 任务描述（AI填充，替换已有的占位内容）
+    let combinedDesc = ''
+    for (let i = 0; i < parsedDataList.length; i++) {
+      const item = parsedDataList[i]
+      if (item.issueDesc) combinedDesc += (combinedDesc ? '；' : '') + item.issueDesc
+    }
+    if (combinedDesc) {
+      const current = taskDescription.value.trim()
+      if (current && current !== '无' && current.indexOf(combinedDesc) < 0) {
+        taskDescription.value = current + ' ' + combinedDesc
+      } else {
+        taskDescription.value = combinedDesc
+      }
+      aiDescGenerated.value = true
+    }
+
+    // 4. 整改措施（合并所有建议，去重）
+    const allSugs = []
+    for (let i = 0; i < parsedDataList.length; i++) {
+      const item = parsedDataList[i]
+      if (item.ai_suggestions && Array.isArray(item.ai_suggestions)) {
+        item.ai_suggestions.forEach(s => allSugs.push(s))
+      }
+    }
+    if (allSugs.length > 0) {
+      // 去重：按 trim 后的文本判重，保留首次出现的原文
+      const keys = []
+      const unique = []
+      for (let i = 0; i < allSugs.length; i++) {
+        const text = String(allSugs[i] || '')
+        const key = text.trim()
+        if (keys.indexOf(key) >= 0) continue
+        keys.push(key)
+        unique.push(text)
+      }
+      const measuresText = unique.map((s, idx) => idx + 1 + '. ' + s).join('\n')
+      rectificationMeasures.value = measuresText
+      aiRectGenerated.value = true
+    }
+  }
+
+  function matchIssueType(category) {
+    const direct = issueTypeOptions.value.find(
+      item => item.code === category || item.desc === category
+    )
+    if (direct) return direct
+    return (
+      issueTypeOptions.value.find(
+        item => category.indexOf(item.desc) >= 0 || item.desc.indexOf(category) >= 0
+      ) || null
+    )
+  }
+
+  async function analyzeSinglePhoto(index) {
+    const photo = uploadedPhotos.value[index]
+    if (!photo) {
+      uni.showToast({ title: '照片不存在', icon: 'none' })
+      return
+    }
+    const start = await confirmDialog({
+      title: 'AI识别',
+      content: '识别第' + (index + 1) + '张照片的安全隐患？',
+      tone: 'primary',
+      confirmText: '开始识别'
+    })
+    if (start) await analyzePhotosWithAI([photo], index)
+  }
+
+  async function analyzeUploadedPhotos() {
+    if (uploadedPhotos.value.length === 0) {
+      uni.showToast({ title: '请先上传照片', icon: 'none' })
+      return
+    }
+    const start = await confirmDialog({
+      title: '批量AI识别',
+      content: '识别所有' + uploadedPhotos.value.length + '张照片的安全隐患？',
+      tone: 'primary',
+      confirmText: '批量识别'
+    })
+    if (start) await analyzePhotosWithAI(uploadedPhotos.value, null)
+  }
+  // #endif
+
+  // ---------- 提交 ----------
+  function buildPersonPayload() {
+    const primary = persons.value[P_ASSIGNEE]
+    const secondary = persons.value[P_SECONDARY]
+    const primaryId = toUserIdValue(primary.userId)
+    const secondaryId = toUserIdValue(secondary.userId)
+
+    return {
+      // 责任人（后端 Long；超安全整数的 ID 按字符串提交，由 Jackson 转 Long）
+      chargePerson: primaryId,
+      chargePersonName: String(primary.name || '').trim(),
+      chargeSecondPerson: secondaryId,
+      // ★ 派发目标：必须是"责任人"本人 —— 只有这个字段决定任务落到谁手上
+      assigneeUserId: primaryId
+    }
+  }
+
+  function buildIssueReportPayload() {
+    refreshDefaultDeadline()
+    // 无隐患豁免等级校验后 severityLevel 可能为空，但后端按码值校验、空值会被拒 ——
+    // 落到最低档（severityOptions 已按严重程度升序，[0] 即「一般」）保证接口契约成立
+    const levelCode =
+      severityLevel.value ||
+      (severityOptions.value[0] && severityOptions.value[0].key) ||
+      HAZARD_LEVELS[0].key
+
+    const person = buildPersonPayload()
+
+    return {
+      checkpointId: checkpointId.value,
+      issueDesc: isNoHazard.value ? '无' : taskDescription.value.trim(),
+      issueSol: isNoHazard.value ? '无' : rectificationMeasures.value.trim(),
+      issueLevel: isNoHazard.value && severityOptions.value.length ? severityOptions.value[0].key : levelCode,
+      issueCategory: isNoHazard.value
+        ? (issueTypeOptions.value.find(option => option.desc === '无隐患') || { code: '无隐患' }).code
+        : issueTypeCode.value || issueType.value.trim(),
+      // 命中的标签项：后端据此校验「检查点 ↔ 标签项 ↔ 隐患类型」三者一致
+      tagId: isNoHazard.value ? null : selectedTagId.value || null,
+      tagName: isNoHazard.value ? null : selectedTagName.value || null,
+      imageUrls: photos.value.map(photo => photo.url).join(','),
+      deadlineTime: deadline.value,
+      isReported: isNoHazard.value ? '0' : String(isReported.value),
+      specialCheckId: specialCheckId.value ? String(specialCheckId.value) : 'null',
+      // 人员字段（替代老实现的 `...this.buildPersonPayload()`）
+      chargePerson: person.chargePerson,
+      chargePersonName: person.chargePersonName,
+      chargeSecondPerson: person.chargeSecondPerson,
+      assigneeUserId: person.assigneeUserId,
+      // 发布身份留痕（后端真实列 safety_issue.publish_role_key）。
+      // ★ 不再带 targetRoleKey / formKey —— 带 targetRoleKey 会让后端按角色
+      //   重新展开待办人，把「人员信息」里手选的责任人覆盖掉。
+      publishRoleKey: publishRoleKey.value || null,
+      responsibleUserPage: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+      firstResponsiblePage: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+      primaryResponsiblePage: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+      chargePersonPage: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+      responsibleLevel2Page: DETAIL_PUSH_PAGE,
+      responsibleLevel2UserPage: DETAIL_PUSH_PAGE,
+      secondaryResponsiblePage: DETAIL_PUSH_PAGE,
+      secretaryPage: DETAIL_PUSH_PAGE,
+      secretaryUserPage: DETAIL_PUSH_PAGE,
+      collegeLeaderPage: DETAIL_PUSH_PAGE,
+      collegeLeadersPage: DETAIL_PUSH_PAGE,
+      pushPages: {
+        responsibleUser: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+        firstResponsible: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+        primaryResponsible: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+        chargePerson: PRIMARY_RESPONSIBLE_PUSH_PAGE,
+        responsibleLevel2: DETAIL_PUSH_PAGE,
+        responsibleLevel2User: DETAIL_PUSH_PAGE,
+        secondaryResponsible: DETAIL_PUSH_PAGE,
+        secretary: DETAIL_PUSH_PAGE,
+        secretaryUser: DETAIL_PUSH_PAGE,
+        collegeLeader: DETAIL_PUSH_PAGE,
+        collegeLeaders: DETAIL_PUSH_PAGE
+      }
+    }
+  }
+
+  function scrollToField(section) {
+    uni.pageScrollTo({ selector: '#publish-' + section, duration: 180 })
+  }
+
+  async function handleSubmit() {
+    // 防重入：提交前要联网校验责任人账号，期间按钮仍然可点 ——
+    // 不加这道闸，连点两次会发出两条任务。
+    if (submitting || draftClosed || !draft || !draft.active()) return
+    if (photoBusy.value || photos.value.some(photo => !photo.url)) {
+      scrollToField('photos')
+      uni.showToast({ title: photoBusy.value ? '请等待照片处理完成' : '请重试或删除尚未上传的照片', icon: 'none' })
+      return
+    }
+    if (!checkpointId.value) {
+      scrollToField('point')
+      await alertDialog({
+        title: '请先选择检查点',
+        content: '可扫码，或在“检查点”一栏手动选择。',
+        tone: 'warning'
+      })
+      return
+    }
+    if (!buildingCheckpointName.value) {
+      scrollToField('point')
+      await alertDialog({ title: '信息不完整', content: '楼宇和检查点信息不能为空。', tone: 'warning' })
+      return
+    }
+    if (!checkpointLocation.value && !pointPurpose.value) {
+      scrollToField('point')
+      await alertDialog({ title: '信息不完整', content: '位置信息不能为空。', tone: 'warning' })
+      return
+    }
+
+    if (!isNoHazard.value && !taskDescription.value.trim()) {
+      scrollToField('description')
+      uni.showToast({ title: '请输入任务描述', icon: 'none' })
+      return
+    }
+    if (!isNoHazard.value && !rectificationMeasures.value.trim()) {
+      scrollToField('solution')
+      uni.showToast({ title: '请输入整改措施', icon: 'none' })
+      return
+    }
+    if (!isNoHazard.value && !issueType.value.trim()) {
+      scrollToField('category')
+      uni.showToast({ title: '请输入或选择隐患类型', icon: 'none' })
+      return
+    }
+    // 严重等级：有隐患时必须判定等级；「无隐患」不涉及等级，与描述 / 措施 / 照片一致豁免
+    if (!isNoHazard.value && !severityLevel.value) {
+      scrollToField('level')
+      uni.showToast({ title: '请选择问题严重等级', icon: 'none' })
+      return
+    }
+    // 现场照片：有隐患时必填（判定与事后追溯的凭证）；「无隐患」本就没有隐患现场，
+    // 与任务描述 / 整改措施一致豁免校验
+    if (!isNoHazard.value && !uploadedPhotos.value.length) {
+      scrollToField('photos')
+      uni.showToast({ title: '请上传现场照片', icon: 'none' })
+      return
+    }
+    submitting = true
+    try {
+      const needResolve = !persons.value[P_ASSIGNEE].userId
+      if (needResolve) uni.showLoading({ title: '确认责任人...', mask: true })
+      const personError = await ensureAssigneeResolved()
+      if (needResolve) uni.hideLoading()
+      if (personError) {
+        scrollToField('assignee')
+        await alertDialog({ title: '责任人未确认', content: personError, tone: 'warning' })
+        return
+      }
+
+      // 二级责任人 / 学院领导是选填，且其 userId 不参与派发（后端无对应列）——
+      // 只补齐界面上的「已匹配」状态，**不阻塞提交**，否则用户要为两个选填项多等两次请求。
+      resolveOptionalPersons()
+
+      // 软提示：该检查点已配置标签项，但当前检查内容未匹配到任何标签项。
+      // 仅提示、不强制阻断（后端仍会做兜底校验）。
+      if (tagItems.value.length > 0 && !selectedTagId.value && !isNoHazard.value) {
+        const confirmed = await confirmDialog({
+          title: '检查项未匹配',
+          content: '当前检查内容未匹配到该检查点配置的检查项，确定继续提交吗？',
+          tone: 'warning',
+          confirmText: '继续提交'
+        })
+        if (!confirmed) return
+      }
+
+      uni.showLoading({ title: '提交中...', mask: true })
+      if (!draft.active()) throw createSessionChangedError()
+      await reportIssue(buildIssueReportPayload())
+      draftClosed = true
+      if (!draft.active()) return
+      try { draft.clear(photos.value) } catch (error) {
+        console.warn('[publish] 已提交，清理本机草稿失败', error)
+      }
+      uni.showToast({ title: '任务提交成功', icon: 'success' })
+      // 上报使未处理数变化，force=true 绕过 10s 节流立即刷新（否则要等 60s 定时器）
+      updateBadgeCount(true)
+      notifyCheckRowsRefresh()
+      setTimeout(() => {
+        if (draft.active()) uni.navigateBack()
+      }, 800)
+    } catch (e) {
+      uni.showToast({ title: (e && e.message) || '任务提交失败', icon: 'none' })
+    } finally {
+      uni.hideLoading()
+      submitting = false
+    }
+  }
+</script>
+
+<style lang="scss">
+  /* ========== 容器 ========== */
+  .upload-task-container {
+    width: 100%;
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f5f5;
+    padding: 24rpx 24rpx 200rpx;
+    position: relative;
+  }
+
+  /* ========== 通用区块 ==========
+     老实现的花名册选择器是「10 个类名逗号并列」，平铺后逐个列出 ——
+     ucss 允许多选择器共用一套声明（逗号没问题），只有关系选择器被禁。 */
+  .task-section,
+  .rectification-section,
+  .upload-section,
+  .issue-type-section,
+  .severity-section,
+  .assignee-section,
+  .deadline-section,
+  .checkpoint-extra-section,
+  .safety-section,
+  .checkpoint-fallback-section {
+    background-color: #ffffff;
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 16rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  /* 原来是 `.checkpoint-extra-section .section-row + .section-row`（关系选择器），
+     改成第二个行自己带类 */
+  .section-row--gap {
+    margin-top: 24rpx;
+  }
+
+  .section-title {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24rpx;
+  }
+
+  .section-title-text {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .field-req {
+    margin-left: 6rpx;
+    font-size: 28rpx;
+    font-weight: 600;
+    color: #d93b33;
+  }
+
+  .field-opt {
+    margin-left: 10rpx;
+    padding: 2rpx 10rpx;
+    font-size: 22rpx;
+    font-weight: 400;
+    color: #9aa3b1;
+    background-color: #f5f5f5;
+    border-radius: 6rpx;
+  }
+
+  .small-title {
+    margin-bottom: 10rpx;
+  }
+
+  .small-title-text {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  /* ========== 输入框 ========== */
+  .description-box,
+  .rectification-box {
+    position: relative;
+    background-color: #f8f8f8;
+    border-radius: 16rpx;
+    padding: 20rpx;
+    min-height: 200rpx;
+  }
+
+  /* 原来的嵌套 `textarea { ... }` 是标签选择器，App 端整条丢弃 —— 改为在 textarea 上挂类 */
+  .box-textarea {
+    width: 100%;
+    min-height: 160rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    line-height: 1.6;
+  }
+
+  .placeholder {
+    color: #9aa3b1;
+  }
+
+  .char-count {
+    position: absolute;
+    bottom: 20rpx;
+    right: 20rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* ========== 照片列表 ==========
+     gap: 20rpx → 每个格子右侧 + 下侧各留 20rpx */
+  .photo-list {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .photo-item {
+    width: 200rpx;
+    height: 200rpx;
+    position: relative;
+    border-radius: 16rpx;
+    overflow: hidden;
+    margin-right: 20rpx;
+    margin-bottom: 24rpx;
+  }
+
+  .photo-state {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background-color: rgba(0, 0, 0, 0.7);
+    padding: 8rpx;
+  }
+  .photo-state-text {
+    color: #ffffff;
+    font-size: 24rpx;
+    text-align: center;
+  }
+  .draft-discard {
+    padding: 16rpx;
+    text-align: center;
+    color: #5f6b7d;
+    font-size: 26rpx;
+  }
+
+  .photo-img {
+    width: 100%;
+    height: 100%;
+  }
+
+  .photo-actions {
+    position: absolute;
+    top: 10rpx;
+    right: 10rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .photo-delete {
+    width: 36rpx;
+    height: 36rpx;
+    background-color: rgba(0, 0, 0, 0.6);
+    border-radius: 50%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .photo-analyze {
+    width: 36rpx;
+    height: 36rpx;
+    margin-right: 10rpx;
+    background-color: rgba(0, 0, 0, 0.6);
+    border-radius: 50%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .photo-add {
+    width: 200rpx;
+    height: 200rpx;
+    border: 2rpx dashed #dddddd;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    margin-right: 20rpx;
+    margin-bottom: 24rpx;
+  }
+
+  .photo-add-text {
+    margin-top: 10rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* 上传区说明：交代「能传什么、有什么限制」，避免用户试错式点击 */
+  .upload-hint {
+    margin-bottom: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 1.5;
+  }
+
+  /* ========== 行布局 ========== */
+  .section-row {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .row-label {
+    font-size: 32rpx;
+    color: #1f2533;
+  }
+
+  /* 原来写作 `.severity-section .row-label`（后代选择器），平铺成独立类。
+     ★ 不要加 display: block —— ucss 的 display 只接受 flex / none，
+       写了会编译报错。这里本就是 flex 列的直系子节点，天然独占一行。 */
+  .row-label--block {
+    margin-bottom: 10rpx;
+  }
+
+  .row-value {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .text-ellipsis {
+    max-width: 460rpx;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+  }
+
+  .assignee-name,
+  .deadline-time,
+  .secretary-name,
+  .selected-text {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  /* 日期 picker 与时间 picker 之间留 10rpx（原 row-value 的 gap） */
+  .deadline-time--gap {
+    margin-left: 10rpx;
+  }
+
+  .section-tip {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .section-tip__strong {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .issue-type-picker {
+    width: auto;
+  }
+
+  .issue-type-value {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    white-space: nowrap;
+  }
+
+  /* ========== 隐患类型下拉（输入 + 面板） ==========
+     外观目标：一眼看出"这是可输入、也可展开选择的框"。
+     做法是把输入框和箭头合成一个带边框的容器，箭头独占右侧并加分隔线，
+     不再靠一个悬空的 ▾ 字符提示可点。 */
+  .issue-type-autocomplete {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    width: 420rpx;
+    height: 68rpx;
+    padding-left: 20rpx;
+    background-color: #f8fbff;
+    border: 1rpx solid #d8e5f8;
+    border-radius: 12rpx;
+    box-sizing: border-box;
+  }
+
+  .issue-type-input {
+    flex: 1;
+    min-width: 0rpx;
+    height: 66rpx;
+    padding: 0rpx 8rpx 0rpx 0rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    /* 左对齐：原来 text-align: right 让值贴到最右侧，与左侧 label 脱节，读起来像另一个字段 */
+    text-align: left;
+    background-color: transparent;
+    border-radius: 0;
+  }
+
+  .issue-type-placeholder {
+    color: #b3bdcc;
+    font-size: 26rpx;
+  }
+
+  /* 箭头区块：左侧细分隔线把它和输入区切开，明确"这里能点"。
+     高度写死 66rpx 而非 100%：父容器有 1rpx 上下边框，100% 会多出 2rpx 盖住边框线 */
+  .issue-type-caret {
+    flex-shrink: 0;
+    width: 64rpx;
+    height: 66rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-left: 1rpx solid #e3ecfa;
+  }
+
+  /* ========== 隐患类型选择弹层 ==========
+     结构：全屏遮罩 + 底部卡片。挂 z-index 1100 —— 与工程里其它弹窗同层，
+     高于页面内容(0~90)与表单卡片(950)，低于 app-dialog(9990) / app-loading(99990)。
+     遮罩必须铺满并带 touchmove 阻断，否则手势会漏到背后的页面滚动容器上。 */
+  .itp {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 1100;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .itp__mask {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    background-color: rgba(17, 24, 39, 0.45);
+  }
+
+  /* 底部卡片：只用单一 border-radius，四值简写在 ucss 上表现不稳（见文件头的迁移说明） */
+  .itp__panel {
+    position: relative;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    padding-bottom: 24rpx;
+    overflow: hidden;
+  }
+
+  .itp__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 28rpx 32rpx;
+    border-bottom: 1rpx solid #f0f4fa;
+  }
+
+  .itp__head-right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .itp__clear {
+    padding: 8rpx 16rpx;
+    margin-right: 24rpx;
+    background-color: #eaf1fe;
+    border-radius: 999rpx;
+  }
+
+  .itp__clear-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .itp__title {
+    font-size: 30rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  /* 取消做成可点区块而不是纯文字：文字命中区域太小，单手操作容易点空 */
+  .itp__cancel {
+    padding: 8rpx 8rpx 8rpx 24rpx;
+  }
+
+  .itp__cancel-text {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  /* 高度由 JS 按条数给出（最多 8 行）：scroll-view 必须有确定高度才能滚动，
+     只写 max-height 在 App 端不会生效 */
+  .itp__scroll {
+    width: 100%;
+  }
+
+  /* 分隔线做成真实元素：ucss 没有 :first-child，用 idx 判断只画在非首项上方 */
+  .dropdown-divider {
+    height: 1rpx;
+    margin-left: 24rpx;
+    background-color: #f0f4fa;
+  }
+
+  .dropdown-item {
+    min-height: 84rpx;
+    padding: 18rpx 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .dropdown-item-text {
+    flex: 1;
+    min-width: 0rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  /* 已选项：底色 + 主色文字，配合右侧勾号，列表展开时能立刻定位当前值 */
+  .dropdown-item--active {
+    background-color: #f2f7ff;
+  }
+
+  .dropdown-item-text--active {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .dropdown-item-check {
+    flex-shrink: 0;
+    margin-left: 12rpx;
+    font-size: 26rpx;
+    color: #1d6df2;
+  }
+
+  .dropdown-item--empty {
+    justify-content: center;
+  }
+
+  .dropdown-item-text--empty {
+    flex: 0;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* ========== 严重等级按钮 ========== */
+  .severity-levels {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-top: 24rpx;
+  }
+
+  .severity-btn {
+    flex: 1;
+    min-width: 150rpx;
+    height: 80rpx;
+    margin-right: 20rpx;
+    margin-bottom: 24rpx;
+    border: 2rpx solid #e0e0e0;
+    background-color: #ffffff;
+    border-radius: 16rpx;
+    padding: 0 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .severity-btn--active {
+    background-color: #007aff;
+    border: 2rpx solid #007aff;
+  }
+
+  .severity-btn--danger {
+    background-color: #e53e3e;
+    border: 2rpx solid #e53e3e;
+  }
+
+  .severity-btn-text {
+    font-size: 28rpx;
+    color: #5f6b7d;
+    white-space: nowrap;
+  }
+
+  .severity-btn-text--active {
+    color: #ffffff;
+  }
+
+  /* ========== 底部按钮 ========== */
+  .bottom-action {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    padding: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 -2rpx 10rpx rgba(0, 0, 0, 0.1);
+  }
+
+  .submit-btn {
+    width: 100%;
+    height: 90rpx;
+    background-color: #007aff;
+    border-radius: 45rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .submit-btn-text {
+    color: #ffffff;
+    font-size: 32rpx;
+  }
+
+  /* ========== 小按钮 ========== */
+  .scan-btn-inline,
+  .ai-analyze-btn {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8rpx 16rpx;
+    border-radius: 24rpx;
+    margin-left: auto;
+  }
+
+  .scan-btn-inline {
+    background-color: rgba(59, 130, 246, 0.1);
+  }
+
+  .scan-btn-text {
+    margin-left: 6rpx;
+    font-size: 24rpx;
+    font-weight: 500;
+    color: #1d6df2;
+  }
+
+  .ai-analyze-btn {
+    background-color: rgba(0, 122, 255, 0.1);
+  }
+
+  .ai-analyze-text {
+    margin-left: 6rpx;
+    font-size: 24rpx;
+    font-weight: 500;
+    color: #1d6df2;
+  }
+
+  /* ========== 自定义开关 ==========
+     `left: calc(100% - 48rpx)` 换成固定值（100rpx 宽 - 44rpx 滑块 - 4rpx 边距 = 52rpx） */
+  .custom-switch {
+    width: 100rpx;
+    height: 52rpx;
+    background-color: #c0c4cc;
+    border-radius: 24rpx;
+    position: relative;
+  }
+
+  .custom-switch--on {
+    background-color: #52c41a;
+  }
+
+  .custom-switch-handle {
+    width: 44rpx;
+    height: 44rpx;
+    background-color: #ffffff;
+    border-radius: 50%;
+    position: absolute;
+    top: 4rpx;
+    left: 4rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .custom-switch-handle--on {
+    left: 52rpx;
+  }
+
+  /* ========== AI标签 ========== */
+  .ai-tag {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* ========== 人员信息（手动输入 / 扫码可选） ========== */
+  .assignee-section-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10rpx;
+  }
+
+  .assignee-section-title {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .assignee-section-tip {
+    margin-top: 0;
+    margin-bottom: 10rpx;
+    line-height: 1.5;
+  }
+
+  /* `:first-of-type` 伪类不支持 → 由模板给第 2、3 行加 --gap */
+  .assignee-row {
+    padding: 24rpx 0 20rpx;
+  }
+
+  .assignee-row--gap {
+    border-top: 1rpx solid #f0f0f0;
+  }
+
+  .assignee-row-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 16rpx;
+  }
+
+  .assignee-label {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .assignee-input-line {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #f8f8f8;
+    border-radius: 16rpx;
+    padding: 0 20rpx;
+    height: 80rpx;
+    margin-bottom: 16rpx;
+  }
+
+  .assignee-input-label {
+    width: 90rpx;
+    flex-shrink: 0;
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .assignee-input {
+    flex: 1;
+    min-width: 0rpx;
+    height: 80rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    background-color: transparent;
+  }
+
+  .assignee-placeholder {
+    color: #9aa3b1;
+  }
+
+  .assignee-source-tip {
+    color: #22a06b;
+  }
+
+  .assignee-matched-tip {
+    color: #22a06b;
+  }
+
+  .assignee-unmatched-tip {
+    color: #a86a1f;
+  }
+
+  /* ========== 人员检索下拉（手动填写姓名 → 选中系统账号） ==========
+     去掉 max-height + overflow-y：候选通常只有几条，靠内容撑开即可 */
+  .assignee-dropdown {
+    /* 文档流内展开（原因见模板注释）：不绝对定位，故 left/right/top/z-index 全部去掉 */
+    margin-top: 8rpx;
+    margin-bottom: 16rpx;
+    background-color: #ffffff;
+    border-radius: 16rpx;
+    border: 1rpx solid #e8ebf0;
+    overflow: hidden;
+  }
+
+  .assignee-option {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 22rpx 20rpx;
+    border-bottom: 1rpx solid #f2f4f7;
+  }
+
+  .assignee-option__name {
+    flex-shrink: 0;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .assignee-option__meta {
+    flex: 1;
+    min-width: 0rpx;
+    margin-left: 16rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .assignee-dropdown-tip {
+    padding: 24rpx 20rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .assignee-dropdown-tip-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* ========== 检查点兜底选择 ========== */
+  .checkpoint-fallback-value {
+    font-size: 28rpx;
+    color: #5f6b7d;
+    max-width: 300rpx;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .checkpoint-pick-btn {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8rpx 16rpx;
+    border-radius: 24rpx;
+    background-color: rgba(59, 130, 246, 0.1);
+  }
+
+  .checkpoint-pick-text {
+    margin-left: 6rpx;
+    font-size: 24rpx;
+    font-weight: 500;
+    color: #1d6df2;
+  }
+
+  /* ========== 检查项标签（该检查点在后台配置的标签项） ========== */
+  .tag-section {
+    margin-bottom: 24rpx;
+  }
+
+  .tag-section-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .tag-section-title {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .tag-required-badge {
+    font-size: 22rpx;
+    color: #d93b33;
+    background-color: rgba(231, 76, 60, 0.08);
+    border-radius: 6rpx;
+    padding: 2rpx 10rpx;
+  }
+
+  /* gap: 16rpx → 每个 chip 右侧 + 下侧留 16rpx */
+  .tag-list {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-top: 16rpx;
+  }
+
+  .tag-chip {
+    position: relative;
+    margin-right: 16rpx;
+    margin-bottom: 16rpx;
+    padding: 12rpx 28rpx;
+    background-color: #f5f7fa;
+    border: 2rpx solid #dcdfe6;
+    border-radius: 24rpx;
+  }
+
+  /* 选中态：蓝色描边 + 浅蓝底 */
+  .tag-chip--active {
+    background-color: #eaf3ff;
+    border: 2rpx solid #3b82f6;
+  }
+
+  .tag-chip-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .tag-chip-text--active {
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  /* 必查项右上角红点：原来是 ::before 伪元素（App 端不支持），改成真元素 */
+  .tag-dot {
+    position: absolute;
+    top: 6rpx;
+    right: 10rpx;
+    width: 12rpx;
+    height: 12rpx;
+    border-radius: 50%;
+    background-color: #e74c3c;
+  }
+
+  .tag-section-tip {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  /* 二级匹配命中提示（任务描述下方） */
+  .tag-match-hint {
+    margin-top: 12rpx;
+    font-size: 24rpx;
+    color: #22a06b;
+  }
+</style>

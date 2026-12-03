@@ -1,0 +1,182 @@
+[
+  {
+    "day": 43,
+    "title": "Token预算、Redis限流与缓存边界",
+    "knowledge": "阅读Redis字符串、过期时间和计数器用法；区分并发限制、单位时间限流和运行预算。画出模型调用次数、输入输出Token与费用的记录表，明确缓存不得绕过用户权限。",
+    "coding": "实现带过期时间的用户限流计数器，处理计数与设置TTL之间的原子性；为单次运行加入最大步数、Token预估与实际用量结算。用假模型验证预算不足时不发起下一次调用。",
+    "project": "将Redis接入工单Agent，缓存适合复用的只读结果；缓存键包含用户权限范围、文档版本和查询配置。新增运行成本报告，保存计价来源与日期，未返回用量时标记未知。",
+    "interview": "解释缓存、限流和幂等分别解决什么问题；结合一次Agent调用说明预算如何预估、超额如何停止。讨论缓存失效、权限变化及Redis不可用时的明确降级策略。",
+    "verify": "验证超限返回、TTL到期、并发计数、不同用户缓存隔离及Redis断开；输出预算触发记录和缓存命中前后耗时。验收：限流有效，缓存不会把其他用户的数据返回给当前用户。",
+    "docs": "[Redis开发文档](https://redis.io/docs/latest/develop/)；[Redis INCR与限流示例](https://redis.io/docs/latest/commands/incr/)"
+  },
+  {
+    "day": 44,
+    "title": "安全边界、Prompt Injection与数据隔离",
+    "knowledge": "复习模型输出、用户输入和知识文档的信任边界；学习直接与间接Prompt Injection、最小权限和日志脱敏。整理员工、管理员、工具和知识库之间的访问矩阵。",
+    "coding": "构造恶意用户输入、带隐藏指令的知识片段、伪造user_id和越权工单ID；编写授权与隔离回归用例。检查工具执行身份来自认证上下文，检索过滤先于结果返回。",
+    "project": "核对工单、审批、运行记录和知识检索权限，预审Day45/46的MCP接入权限设计；高风险工具仍需审批。审查日志和Trace字段，确保密码、Token、API Key和个人信息不进入演示材料。",
+    "interview": "回答为什么提示词无法替代服务端权限；区分输入净化、模型拒答与业务授权。用一个恶意文档案例说明攻击路径、防护位置和仍然存在的限制，避免宣称完全消除注入。",
+    "verify": "执行不少于8个安全用例，覆盖跨用户读取、未授权审批、恶意文档诱导和日志泄漏；记录允许或拒绝的依据。验收：越权和重复审批均被后端阻止，安全报告包含真实结果。",
+    "docs": "[OWASP提示注入防护](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)；[FastAPI OAuth2与JWT](https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/)"
+  },
+  {
+    "day": 45,
+    "title": "MCP架构、协议能力与Python SDK",
+    "knowledge": "阅读MCP的Host、Client、Server以及Tools、Resources、Prompts；比较stdio与Streamable HTTP传输。说明MCP如何统一能力发现与调用，以及它和模型Function Calling各自所处的位置。",
+    "coding": "按锁定版本的官方Python SDK创建最小Server和测试Client，完成初始化与工具发现；添加一个只读示例工具。将调试日志写到stderr，避免破坏stdio的协议消息。",
+    "project": "为工单查询服务增加MCP适配层，复用现有业务服务而不复制数据库逻辑。定义get_ticket、list_tickets的输入输出Schema；绘制Host到业务服务的调用图并标注信任边界。",
+    "interview": "解释工具发现与工具执行的区别；举例区分Tools、Resources和Prompts。比较stdio本地进程信任与远程HTTP身份认证，说明为何不能接受模型参数里的任意用户身份。",
+    "verify": "保存初始化、工具列表和一次调用结果；检查错误参数得到结构化错误，stdout无调试输出。验收：独立Client能发现并调用Server，协议层与工单业务服务职责清楚。",
+    "docs": "[MCP Server官方入门](https://modelcontextprotocol.io/docs/develop/build-server)；[MCP Client官方入门](https://modelcontextprotocol.io/docs/develop/build-client)"
+  },
+  {
+    "day": 46,
+    "title": "MCP只读工单工具、权限与联调",
+    "knowledge": "聚焦Python SDK的工具Schema、返回内容和异常处理；回顾本地stdio Server的权限模型。明确本练习由受信Host启动进程并绑定演示身份，远程HTTP认证另行讨论，不假装stdio自动提供用户登录。",
+    "coding": "完成get_ticket和list_tickets两个只读工具，调用现有带身份约束的服务函数；编写Client调用测试。为两个演示身份分别建立受信上下文，拒绝越权ID和未知工具。",
+    "project": "让Agent经MCP Client查询模拟工单，并记录工具名、耗时、run_id和结果摘要。保留原生工具适配方式，写出两种接入的差异；默认不暴露创建、删除和账号管理等写操作。",
+    "interview": "解释MCP Server如何复用已有授权逻辑；回答工具超时、Server崩溃和Schema不匹配时怎么处理。用调用图讲清MCP并不会替代Agent Loop、审批和幂等机制。",
+    "verify": "验收工具发现、正常查询、无结果、错误参数、越权、超时和Server退出七类场景；保留测试记录。两个只读工具可由独立Client重复运行，错误不会导致Agent无限等待。",
+    "docs": "[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)；[MCP Client开发](https://modelcontextprotocol.io/docs/develop/build-client)"
+  },
+  {
+    "day": 47,
+    "title": "Linux排错、Git协作与Dockerfile",
+    "knowledge": "复习Linux目录、权限、进程、端口和日志命令，复习Git分支、merge与rebase；阅读Docker镜像、容器、构建上下文、环境变量和Volume。为项目列出最小运行依赖。",
+    "coding": "在练习分支模拟一次小冲突并解决；编写FastAPI Dockerfile和.dockerignore，固定依赖版本。使用非root用户运行服务，通过环境注入配置，练习查看日志和容器内排错。",
+    "project": "构建后端镜像，接入已有数据库并启动健康检查；记录构建与运行步骤。检查镜像不包含本地虚拟环境、私有文档或密钥，明确端口映射与容器内部服务地址的区别。",
+    "interview": "讲解镜像与容器、端口暴露与映射、merge与rebase的区别；针对容器启动失败给出从日志、配置、端口到依赖服务的排查顺序，现场解释常用Linux命令的用途。",
+    "verify": "从清洁构建上下文构建一次镜像，验证健康接口和认证接口；模拟错误数据库地址并从日志定位。验收：交付Dockerfile、忽略清单、构建记录和一页部署排错说明。",
+    "docs": "[Dockerfile官方概览](https://docs.docker.com/build/concepts/dockerfile/)；[Pro Git](https://git-scm.com/book/en/v2)；[GNU Coreutils](https://www.gnu.org/software/coreutils/manual/coreutils.html)"
+  },
+  {
+    "day": 48,
+    "title": "Docker Compose、持久化与可观测服务",
+    "knowledge": "阅读Compose服务、网络、Volume、healthcheck和依赖启动条件；区分进程启动与服务就绪。列出PostgreSQL业务表与checkpoint、Chroma索引、Redis及OpenTelemetry Collector的存储和连接方式。",
+    "coding": "编写compose.yaml与.env.example，加入API、PostgreSQL、Redis、Chroma及本地OTel Collector/Trace查看服务；为数据库和向量数据配置命名卷，配置健康检查与API连接重试。",
+    "project": "提供一条命令启动的演示环境；LangGraph checkpoint复用PostgreSQL独立表，Chroma使用持久化服务目录。注明LangSmith为外部服务，密钥运行时注入，本地Trace路径可独立演示。",
+    "interview": "解释depends_on为什么不等于服务可用，Volume如何保存数据；回答API启动失败、数据库恢复、Trace导出失败的处理方式。区分业务持久化与缓存，说明各自的恢复要求。",
+    "verify": "停止并重建容器但保留数据卷，检查工单、文档索引和checkpoint仍可读取；验证健康检查及Trace查询。验收：从环境示例可启动全部本地依赖，重启恢复步骤有实测记录。",
+    "docs": "[Compose启动顺序与健康检查](https://docs.docker.com/compose/how-tos/startup-order/)；[Docker数据卷](https://docs.docker.com/engine/storage/volumes/)；[OpenTelemetry Collector](https://opentelemetry.io/docs/collector/)"
+  },
+  {
+    "day": 49,
+    "title": "第7周整合：后端端到端验收与性能基线",
+    "knowledge": "回顾认证、Agent、RAG、审批、MCP与数据库的边界，整理既有失败清单；明确端到端正确性、响应时间、并发和成本分别如何测量，今天不扩展新框架。",
+    "coding": "用90分钟无AI补齐一条缺失的端到端测试，另30分钟审查断言；覆盖登录、提单、检索、审批、恢复和查询记录。确定性测试使用假模型，真实模型冒烟单独记录。",
+    "project": "在Compose环境连续完成5次后端主流程，覆盖有答案、无答案、工具查询、审批通过和拒绝。对固定20个请求记录首字延迟、总耗时、错误率与Token，保存环境和并发配置。",
+    "interview": "用架构图完成一次10分钟项目讲解，再回答失败定位、吞吐瓶颈与扩展方案；检查LangSmith与OTel里是否能找到同一次业务运行，口述一条失败的证据链。",
+    "verify": "提交第7周验收报告：5条流程结果、测试摘要、性能基线和未解决问题。验收：后端无需手工改数据库即可完整演示；Android尚未开始，报告不把客户端能力算作已完成。",
+    "docs": "[pytest fixtures](https://docs.pytest.org/en/stable/how-to/fixtures.html)；[FastAPI测试](https://fastapi.tiangolo.com/tutorial/testing/)；[OpenTelemetry Trace概念](https://opentelemetry.io/docs/concepts/signals/traces/)"
+  },
+  {
+    "day": 50,
+    "title": "Kotlin语言基础与Android客户端骨架",
+    "knowledge": "复习空安全、集合、lambda、扩展函数、data class、sealed class与协程基本概念；了解Activity、Service、BroadcastReceiver、ContentProvider及Activity生命周期，重点定位聊天客户端实际需要的部分。",
+    "coding": "独立定义ChatMessage、Ticket、User和ChatUiState；用when处理Loading、Success、Error，写集合转换与空值处理练习。绘制Activity生命周期图并说明旋转和返回页面时的变化。",
+    "project": "创建Android辅助客户端工程，建立UI、ViewModel、Repository和API模型目录；接入模拟消息展示。客户端仅承担登录、工单查看和聊天展示，Agent决策与权限全部保留在后端。",
+    "interview": "解释data class、sealed class和空安全的用途；用本项目说明Android四大组件的职责、Activity生命周期与协程作用域，区分语言特性和平台组件，避免只背定义。",
+    "verify": "不依赖AI写出消息模型和状态分支，在模拟器启动工程；记录一次页面生命周期日志。验收：基础工程可构建，状态模型能够表达空列表、加载、正常消息和失败。",
+    "docs": "[Kotlin基础语法](https://kotlinlang.org/docs/basic-syntax.html)；[Android应用基础与四大组件](https://developer.android.com/guide/components/fundamentals)；[Activity生命周期](https://developer.android.com/guide/components/activities/activity-lifecycle)"
+  },
+  {
+    "day": 51,
+    "title": "Compose、State、ViewModel与MVVM",
+    "knowledge": "阅读Composable、remember、状态提升、ViewModel和生命周期感知状态订阅；画出UI事件到ViewModel、Repository再回到UI的单向数据流，理解MVVM职责划分。",
+    "coding": "实现消息列表、输入框、发送按钮、加载与错误状态；用ViewModel管理消息和发送状态。以假Repository测试发送成功和失败，避免在Composable函数体直接触发网络请求。",
+    "project": "完成简洁聊天界面与工单列表入口，区分用户、AI和错误消息；发送期间控制重复点击，预留引用来源展示。仅完成主流程所需界面，保持后端交互契约不变。",
+    "interview": "解释状态提升、remember与ViewModel各自作用；分析重组与Activity重建的区别，回答为什么UI状态放在ViewModel。结合代码说明MVVM如何帮助隔离网络与页面测试。",
+    "verify": "测试输入为空、消息列表为空、发送中、失败重试和旋转屏幕；验收消息不会因普通重组重复发送。提交页面截图、状态流图和至少两个ViewModel行为测试。",
+    "docs": "[Compose状态管理](https://developer.android.com/develop/ui/compose/state)；[ViewModel概览](https://developer.android.com/topic/libraries/architecture/viewmodel)"
+  },
+  {
+    "day": 52,
+    "title": "Retrofit、OkHttp与Kotlin协程联调",
+    "knowledge": "阅读Retrofit声明式接口和OkHttp请求执行机制；复习suspend、launch、async、结构化并发与取消。明确viewModelScope、网络IO和主线程的职责，梳理401、超时和业务错误的映射。",
+    "coding": "实现登录、工单查询和普通聊天接口，使用OkHttp拦截器附加登录凭证；在Repository统一解析错误。以受控响应测试401、500、超时，取消协程时同步释放网络请求。",
+    "project": "Android连接已部署FastAPI，完成登录、查看本人工单和发送消息；服务器地址可配置。登录Token仅保存在应用私有安全存储方案中，不打日志，模型API Key始终由后端持有。",
+    "interview": "解释Retrofit与OkHttp的关系，比较launch与async，回答suspend是否意味着新线程；用一次请求讲解异常传播和取消，说明为什么客户端错误提示不能代替后端授权。",
+    "verify": "分别验证正常、错误密码、Token失效、断网和服务端错误；检查主线程没有阻塞IO。验收：登录后可操作本人数据，退出登录清理凭证，网络错误有可理解提示且不崩溃。",
+    "docs": "[Retrofit项目文档](https://github.com/lysine-dev/retrofit)；[OkHttp项目文档](https://github.com/lysine-dev/okhttp)；[Android生命周期与协程](https://developer.android.com/topic/libraries/architecture/coroutines)"
+  },
+  {
+    "day": 53,
+    "title": "Flow、StateFlow与SSE流式回答",
+    "knowledge": "阅读冷流、热流、Flow与StateFlow的差异和生命周期订阅；复习SSE事件分隔、data多行、完成与错误事件。核对后端POST /agent/chat契约，确认客户端支持POST请求体和认证头。",
+    "coding": "通过OkHttp流式读取POST响应并封装Flow，按SSE事件边界解析，正确拼接跨网络块的数据；将token片段更新为StateFlow。使用finally或关闭回调释放Response，协程取消时取消Call。",
+    "project": "展示增量回答、引用、运行结束和错误状态；记录run_id用于查询历史。保留普通响应降级入口，流中断后先查询运行状态，禁止自动重新执行可能产生写副作用的整次Agent请求。",
+    "interview": "解释Flow与StateFlow、SSE与WebSocket的差异；说明为什么不能把网络读取块当成完整事件。讲解页面离开、重进和请求取消的产品策略，以及如何避免重复发送。",
+    "verify": "测试拆包、多行data、心跳、空事件、错误事件、取消与断网；检查关闭页面后连接按设计释放。验收：回答逐段出现，结束标记只处理一次，重连不会重复创建工单。",
+    "docs": "[Android StateFlow与SharedFlow](https://developer.android.com/kotlin/flow/stateflow-and-sharedflow)；[OkHttp源码与文档](https://github.com/lysine-dev/okhttp)；[SSE规范](https://html.spec.whatwg.org/multipage/server-sent-events.html)"
+  },
+  {
+    "day": 54,
+    "title": "Room会话缓存、网络错误与历史恢复",
+    "knowledge": "学习Room的Entity、DAO、Database与迁移基础；区分本地缓存和后端真实业务状态。设计消息主键、所属用户、会话ID及同步时间，明确离线可读、写操作需联网的边界。",
+    "coding": "为聊天历史编写Room实体、DAO和基本查询；按服务端消息ID去重合并，登录用户改变时切换数据范围。加入Loading、Empty、Success、Error状态，并为DAO与Repository写关键用例。",
+    "project": "实现重开App读取当前用户历史、刷新服务端消息和失败重试；退出登录按策略清理本地敏感数据。普通历史GET可安全重试，发送和审批沿用服务端幂等键及运行状态查询。",
+    "interview": "回答Room解决什么问题、数据库与网络哪个是工单状态依据；说明如何处理缓存过期、账号切换和重复消息。解释网络重试可能造成重复副作用的原因与控制方式。",
+    "verify": "测试重启、离线查看、重新联网、重复刷新、切换账号和历史为空；验收不会出现跨用户消息、重复记录或错误已完成状态。提交Room表结构和关键测试结果。",
+    "docs": "[Room本地数据库](https://developer.android.com/training/data-storage/room)；[Android数据层](https://developer.android.com/topic/architecture/data-layer)"
+  },
+  {
+    "day": 55,
+    "title": "Android辅助客户端端到端验收",
+    "knowledge": "复习客户端生命周期、状态管理、流式协议和本地缓存；依据现有需求检查登录、工单查看、聊天、引用与错误恢复。准备一页客户端和后端职责说明，不再引入新的UI框架。",
+    "coding": "独立修复一项客户端状态问题并补针对性测试；检查ViewModel取消、SSE资源释放和Room用户过滤。对同一接口分别从API测试工具与Android发起请求，确认业务行为一致。",
+    "project": "完成从登录到提问、检索引用、查询工单和查看运行结果的客户端演示；需要人工审批时展示等待状态，由后端审批入口处理。录制2分钟客户端辅助展示片段，准备安装与联调说明。",
+    "interview": "用10分钟介绍Android结构，再从后端视角解释权限、审批和Agent运行；回答客户端断网、旋转、Token过期如何处理。强调个人实现的状态流与协议联调证据。",
+    "verify": "完成正常问答、无答案、工具查询、等待审批、断网恢复五类流程；检查引用可追溯、本人历史可恢复。验收：辅助客户端稳定运行，任何客户端参数都不能绕过后端权限。",
+    "docs": "[Android测试基础](https://developer.android.com/training/testing/fundamentals)；[Android应用架构](https://developer.android.com/topic/architecture)"
+  },
+  {
+    "day": 56,
+    "title": "第8周整合：全系统回归与范围核对",
+    "knowledge": "按需求清单逐项核对Python、后端、Agent、RAG、LangGraph、MCP、可观测性和Android；复习本周错题和状态流，区分功能完成、自动化测试通过与真实模型验证通过。",
+    "coding": "90分钟无AI修复一项跨端故障并补测试，另30分钟解释根因；运行关键权限、幂等、恢复和客户端取消用例。检查演示代码是否依赖临时数据库修改或隐藏配置。",
+    "project": "执行一次完整登录—提问—检索—工具—审批—恢复—历史流程，关联客户端run_id、后端日志、LangSmith和OTel；整理第8周交付包、已知限制与剩余问题。",
+    "interview": "按本周常见追问做闭卷口述：端到端数据流、状态持久化、取消、缓存隔离和失败定位；随机展示核心函数，解释输入、输出、边界和对应测试，而不只复述架构名词。",
+    "verify": "提交全范围核对表和回归结果，所有阻塞演示的缺陷必须列明责任模块与复现步骤；验收：后端与Android核心链路通过，最终几天只安排修复、证据整理和面试。",
+    "docs": "[pytest使用指南](https://docs.pytest.org/en/stable/how-to/usage.html)；[Android测试基础](https://developer.android.com/training/testing/fundamentals)；[LangGraph持久化](https://docs.langchain.com/oss/python/langgraph/persistence)"
+  },
+  {
+    "day": 57,
+    "title": "故障恢复复测与性能证据整理",
+    "knowledge": "回顾三类边界：模型请求失败、工具副作用完成后进程退出、审批恢复前权限变化；阅读现有Trace与报告，提出一个能够在当天验证的性能假设，先明确测量方法。",
+    "coding": "用受控故障注入验证超时取消、重试上限、幂等和checkpoint恢复；使用隔离测试数据，检查最终业务记录。针对一个已定位瓶颈做最小修复，保持其他配置不变以便对比。",
+    "project": "按Day49相同请求集、环境与并发设置重新测量，记录p50/p95、错误率、首字延迟和成本；保留改善与退化的真实结果，区分真实模型随机性和本地服务变化。",
+    "interview": "把3个真实Bug写成现象、证据、根因、修复、回归五段记录；回答为什么这组证据支持结论、还有哪些不确定性。练习用Trace定位一次慢请求，避免把相关性说成因果。",
+    "verify": "提交故障恢复矩阵、前后性能报告和3份Bug记录；验收：重复恢复不会重复写工单，取消可终止未完成请求，性能结论注明样本量和环境，不使用编造的提升百分比。",
+    "docs": "[LangGraph持久化与恢复](https://docs.langchain.com/oss/python/langgraph/persistence)；[OpenTelemetry Trace概念](https://opentelemetry.io/docs/concepts/signals/traces/)"
+  },
+  {
+    "day": 58,
+    "title": "README、两版简历与演示材料",
+    "knowledge": "阅读README的用途与结构，整理项目背景、架构、运行方式、验证方法和已知限制；回顾目标JD，选出能够由代码、测试或实验支撑的能力，不新增尚未掌握的技术标签。",
+    "coding": "检查环境变量示例、初始化脚本和测试入口，修正文档与实现不符处；随机选择工具分发、RAG检索或权限函数，闭卷解释并完成一个小修改，以确认简历描述可经追问。",
+    "project": "完成README、架构图、ER图、API示例、RAG实验报告链接和3—5分钟主项目演示；整理Agent/Python主投简历与Android辅助简历，个人贡献、数据指标和项目链接均有证据。",
+    "interview": "练习30秒、2分钟、5分钟三种项目介绍；覆盖业务需求、技术取舍、个人实现和一个失败案例。两版简历使用相同事实，Agent版强调后端工程与评测，Android版强调客户端与联调。",
+    "verify": "按README从干净演示环境复现部署，检查链接、命令、配置和视频可用；核对简历中的每个数字与测试记录。验收：形成完整求职材料包，演示不暴露密钥和真实用户数据。",
+    "docs": "[GitHub README官方说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes)；[Docker Compose文档](https://docs.docker.com/compose/)"
+  },
+  {
+    "day": 59,
+    "title": "第3次完整模拟面试与针对性整改",
+    "knowledge": "根据前两次模拟面试评分，复习排名靠前的3个薄弱主题；每个主题准备原理、代码位置、测试证据和取舍。阅读相应官方文档澄清概念，避免在模拟前临时扩大范围。",
+    "coding": "闭卷完成一项后端功能修改或预设故障定位，保留思考过程与测试；随机复写一段工具分发或异步取消逻辑。检查遇到未知问题时能说明假设和验证步骤，而不是猜测API。",
+    "project": "按统一量表预审材料并修复前两次模拟暴露的问题，整理投递岗位与项目证据；录制今天演示。晚间面试的新问题在复盘时分类，复杂整改明确放到Day60，不倒排到已结束的下午时段。",
+    "interview": "完成第3次60分钟模拟：自述5分钟、基础10分钟、Agent/RAG项目20分钟、算法10分钟、故障5分钟、Android辅助客户端10分钟。全程不看笔记，记录问题、停顿与证据引用情况。",
+    "verify": "按统一量表评分，与Day21、Day42对比；输出录音或逐题记录、3个优先整改项和复答结果。验收：模拟面试实际完成，未达到目标的主题进入后续补缺表，不能只标记已阅读。",
+    "docs": "[Python官方教程复习](https://docs.python.org/zh-cn/3.12/tutorial/)；[LangGraph概览](https://docs.langchain.com/oss/python/langgraph/overview)；[Android应用架构](https://developer.android.com/topic/architecture)"
+  },
+  {
+    "day": 60,
+    "title": "最终验收、部署复查与投递启动",
+    "knowledge": "对照全部技术范围和最终验收清单闭卷回顾，标记能独立实现、需查文档和仍有缺口的条目；复习三次模拟面试的共性错误，明确1月15日后的面试与定向补缺安排。",
+    "coding": "进行90分钟无AI验收：增加一个受权限保护的只读工具或节点，补测试并解释错误路径；另30分钟检查实现和复杂度。冻结演示版本，保留可恢复的版本标签和配置说明。",
+    "project": "复查部署、数据初始化、主流程、Android辅助入口和演示链接；定稿两版简历与项目说明，建立JD、匹配理由、投递日期、反馈和复盘表，完成首批或当日计划中的匹配岗位投递。",
+    "interview": "用完整项目回答需求、架构、独立贡献、RAG实验、异步并发、可观测性、幂等恢复和成本控制；随机抽问5个追问并自评分，准备向面试官了解业务与实习职责的问题。",
+    "verify": "逐项验收可部署、可演示、可测试、可解释及三次模拟记录；核对算法66题的完成与复习状态，未掌握项目据实列出。交付版本、报告、简历、视频、投递表与后续算法复习队列。",
+    "docs": "[FastAPI部署概念](https://fastapi.tiangolo.com/deployment/concepts/)；[Docker Compose文档](https://docs.docker.com/compose/)；[GitHub README官方说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes)"
+  }
+]

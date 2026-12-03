@@ -1,0 +1,536 @@
+<template>
+  <!--
+    安全检查角色表单 · 迁移自 components/SafetyRoleForm/SafetyRoleForm.vue（377 行）
+
+    这是**第一个消费 `useSafetyFormPage` 适配器**的组件，验证了 1,302 行 mixin 无需重写即可复用：
+      const page = useSafetyFormPage('')
+      模板里写 page.formKey / page.model / page.onSubmit() …
+    适配器把 computed 实现为 getter，所以 `page.xxx` 天然是响应式的，不需要 .value。
+
+    迁移点：
+    1. `mixins: [createSafetyPageMixin('')]` → useSafetyFormPage('')
+    2. `activeFormRoleKey` 覆写为 props.roleKey（动态角色接入点）——适配器的 getter 是
+       configurable，直接用 defineProperty 覆盖；适配器注册的 watch 会读这个 getter，
+       因此 roleKey 变化仍能触发 syncActiveForm
+    3. SafetyFormTable → app-safety-form-table
+    4. `bannerColor` 的 `linear-gradient(135deg, ...)` → ucss 只接受方向关键字 + 两个颜色
+    5. scoped + 外置 safetyRole.scss → 内联平铺
+
+    保留的业务编排：ROLE_FORM_UI 里每个角色的按钮分组与顺序是产品口径，原样搬；
+    只读时摘掉写操作（READONLY_HIDDEN_ACTIONS）也在 actionRows 里完成。
+  -->
+  <view class="srf">
+    <view v-if="showRoleBanner" class="srf__banner" :style="'background-image:' + bannerColor">
+      <view class="srf__banner-icon">
+        <text class="srf__banner-icon-text">✓</text>
+      </view>
+      <view class="srf__banner-main">
+        <text class="srf__banner-name">{{ role.name }}</text>
+        <view class="srf__banner-tags">
+          <text class="srf__tag">{{ role.levelName }}</text>
+          <text class="srf__tag">{{ role.tableName }}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 只读提示：状态已提交/已确认/已归档时表单被锁定，必须显式说明原因 -->
+    <view v-if="page.formKey && page.formReadonly" class="srf__readonly">
+      <text class="srf__readonly-text">{{ readonlyTip }}</text>
+    </view>
+    <view v-if="isDailyForm && !page.formReadonly" class="srf__readonly">
+      <text class="srf__readonly-text">每天至少提交一张日检表，可继续新增提交；每次提交单独留档。</text>
+    </view>
+
+    <view v-if="gateLocked" class="srf__linkage">
+      <text class="srf__linkage-text">{{ gateLockedReason || '当前不可提交，请先完成前置步骤' }}</text>
+    </view>
+
+    <view v-if="page.formKey" class="srf__card" :class="isDailyForm ? 'srf__card--daily' : ''">
+      <app-safety-form-table
+        :form-key="page.formKey"
+        :model="page.model"
+        :readonly="page.formReadonly"
+        :editable-rows="!page.formReadonly"
+        :preserve-records="page.draftRestored"
+        @change="page.onFormChange"
+      />
+    </view>
+
+    <view v-else-if="isCardOnlyRole" class="srf__card srf__card--cardonly">
+      <text class="srf__cardonly-title">你的交付物是「任务卡片」</text>
+      <text class="srf__cardonly-text">{{ cardOnlyTip }}</text>
+      <view class="srf__cardonly-actions">
+        <view class="srf__btn srf__btn--primary" @click="goMyTasks">
+          <text class="srf__btn-text srf__btn-text--primary">去处理安全检查任务</text>
+        </view>
+      </view>
+    </view>
+
+    <view v-else class="srf__card srf__card--missing">
+      <text class="srf__missing-text">该身份暂未配置对应的记录表，请联系管理员。</text>
+    </view>
+
+    <view v-if="!isCardOnlyRole" class="srf__actions">
+      <view v-for="(row, rowIndex) in actionRows" :key="'act-' + rowIndex" class="srf__action-row" :class="isDailyForm && rowIndex === 0 ? 'srf__action-row--utility' : ''">
+        <view
+          v-for="(button, buttonIndex) in row"
+          :key="button.action"
+          class="srf__btn"
+          :class="[buttonClass(button), isButtonDisabled(button) ? 'srf__btn--disabled' : '', buttonIndex === row.length - 1 ? 'srf__btn--last' : '', isDailyForm && rowIndex === 0 ? 'srf__btn--utility' : '']"
+          @click="!isButtonDisabled(button) && onAction(button.action)"
+        >
+          <app-icon v-if="isDailyForm && rowIndex === 0" :name="button.action === 'exportExcel' ? 'share' : 'list'" :size="28" color="#5f6b7d" />
+          <text class="srf__btn-text" :class="[buttonClass(button) === 'srf__btn--primary' ? 'srf__btn-text--primary' : 'srf__btn-text--ghost', isDailyForm && rowIndex === 0 ? 'srf__btn-text--utility' : '']">{{ buttonLabel(button) }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed, watch } from 'vue'
+  import { SAFETY_ROLES, getPermissionLevel } from '@/utils/safety-role'
+  import { isTaskCardOnlyRole } from '@/utils/task-form-linkage'
+  import { useSafetyFormPage } from '@/utils/use-safety-form-page'
+  import {
+    FORM_STATUS,
+    getFormStatusMetaOf,
+    needsUpperConfirm,
+    submitsAsConfirmed
+  } from '@/utils/inspection-constant'
+
+  /** 只读时要摘掉的写操作 */
+  const READONLY_HIDDEN_ACTIONS = ['saveDraft', 'submit', 'aggregateFromSub']
+
+  /** 各角色的按钮编排（顺序即渲染顺序，产品口径） */
+  const ROLE_FORM_UI = {
+    // ★ 2026-11-17：网格员（原网核员）改为日检表负责人，按钮与安全员一致 ——
+    //   这一项原来写的是 `actions: []`（卡片型身份没有按钮），留着会让页面渲染出
+    //   一张完整的表却一个按钮都没有，用户填完无法提交。
+    network_inspector: {
+      actions: [
+        [{ action: 'exportExcel', label: '导出 Excel', style: 'ghost' }],
+        [
+          { action: 'saveDraft', label: '保留草稿', style: 'ghost' },
+          { action: 'submit', label: '提交检查表', style: 'primary' }
+        ]
+      ]
+    },
+    safety_officer: {
+      actions: [
+        [
+          { action: 'aggregateFromSub', label: '汇总网格员日检表', style: 'ghost' },
+          { action: 'exportExcel', label: '导出 Excel', style: 'ghost' }
+        ],
+        [
+          { action: 'saveDraft', label: '保留草稿', style: 'ghost' },
+          { action: 'submit', label: '提交检查表', style: 'primary' }
+        ]
+      ]
+    },
+    safety_director: {
+      actions: [
+        [{ action: 'aggregateFromSub', label: '一键填充', style: 'ghost' }],
+        [
+          { action: 'saveDraft', label: '保留草稿', style: 'ghost' },
+          { action: 'exportExcel', label: '导出 Excel', style: 'ghost' }
+        ],
+        [{ action: 'submit', label: '提交', style: 'primary' }]
+      ]
+    },
+    first_responsible: {
+      actions: [
+        [{ action: 'aggregateFromSub', label: '一键填充', style: 'ghost' }],
+        [
+          { action: 'saveDraft', label: '保留草稿', style: 'ghost' },
+          { action: 'exportExcel', label: '导出 Excel', style: 'ghost' }
+        ],
+        [{ action: 'copyText', label: '复制文本', style: 'ghost' }],
+        // 月调度表在链路顶端，没有上级确认环节，提交即本环节终态
+        [{ action: 'submit', label: '提交', style: 'primary' }]
+      ]
+    }
+  }
+
+  /** 角色未登记时的兜底（只给最基础的两个动作，不猜业务） */
+  const FALLBACK_UI = {
+    actions: [
+      [
+        { action: 'saveDraft', label: '保留草稿', style: 'ghost' },
+        { action: 'exportExcel', label: '导出 Excel', style: 'ghost' }
+      ]
+    ]
+  }
+
+  const props = defineProps({
+    /** 要填写哪张表由角色决定 */
+    roleKey: { type: String, required: true },
+    /** 来源任务主键（'' = 本表不由任务带出） */
+    taskId: { type: String, default: '' },
+    /** 任务要求的表（daily | weekly | monthly） */
+    taskFormKey: { type: String, default: '' },
+    gateLocked: { type: Boolean, default: false },
+    /** 被门禁挡住的原因——必须给用户看，不能只灰掉按钮 */
+    gateLockedReason: { type: String, default: '' },
+    identityShown: { type: Boolean, default: false }
+  })
+
+  // 适配器：1,302 行 mixin 原样复用
+  const page = useSafetyFormPage('')
+
+  /**
+   * 覆写 activeFormRoleKey：动态角色接入点。
+   * 适配器把 computed 实现为 configurable 的 getter，这里直接替换。
+   */
+  Object.defineProperty(page, 'activeFormRoleKey', {
+    get: () => props.roleKey || '',
+    enumerable: true,
+    configurable: true
+  })
+
+  /**
+   * ★ 覆写之后必须补这一次装载，否则**整张表永远不渲染**（曾经的实际故障）：
+   *   适配器在 useSafetyFormPage() 内部**同步**调用了 mixin 的 created()，
+   *   而这一步发生在上面这行覆写之前 —— 那时 activeFormRoleKey 仍是 mixin 自己的 getter
+   *   （staticRoleKey 恒为 ''），created 里的 syncActiveForm('') 就把 formKey 装成了空表。
+   *   适配器注册的 watch 也在覆写前求值，依赖的是那个常量，之后再也不会被触发。
+   *   结果是「所有账号、所有宿主（安全管理页直填 / 底部卡片 / 独立角色页）都没有表」。
+   */
+  syncLinkTask()
+  if (!page.formKey && typeof page.syncActiveForm === 'function') {
+    page.syncActiveForm(props.roleKey || '')
+  }
+
+  /** 身份切换时按新身份重新装载对应草稿。 */
+  watch(() => props.roleKey, (value, oldValue) => {
+    if (value === oldValue) return
+    page.syncActiveForm(value || '', { force: true })
+  })
+
+  const isDailyForm = computed(() => page.formKey === 'daily')
+
+  const showRoleBanner = computed(() => !props.identityShown)
+
+  const role = computed(() => {
+    const base = SAFETY_ROLES.find(item => item.key === props.roleKey) || SAFETY_ROLES[0]
+    const level = getPermissionLevel(base.level)
+    return Object.assign({}, base, { levelName: level ? level.name : '' })
+  })
+
+  /** ucss 只接受方向关键字 + 两个颜色停靠点（角度与三色会被整条丢弃） */
+  const bannerColor = computed(() => 'linear-gradient(to bottom right, ' + role.value.color + ', #2378ff)')
+
+  const ui = computed(() => ROLE_FORM_UI[props.roleKey] || FALLBACK_UI)
+
+  /** 实际渲染的按钮 = ui.actions 去掉只读时不该出现的写操作 */
+  const actionRows = computed(() => {
+    if (!page.formReadonly) return ui.value.actions
+    const rows = ui.value.actions
+      .map(row => row.filter(button => READONLY_HIDDEN_ACTIONS.indexOf(button.action) === -1))
+      .filter(row => row.length > 0)
+    if (page.canNewDailyForm) {
+      rows.push([{ action: 'newDailyForm', label: '再填一张日检表', style: 'primary' }])
+    }
+    return rows
+  })
+
+  const isCardOnlyRole = computed(() => isTaskCardOnlyRole(props.roleKey))
+
+  const cardOnlyTip = computed(() => {
+    // 网格员已改为日检表负责人，本卡片只对「无固定表格」的身份显示（管理员 / 未分配等），
+    // 文案同时说明两段职责：整改反馈 + 日检表，避免留下"日检表由安全员填报"的旧口径。
+    return '网格员负责检查点隐患整改，提交整改说明和照片后由任务发起人审核；' +
+      '日检表由网格员本人填报，提交给上级安全员汇总。同一账号可兼任安全员与网格员。'
+  })
+
+  /** 只读原因（必须说清楚，否则用户只看到一片灰掉的输入框） */
+  const readonlyTip = computed(() => {
+    if (page.hydrating) return '正在恢复云端表单，请稍候。'
+    if (page.remoteContentPending) return '云端表单内容加载失败，请返回后重试。'
+    const meta = getFormStatusMetaOf(page.formKey, page.remoteFormStatus)
+    // 提交即已确认的表：不存在「等上级签字」的中间态
+    if (submitsAsConfirmed(page.formKey)) {
+      if (meta.status === FORM_STATUS.ARCHIVED) return '该表已归档，已锁定为只读。'
+      if (meta.status === FORM_STATUS.SUBMITTED || meta.status === FORM_STATUS.CONFIRMED) {
+        // ★ 表名必须动态取：写死「日检表」在周巡表并入同一口径后会说错表名
+        return (page.formShortName(page.formKey) || '该表') + '已提交，已锁定为只读。'
+      }
+      return '当前表单状态为「' + meta.name + '」，已锁定为只读。'
+    }
+    if (meta.pending) {
+      if (!needsUpperConfirm(page.formKey)) return '该表已提交，已锁定为只读。'
+      return '该表已提交，等待上级签字确认，已锁定为只读。'
+    }
+    if (meta.status === FORM_STATUS.SUBMITTED) {
+      return (page.formShortName(page.formKey) || '该表') + '已提交，已锁定为只读。'
+    }
+    if (meta.status === FORM_STATUS.CONFIRMED) return '该表已签字确认，已锁定为只读。'
+    if (meta.status === FORM_STATUS.ARCHIVED) return '该表已归档，已锁定为只读。'
+    return '当前表单状态为「' + meta.name + '」，已锁定为只读。'
+  })
+
+  /** 任务上下文 → mixin 字段（唯一同步点） */
+  function syncLinkTask() {
+    const taskId = props.taskId || ''
+    const formKey = props.taskFormKey || ''
+    const changed = page.linkTaskId !== taskId || page.linkTaskFormKey !== formKey
+    page.linkTaskId = taskId
+    page.linkTaskFormKey = formKey
+    if (changed && page.formKey) page.syncActiveForm(props.roleKey || '', { force: true })
+  }
+
+  watch(() => props.taskId, syncLinkTask, { immediate: true })
+  watch(() => props.taskFormKey, syncLinkTask, { immediate: true })
+
+  /** 任务卡片形态 → 跳到安全检查任务处理入口 */
+  function goMyTasks() {
+    uni.navigateTo({ url: '/pages/index' })
+  }
+
+  function buttonClass(button) {
+    const style = (button && button.style) || 'ghost'
+    return style === 'primary' ? 'srf__btn--primary' : 'srf__btn--ghost'
+  }
+
+  function buttonLabel(button) {
+    if (isButtonLoading(button)) return button.loadingLabel || '处理中...'
+    if (button.action === 'submit' && isDailyForm.value && page.model.zeroReport) return '提交零报告'
+    return button.label
+  }
+
+  /** 按钮 → mixin 方法的唯一映射表 */
+  function onAction(action) {
+    if (action === 'saveDraft') page.onSaveDraft()
+    else if (action === 'exportExcel') page.onExportExcel()
+    else if (action === 'copyText') page.onCopyText()
+    else if (action === 'aggregateFromSub') page.onAggregateFromSub()
+    else if (action === 'submit') page.onSubmit()
+    else if (action === 'newDailyForm') page.onNewDailyForm()
+  }
+
+  /** 按钮是否正在加载（提交 / 保存 / 导出 / 汇总各有自己的在途标志） */
+  function isButtonLoading(button) {
+    const action = button && button.action
+    if (action === 'submit') return page.submitting === true
+    if (action === 'saveDraft') return page.saving === true
+    if (action === 'exportExcel') return page.exporting === true
+    if (action === 'aggregateFromSub') return page.aggregating === true
+    return false
+  }
+
+  /** 按钮是否禁用 */
+  function isButtonDisabled(button) {
+    if (isButtonLoading(button)) return true
+    const action = button && button.action
+    const writeActions = ['saveDraft', 'submit']
+    if (page.formReadonly && writeActions.indexOf(action) !== -1) return true
+    const gatedActions = ['submit', 'aggregateFromSub', 'newDailyForm']
+    if (props.gateLocked && gatedActions.indexOf(action) !== -1) return true
+    return false
+  }
+
+  defineExpose({ page })
+</script>
+
+<style lang="scss">
+  .srf {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .srf__banner {
+    margin: 0 24rpx 16rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .srf__banner-icon {
+    width: 72rpx;
+    height: 72rpx;
+    border-radius: 24rpx;
+    background-color: rgba(255, 255, 255, 0.24);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .srf__banner-icon-text {
+    font-size: 32rpx;
+    color: #ffffff;
+  }
+
+  .srf__banner-main {
+    margin-left: 20rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .srf__banner-name {
+    font-size: 32rpx;
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .srf__banner-tags {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .srf__tag {
+    margin-right: 12rpx;
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    font-size: 20rpx;
+  }
+
+  .srf__readonly {
+    margin: 16rpx 24rpx 0;
+    padding: 16rpx 20rpx;
+    border-radius: 16rpx;
+    background-color: #fdf6ec;
+  }
+
+  .srf__readonly-text {
+    font-size: 24rpx;
+    color: #a86a1f;
+    line-height: 36rpx;
+  }
+
+  .srf__linkage {
+    margin: 16rpx 24rpx 0;
+    padding: 12rpx 18rpx;
+    border-radius: 16rpx;
+    background-color: #eef2fb;
+  }
+
+  .srf__linkage-text {
+    font-size: 22rpx;
+    color: #1d6df2;
+    line-height: 34rpx;
+  }
+
+  .srf__card {
+    margin: 16rpx 24rpx 0;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .srf__card--missing {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .srf__missing-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 38rpx;
+  }
+
+  .srf__card--cardonly {
+    padding: 32rpx 28rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .srf__cardonly-title {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    margin-bottom: 16rpx;
+  }
+
+  .srf__cardonly-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 40rpx;
+  }
+
+  .srf__cardonly-actions {
+    margin-top: 24rpx;
+  }
+
+  .srf__actions {
+    margin: 24rpx 24rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .srf__action-row {
+    margin-bottom: 16rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .srf__btn {
+    flex: 1;
+    height: 88rpx;
+    margin-right: 16rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .srf__btn--ghost {
+    background-color: #ffffff;
+    border: 1rpx solid #dfe4ec;
+  }
+
+  .srf__btn--primary {
+    background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .srf__btn--disabled {
+    opacity: 0.5;
+  }
+
+  .srf__btn-text {
+    font-size: 28rpx;
+  }
+
+  .srf__btn-text--ghost {
+    color: #1f2533;
+  }
+
+  .srf__btn-text--primary {
+    color: #ffffff;
+  }
+
+  .srf__btn--last {
+    margin-right: 0;
+  }
+
+  .srf__card--daily {
+    padding: 0;
+    background-color: transparent;
+    box-shadow: none;
+  }
+
+  .srf__action-row--utility {
+    border-radius: 16rpx;
+    background-color: #ffffff;
+    padding: 0 8rpx;
+  }
+
+  .srf__btn--utility {
+    height: 80rpx;
+    border-width: 0;
+  }
+
+  .srf__btn-text--utility {
+    margin-left: 8rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+</style>

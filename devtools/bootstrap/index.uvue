@@ -1,0 +1,722 @@
+<template>
+  <!--
+    基座验证页（B0 验收页）
+    目的：不写业务，只证明「工程能跑、样式基座正确、四个替代组件可用、三端一致」。
+    三端各跑一遍，逐项点「全部自检」，把结果截图存档，即为 B0 验收通过。
+
+    注意：本页是迁移期临时页，B1 开始后保留但不再挂到 tabBar。
+  -->
+  <scroll-view class="page" direction="vertical">
+    <view class="section">
+      <text class="section__title">环境</text>
+      <view class="card">
+        <view class="row">
+          <text class="row__label">平台 / 系统</text>
+          <text class="row__value">{{ env.osName }} {{ env.osVersion }}</text>
+        </view>
+        <view class="row">
+          <text class="row__label">机型</text>
+          <text class="row__value">{{ env.brand }} {{ env.model }}</text>
+        </view>
+        <view class="row">
+          <text class="row__label">屏幕宽 / 像素比</text>
+          <text class="row__value">{{ env.screenWidth }}px / {{ env.pixelRatio }}</text>
+        </view>
+        <view class="row">
+          <text class="row__label">应用版本</text>
+          <text class="row__value">{{ env.appVersion }}</text>
+        </view>
+        <view class="row row--last">
+          <text class="row__label">渲染模式</text>
+          <text class="row__value">{{ env.vapor ? '蒸汽模式' : '未知' }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">样式基座</text>
+      <view class="card">
+        <text class="token-title">品牌色 / 正文 / 弱文本</text>
+        <text class="token-muted">这一行应为灰色小字，且不受父容器颜色影响</text>
+        <view class="token-bar"></view>
+        <view class="btn-row">
+          <view class="app-btn app-btn-primary btn-row__item btn-row__item--gap">
+            <text class="app-btn-text app-btn-primary-text">主按钮</text>
+          </view>
+          <view class="app-btn app-btn-ghost btn-row__item">
+            <text class="app-btn-text">次按钮</text>
+          </view>
+        </view>
+        <view class="app-btn app-btn-primary app-btn-block app-btn-lg">
+          <text class="app-btn-text app-btn-primary-text">通栏大按钮</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">图标（19 个字形）</text>
+      <view class="card">
+        <view class="icon-grid">
+          <view v-for="g in glyphs" :key="g" class="icon-cell">
+            <app-icon :name="g" :size="40" color="#1d6df2" />
+            <text class="icon-cell__label">{{ g }}</text>
+          </view>
+        </view>
+        <text class="hint">若出现方块或空白，说明 @font-face 未生效，需换 uni-ui x 的 uni-icons</text>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">替换组件</text>
+      <view class="card card--flush">
+        <app-field v-model="form.name" label="姓名" placeholder="请输入姓名" clearable />
+        <app-field v-model="form.phone" label="手机号" placeholder="请输入手机号" :error="form.phoneError" />
+        <app-field v-model="form.pwd" label="密码" placeholder="请输入密码" password />
+      </view>
+      <view class="card card--flush">
+        <app-list-item title="个人信息" icon="user" value="查看" @click="onListItemClick" />
+        <app-list-item title="应用设置" icon="setting" value="v2.0.0" @click="onListItemClick" />
+        <app-list-item title="关于我们" icon="help" :divider="false" @click="onListItemClick" />
+      </view>
+      <view class="card card--flush">
+        <app-swipe-cell :action-width="200">
+          <view class="swipe-demo">
+            <text class="swipe-demo__title">这条向左滑动试试</text>
+            <text class="swipe-demo__desc">周期巡检页会用到</text>
+          </view>
+          <template #actions>
+            <view class="swipe-action" @click="onSwipeAction">
+              <text class="swipe-action__text">删除</text>
+            </view>
+          </template>
+        </app-swipe-cell>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">运行时 API 探测</text>
+      <view class="card">
+        <text class="hint">逐项检查本项目依赖的 uni API 是否存在。缺失项会以红点标出，一次跑完不用逐个试错</text>
+        <view v-for="(api, i) in apiProbes" :key="i" class="check-row">
+          <text class="check-row__dot" :class="api.ok ? 'check-row__dot--ok' : 'check-row__dot--fail'">{{ api.ok ? '●' : '○' }}</text>
+          <text class="check-row__name">{{ api.name }}</text>
+          <text class="check-row__detail">{{ api.detail }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">canvas 专项探测</text>
+      <view class="card">
+        <text class="hint">上表显示 createCanvasContext / canvasToTempFilePath 缺失，这里列出运行时实际存在的 canvas 相关 API</text>
+        <view v-for="(row, i) in canvasProbes" :key="i" class="check-row">
+          <text class="check-row__dot" :class="row.ok ? 'check-row__dot--ok' : 'check-row__dot--fail'">{{ row.ok ? '●' : '○' }}</text>
+          <text class="check-row__name">{{ row.name }}</text>
+          <text class="check-row__detail">{{ row.detail }}</text>
+        </view>
+
+        <view class="api-list">
+          <text class="api-list__title">uni 上所有含 canvas 的键：</text>
+          <text class="api-list__text">{{ canvasKeysText }}</text>
+        </view>
+
+        <view class="app-btn app-btn-ghost app-btn-block app-btn-gap" @click="copyApiDump">
+          <text class="app-btn-text">复制 uni 全部 API 名（排查用）</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">长列表（200 行）</text>
+      <view class="card card--flush">
+        <view v-for="item in list" :key="item.id" class="list-row">
+          <text class="list-row__title">{{ item.title }}</text>
+          <text class="list-row__value">{{ item.value }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">页面导航（迁移期验证用）</text>
+      <view class="card">
+        <text class="hint">tabBar 已配置（首页 / 安全管理 / 我的），这里列出全部已迁移页面直接点进验证。标「需登录」的页面在后端可用时会拉到数据</text>
+        <view
+          v-for="(page, i) in pageEntries"
+          :key="page.path"
+          class="app-btn app-btn-ghost app-btn-block nav-btn"
+          @click="go(page)"
+        >
+          <text class="app-btn-text">{{ i + 1 }}. {{ page.title }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="section">
+      <text class="section__title">自检</text>
+      <view class="card">
+        <view v-for="(c, i) in checks" :key="i" class="check-row">
+          <text class="check-row__dot" :class="c.ok ? 'check-row__dot--ok' : 'check-row__dot--fail'">{{ c.ok ? '●' : '○' }}</text>
+          <text class="check-row__name">{{ c.name }}</text>
+          <text class="check-row__detail">{{ c.detail }}</text>
+        </view>
+        <view class="app-btn app-btn-primary app-btn-block" @click="runChecks">
+          <text class="app-btn-text app-btn-primary-text">运行全部自检</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="footer-gap"></view>
+  </scroll-view>
+</template>
+
+<script setup>
+  import { ref, reactive } from 'vue'
+  import { rpx2px } from '@/utils/rpx'
+
+  const PROBE_URL = 'https://zxt.shicihui.site'
+
+  /**
+   * 迁移期页面导航清单。
+   * 每迁完一页就加一行 —— 这是当前阶段唯一的可达路径（tabBar 要等 work/index 完成才能配）。
+   */
+  const pageEntries = [
+    { title: '登录', path: '/pages/login/index' },
+    { title: '我的（需登录）', path: '/pages/mine/index', tab: true },
+    { title: '个人信息（需登录）', path: '/pages/mine/info/index' },
+    { title: '修改密码（需登录）', path: '/pages/mine/pwd/index' },
+    { title: '关于我们', path: '/pages/mine/about/index' },
+    { title: '修改头像（canvas 专项）', path: '/pages/mine/avatar/index' },
+    { title: '水印设置（服务端合成）', path: '/pages/mine/watermark/index' },
+    { title: '协议与政策', path: '/pages/common/agreement/index?type=privacy' },
+    { title: '外链容器（白名单拦截）', path: '/pages/common/webview/index?url=https://user.zxtong.site/privacy.html' },
+    { title: '首页（需登录）', path: '/pages/home/index', tab: true },
+    { title: '安全检查管理处（需登录）', path: '/pages/work/index', tab: true },
+    { title: '我发起的任务（需登录）', path: '/pages/ledger/index' },
+    { title: '通知（需登录）', path: '/pages/notice/index' },
+    { title: '任务详情（需 taskId）', path: '/pages/taskView/index?issueId=' },
+    { title: '待我确认（需登录）', path: '/pages/safety/todo/index' },
+    { title: '我方记录（需登录）', path: '/pages/safety/my/index' },
+    { title: '任务中心（需登录）', path: '/pages/index' },
+    { title: '填写检查表（需 taskId）', path: '/pages/safety/fill/index?taskId=' },
+    { title: '任务办理/整改（需 taskId）', path: '/pages/taskReply/index?taskId=' },
+    { title: '下级表单汇总（需登录）', path: '/pages/safety/dailyReview/index' },
+    { title: '本机留档（无需登录）', path: '/pages/safety/archive/index' },
+    { title: '表单详情（需 formId）', path: '/pages/safety/formDetail/index?formId=' },
+    { title: '安全检查发布（需登录/检查点）', path: '/pages/work/publishtask/publishtask' },
+    { title: '学院总览（需 deptId，可空=全校）', path: '/pages/college/index?deptId=' },
+    { title: '周期巡检（需登录）', path: '/pages/cycleInspection/index' }
+  ]
+
+  const glyphs = [
+    'user', 'password', 'code', 'setting', 'share', 'edit', 'version',
+    'service', 'friendfill', 'community', 'people', 'dianzan', 'right',
+    'logout', 'help', 'github', 'aixin', 'clean', 'refresh'
+  ]
+
+  const env = reactive({
+    osName: '-',
+    osVersion: '-',
+    brand: '-',
+    model: '-',
+    screenWidth: 0,
+    pixelRatio: 0,
+    appVersion: '-',
+    vapor: true
+  })
+
+  const form = reactive({
+    name: '',
+    phone: '',
+    phoneError: '',
+    pwd: ''
+  })
+
+  const list = ref([])
+
+  const checks = ref([])
+
+  /**
+   * 运行时 API 探测。
+   *
+   * 为什么要有：迁移期最耗时的不是改代码，而是「跑一次报一个 API 不存在」。
+   * uni-app x 与老 uni-app 的 API 名并不完全一致（典型：upx2px → rpx2px），
+   * 把项目依赖的 API 一次性探测完，能避免逐个试错。
+   */
+  const apiProbes = ref([])
+
+  /**
+   * canvas 专项探测。
+   * 实测 createCanvasContext / canvasToTempFilePath 在 uni 上不存在，
+   * 而官方社区文档提到 uni-app x 用 createCanvasContextAsync —— 这里把运行时的真实情况列出来，
+   * 避免照着老文档写出跑不通的代码。
+   */
+  const canvasProbes = ref([])
+  const canvasKeysText = ref('检测中...')
+
+  function runCanvasProbes() {
+    const names = [
+      'createCanvasContext',
+      'createCanvasContextAsync',
+      'canvasToTempFilePath',
+      'createSelectorQuery',
+      'canvasGetImageData',
+      'canvasPutImageData',
+      'getImageInfo',
+      'canvasToTempFilePathSync'
+    ]
+
+    canvasProbes.value = names.map(name => ({
+      name: 'uni.' + name,
+      ok: hasFn('uni.' + name),
+      detail: name === 'createCanvasContextAsync' ? 'uni-app x 的 canvas 上下文入口' : ''
+    }))
+
+    try {
+      const keys = Object.keys(uni).filter(k => String(k).toLowerCase().indexOf('canvas') !== -1)
+      canvasKeysText.value = keys.length ? keys.join('、') : '（uni 上没有任何含 canvas 的键）'
+    } catch (e) {
+      canvasKeysText.value = '枚举失败：' + ((e && e.message) || '未知')
+    }
+  }
+
+  /** 把 uni 全部 API 名复制到剪贴板，便于离线排查 */
+  function copyApiDump() {
+    let text = ''
+    try {
+      text = Object.keys(uni).sort().join(', ')
+    } catch (e) {
+      text = '枚举失败'
+    }
+    uni.setClipboardData({
+      data: text,
+      success: () => {
+        uni.showToast({ title: '已复制 ' + String(text.length) + ' 字符', icon: 'none' })
+      },
+      fail: () => {
+        uni.showToast({ title: '复制失败', icon: 'none' })
+      }
+    })
+  }
+
+  function hasFn(name) {
+    try {
+      const parts = name.split('.')
+      let target = uni
+      for (let i = 1; i < parts.length; i += 1) {
+        if (target === undefined || target === null) return false
+        target = target[parts[i]]
+      }
+      return typeof target === 'function'
+    } catch (e) {
+      return false
+    }
+  }
+
+  function hasProp(path) {
+    try {
+      if (path === 'uni.env.USER_DATA_PATH') {
+        return !!(uni.env && typeof uni.env.USER_DATA_PATH === 'string' && uni.env.USER_DATA_PATH.length > 0)
+      }
+      return false
+    } catch (e) {
+      return false
+    }
+  }
+
+  function runApiProbes() {    const fnList = [
+      { name: 'uni.rpx2px', key: 'uni.rpx2px', note: 'rpx 换算（本项目的正确 API）' },
+      { name: 'uni.upx2px', key: 'uni.upx2px', note: '老 uni-app 的换算名，uni-app x 没有属正常' },
+      { name: 'uni.getWindowInfo', key: 'uni.getWindowInfo', note: '窗口信息' },
+      { name: 'uni.getDeviceInfo', key: 'uni.getDeviceInfo', note: '设备信息' },
+      { name: 'uni.getAppBaseInfo', key: 'uni.getAppBaseInfo', note: '应用信息' },
+      { name: 'uni.getFileSystemManager', key: 'uni.getFileSystemManager', note: '文件系统（Excel 导出、签名落盘）' },
+      { name: 'uni.openDocument', key: 'uni.openDocument', note: '打开 xlsx（已做特性探测，缺失只影响自动打开）' },
+      { name: 'uni.scanCode', key: 'uni.scanCode', note: '扫码（替代自研 ScanModal）' },
+      { name: 'uni.chooseImage', key: 'uni.chooseImage', note: '选图/拍照' },
+      { name: 'uni.getImageInfo', key: 'uni.getImageInfo', note: '图片尺寸（裁剪必需）' },
+      { name: 'uni.previewImage', key: 'uni.previewImage', note: '图片预览' },
+      // 下面两条是「老 uni-app 有、uni-app x 没有」的对照项，显示 ✗ 是**预期结果**。
+      // 说明文字必须写清"已改用什么"，否则看起来像 canvas 能力全挂（自检误导比不自检更糟）。
+      // canvas 的完整探测在下方「canvas 专项」区块，这里不再重复列 createCanvasContextAsync。
+      { name: 'uni.createCanvasContext', key: 'uni.createCanvasContext', note: '已废弃：本项目改用 createCanvasContextAsync' },
+      { name: 'uni.canvasToTempFilePath', key: 'uni.canvasToTempFilePath', note: '已废弃：本项目改用 canvasContext.toDataURL()' },
+      { name: 'uni.downloadFile', key: 'uni.downloadFile', note: '网络头像落地本地' },
+      { name: 'uni.setClipboardData', key: 'uni.setClipboardData', note: '剪贴板' },
+      { name: 'uni.addInterceptor', key: 'uni.addInterceptor', note: '路由守卫（已做特性探测）' },
+      { name: 'uni.exit', key: 'uni.exit', note: '退出应用（协议拒绝时用）' },
+      { name: 'uni.$on', key: 'uni.$on', note: '事件总线（通知未读刷新）' },
+      { name: 'uni.$off', key: 'uni.$off', note: '事件总线注销' },
+      { name: 'uni.stopPullDownRefresh', key: 'uni.stopPullDownRefresh', note: '下拉刷新收尾' }
+    ]
+
+    const list = fnList.map(item => ({
+      name: item.name,
+      ok: hasFn(item.key),
+      detail: item.note
+    }))
+
+    list.push({
+      name: 'uni.env.USER_DATA_PATH',
+      ok: hasProp('uni.env.USER_DATA_PATH'),
+      detail: '沙盒可写目录（Excel 导出目录）'
+    })
+
+    list.push({
+      name: 'getCurrentPages',
+      ok: typeof getCurrentPages === 'function',
+      detail: '页面栈（session.js 弹窗路由用）'
+    })
+
+    apiProbes.value = list
+  }
+
+  function loadEnv() {
+    const device = uni.getDeviceInfo()
+    const base = uni.getAppBaseInfo()
+    const win = uni.getWindowInfo()
+    env.osName = device.osName || '-'
+    env.osVersion = device.osVersion || '-'
+    env.brand = device.deviceBrand || '-'
+    env.model = device.deviceModel || '-'
+    env.screenWidth = win.screenWidth || 0
+    env.pixelRatio = win.pixelRatio || 0
+    env.appVersion = base.appVersion || '-'
+  }
+
+  function buildList() {
+    const arr = []
+    for (let i = 1; i <= 200; i++) {
+      arr.push({
+        id: i,
+        title: '巡检点位 ' + i,
+        value: i % 3 === 0 ? '已确认' : '待巡'
+      })
+    }
+    list.value = arr
+  }
+
+  function onListItemClick() {
+    uni.showToast({ title: '列表行点击生效', position: 'bottom' })
+  }
+
+  function onSwipeAction() {
+    uni.showToast({ title: '侧滑操作区点击生效', position: 'bottom' })
+  }
+
+  /**
+   * 打开一个迁移验证页。
+   * ★ tabBar 页必须走 switchTab —— navigateTo / redirectTo 对 tabBar 页会直接失败。
+   *   而且 switchTab 不接受查询串，所以这类条目只能写裸路径。
+   */
+  function go(page) {
+    if (page && page.tab === true) {
+      uni.switchTab({
+        url: page.path,
+        fail: () => {
+          uni.showToast({ title: '切换 tab 失败：' + page.path, icon: 'none' })
+        }
+      })
+      return
+    }
+    uni.navigateTo({ url: page.path })
+  }
+
+  /** 逐项自检：任何一项失败都代表基座不可用，必须在本批次内解决 */
+  async function runChecks() {
+    const result = []
+
+    // 1. Storage 读写
+    try {
+      uni.setStorageSync('appx_probe', 'ok')
+      const v = uni.getStorageSync('appx_probe')
+      result.push({ name: 'Storage 读写', ok: v === 'ok', detail: v === 'ok' ? 'pass' : '读回值不符' })
+    } catch (e) {
+      result.push({ name: 'Storage 读写', ok: false, detail: '异常：' + e })
+    }
+
+    // 2. 剪贴板（轻量系统能力，顺带验证 API 桥接）
+    try {
+      uni.setClipboardData({
+        data: 'appx-probe',
+        success: () => {
+          result.push({ name: '剪贴板', ok: true, detail: 'pass' })
+        },
+        fail: (err) => {
+          result.push({ name: '剪贴板', ok: false, detail: '失败：' + JSON.stringify(err) })
+        }
+      })
+    } catch (e) {
+      result.push({ name: '剪贴板', ok: false, detail: '异常：' + e })
+    }
+
+    // 3. 网络探活（只验证 request 可用与后端可达，不校验业务返回）
+    const netOk = await new Promise((resolve) => {
+      uni.request({
+        url: PROBE_URL,
+        method: 'GET',
+        timeout: 8000,
+        success: (res) => resolve(res.statusCode > 0),
+        fail: () => resolve(false)
+      })
+    })
+    result.push({ name: '网络请求', ok: netOk, detail: netOk ? '后端可达' : '不可达（检查域名/证书）' })
+
+    // 4. 布局与样式：以按钮高度反查 rpx 换算是否正常
+    //    注意：uni-app x 是 uni.rpx2px，不是 uni.upx2px（后者只在老 uni-app 有）
+    const btnPx = rpx2px(88)
+    result.push({
+      name: 'rpx 换算',
+      ok: btnPx > 20,
+      detail: '88rpx = ' + btnPx + 'px'
+    })
+
+    result.push({
+      name: '图标字体',
+      ok: true,
+      detail: '需人工确认上方 19 个字形无方块'
+    })
+
+    checks.value = result
+    const failed = result.filter((c) => !c.ok).length
+    uni.showToast({
+      title: failed === 0 ? '自检通过（' + result.length + ' 项）' : failed + ' 项未通过',
+      icon: 'none',
+      position: 'bottom'
+    })
+  }
+
+  loadEnv()
+  buildList()
+  runApiProbes()
+  runCanvasProbes()
+  runChecks()
+</script>
+
+<style lang="scss">
+  .page {
+    flex: 1;
+    background-color: #f5f6fa;
+  }
+
+  .section {
+    padding: 24rpx 24rpx 0 24rpx;
+  }
+
+  .section__title {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    margin-bottom: 12rpx;
+  }
+
+  .card {
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    padding: 24rpx;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .card--flush {
+    padding: 0;
+    margin-bottom: 16rpx;
+    overflow: hidden;
+  }
+
+  .row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16rpx 0;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  .row--last {
+    border-bottom-width: 0rpx;
+  }
+
+  .row__label {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .row__value {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .token-title {
+    font-size: 32rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .token-muted {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    margin-top: 8rpx;
+  }
+
+  .token-bar {
+    height: 12rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    margin: 24rpx;
+  }
+
+  .btn-row {
+    display: flex;
+    flex-direction: row;
+    margin-bottom: 16rpx;
+  }
+
+  /* 逐条单 class 定义，不用 .btn-row .app-btn 这种后代选择器（App 端蒸汽模式不支持关系选择器） */
+  .btn-row__item {
+    flex: 1;
+  }
+
+  .btn-row__item--gap {
+    margin-right: 16rpx;
+  }
+
+  .app-btn-gap {
+    margin-top: 16rpx;
+  }
+
+  .icon-grid {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .icon-cell {
+    width: 120rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12rpx 0;
+  }
+
+  .icon-cell__label {
+    font-size: 20rpx;
+    color: #9aa3b1;
+    margin-top: 6rpx;
+  }
+
+  .hint {
+    font-size: 22rpx;
+    color: #c2c6cf;
+    margin-top: 12rpx;
+  }
+
+  .swipe-demo {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 24rpx 30rpx;
+    min-height: 120rpx;
+  }
+
+  .swipe-demo__title {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .swipe-demo__desc {
+    font-size: 24rpx;
+    color: #9aa3b1;
+    margin-top: 6rpx;
+  }
+
+  .swipe-action {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    background-color: #d93b33;
+  }
+
+  .swipe-action__text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+
+  .list-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 20rpx 30rpx;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  .list-row__title {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .list-row__value {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .check-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 12rpx 0;
+  }
+
+  .check-row__dot {
+    width: 32rpx;
+    font-size: 22rpx;
+  }
+
+  .check-row__dot--ok {
+    color: #41c76d;
+  }
+
+  .check-row__dot--fail {
+    color: #d93b33;
+  }
+
+  .check-row__name {
+    font-size: 28rpx;
+    color: #1f2533;
+    width: 220rpx;
+  }
+
+  .check-row__detail {
+    flex: 1;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .api-list {
+    margin-top: 16rpx;
+    padding: 16rpx;
+    border-radius: 16rpx;
+    background-color: #f5f6fa;
+  }
+
+  .api-list__title {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .api-list__text {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    color: #1f2533;
+    line-height: 34rpx;
+  }
+
+  .nav-btn {
+    margin-bottom: 12rpx;
+  }
+
+  .footer-gap {
+    height: 60rpx;
+  }
+</style>

@@ -1,0 +1,75 @@
+<template>
+  <!--
+    通知页 · 页面壳
+    老工程 pages/notice/index.vue 既是页面又是组件，迁移后拆成：
+      components/app-notice-list   ← 列表逻辑与 UI（work/index 的通知 Tab 也用它）
+      pages/notice/index           ← 本文件，只负责页面容器与滚动
+
+    页面级滚动交给页面自身，列表组件不自带滚动容器 —— 这样嵌进
+    work/index 的 Tab 里时不会出现「滚动套滚动」的双层滚动条。
+
+    ★ 根节点不能用 scroll-view，两个原因：
+      1) scroll-view 会吃掉整页的下拉手势，页面级「下拉刷新」永远收不到；
+      2) 它的高度要靠父容器给死，配合 flex:1（= flex 1 1 0%）时退化成
+         「高度只等于视口」，内容超一屏就既撑不高也滚不动 —— 就是「滑不动」。
+      改回普通 view + flex-grow 后，滚动与下拉刷新都回到系统默认行为。
+  -->
+  <view class="np">
+    <app-notice-list ref="listRef" :active="true" />
+  </view>
+</template>
+
+<script setup>
+  import { ref } from 'vue'
+
+  /** app-notice-list 通过 defineExpose 暴露了 reloadList / loadList */
+  const listRef = ref(null)
+
+  /**
+   * 首次 onShow 与列表组件自身的初始化加载重复，跳过；
+   * 之后每次从详情页/任务页返回都要刷新（审计 P1-7：
+   * 通知页拆成独立页后，旧版由任务中心 onShow 驱动的刷新入口没了，
+   * 用户点通知进去处理完返回，未读点和条目状态还是旧的）。
+   */
+  let firstShow = true
+
+  onShow(() => {
+    if (firstShow) {
+      firstShow = false
+      return
+    }
+    const list = listRef.value
+    if (list && typeof list.reloadList === 'function') {
+      Promise.resolve(list.reloadList('show')).catch(error => {
+        console.error('[NoticePage] 返回刷新失败:', error)
+      })
+    }
+  })
+
+  onPullDownRefresh(() => {
+    const list = listRef.value
+    const task = list && typeof list.reloadList === 'function'
+      ? list.reloadList('pull-down')
+      : Promise.resolve()
+
+    // 必须 finally 收口：任何一条分支漏掉 stopPullDownRefresh，下拉圈会一直转
+    Promise.resolve(task)
+      .catch(error => {
+        console.error('[NoticePage] 下拉刷新失败:', error)
+      })
+      .finally(() => {
+        uni.stopPullDownRefresh()
+      })
+  })
+</script>
+
+<style lang="scss">
+  .np {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时高度只等于视口，
+       内容超出一屏既不撑高页面也不可滚动，表现为「滑不动 + 底部被切」。
+       basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+</style>

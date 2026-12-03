@@ -1,0 +1,173 @@
+<template>
+  <!--
+    修改密码 · 迁移自 pages/mine/pwd/index.vue
+
+    迁移点（与老实现的行为差异，逐条说明）：
+    1. uni-forms + uni-easyinput → app-field + 手写校验。
+       理由：uni-ui x 的 uni-forms 是另一套 API，而本页校验规则只有 5 条，
+       手写比适配组件更可控，也避免「表单实例拿不到」这类平台差异
+       （老代码注释里已经踩过 proxy.$refs 取不到的问题）。
+    2. proxy.$modal.msgSuccess / msgError → uni.showToast
+    3. proxy.$tab.reLaunch('/pages/login') → '/pages/login/index'（路由改为目录形式）
+    4. page{} 选择器 → pages.json 底色
+  -->
+  <view class="pwd">
+    <app-field
+      v-model="user.oldPassword"
+      label="旧密码"
+      placeholder="请输入旧密码"
+      password
+      :error="errors.oldPassword"
+    />
+    <app-field
+      v-model="user.newPassword"
+      label="新密码"
+      placeholder="6-20 位，不能与旧密码相同"
+      password
+      :error="errors.newPassword"
+    />
+    <app-field
+      v-model="user.confirmPassword"
+      label="确认密码"
+      placeholder="请再次输入新密码"
+      password
+      :error="errors.confirmPassword"
+    />
+
+    <view class="pwd__action">
+      <view class="app-btn app-btn-primary app-btn-block app-btn-lg" :class="submitting ? 'app-btn-disabled' : ''" @click="submit">
+        <text class="app-btn-text app-btn-primary-text">{{ submitting ? '提交中...' : '提交' }}</text>
+      </view>
+    </view>
+
+    <text class="pwd__tip">修改成功后需要使用新密码重新登录</text>
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, reactive } from 'vue'
+  import { updateUserPwd } from '@/api/system/user'
+  import { useUserStore } from '@/store'
+  import { clearRememberedLogin } from '@/utils/remember-login'
+
+  const submitting = ref(false)
+
+  const user = reactive({
+    oldPassword: '',
+    newPassword: '',
+    confirmPassword: ''
+  })
+
+  const errors = reactive({
+    oldPassword: '',
+    newPassword: '',
+    confirmPassword: ''
+  })
+
+  /** 清空错误提示（每次提交前重算，避免上次的红字残留） */
+  function clearErrors() {
+    errors.oldPassword = ''
+    errors.newPassword = ''
+    errors.confirmPassword = ''
+  }
+
+  /**
+   * 校验规则与老工程保持一致：
+   * - 三项必填
+   * - 新密码 / 确认密码长度 6-20
+   * - 新密码不得与旧密码相同（后端若也校验，前端先拦可少一次失败往返）
+   * - 两次输入必须一致
+   * @returns {boolean} 是否通过
+   */
+  function validate() {
+    clearErrors()
+    let ok = true
+
+    if (!String(user.oldPassword || '').trim()) {
+      errors.oldPassword = '旧密码不能为空'
+      ok = false
+    }
+
+    const newPwd = String(user.newPassword || '')
+    if (!newPwd) {
+      errors.newPassword = '新密码不能为空'
+      ok = false
+    } else if (newPwd.length < 6 || newPwd.length > 20) {
+      errors.newPassword = '长度在 6 到 20 个字符'
+      ok = false
+    } else if (newPwd === user.oldPassword) {
+      errors.newPassword = '新密码不能与旧密码相同'
+      ok = false
+    }
+
+    const confirmPwd = String(user.confirmPassword || '')
+    if (!confirmPwd) {
+      errors.confirmPassword = '确认密码不能为空'
+      ok = false
+    } else if (confirmPwd.length < 6 || confirmPwd.length > 20) {
+      // 老实现只校验「是否一致」不校验长度，会出现两个输入框都短却能提交
+      errors.confirmPassword = '长度在 6 到 20 个字符'
+      ok = false
+    } else if (confirmPwd !== newPwd) {
+      errors.confirmPassword = '两次输入的密码不一致'
+      ok = false
+    }
+
+    return ok
+  }
+
+  function submit() {
+    if (submitting.value) return
+    if (!validate()) return
+
+    submitting.value = true
+    uni.showLoading({ title: '提交中...', mask: true })
+
+    updateUserPwd(user.oldPassword, user.newPassword)
+      .then(() => {
+        clearRememberedLogin()
+        uni.hideLoading()
+        uni.showToast({ title: '修改成功，请重新登录', icon: 'none' })
+        // 改密后必须让旧凭证彻底作废并回到登录页：
+        // 后端若未主动失效 token，继续留在 App 里等于密码改了但谁都还能用
+        setTimeout(() => {
+          useUserStore().logOut().finally(() => {
+            uni.reLaunch({ url: '/pages/login/index' })
+          })
+        }, 800)
+      })
+      .catch(() => {
+        // 字段已标红或 request 层已 toast，这里只恢复按钮可点
+        uni.hideLoading()
+      })
+      .finally(() => {
+        submitting.value = false
+      })
+  }
+</script>
+
+<style lang="scss">
+  .pwd {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #ffffff;
+    padding: 24rpx;
+  }
+
+  .pwd__action {
+    margin-top: 60rpx;
+  }
+
+  .pwd__tip {
+    margin-top: 24rpx;
+    color: #9aa3b1;
+    font-size: 24rpx;
+    line-height: 34rpx;
+    text-align: center;
+  }
+</style>

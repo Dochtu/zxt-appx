@@ -1,0 +1,529 @@
+<template>
+  <!--
+    日期区间选择器 · 迁移自 components/DateRangePicker/DateRangePicker.vue（238 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；computed 全部保留原算法（月份窗口、区间判定、天数计算）
+    2. 外置 dateRangePicker.scss 不迁移（含 ::before/后代选择器），样式按 ucss 重写
+    3. uni-icons（calendar / bottom / closeempty）→ 文本符号（本页不需要引图标字体）
+    4. `<button>` → view（App 端 button 默认样式与边框在各平台不一致，统一自绘）
+    5. 选中态 class 由数组改成拼接字符串（uvue 对 class 数组绑定支持有限）
+  -->
+  <view class="dr">
+    <view class="dr__trigger" @click="open">
+      <text class="dr__trigger-text">{{ triggerLabel || rangeText }}</text>
+      <text class="dr__trigger-arrow">▾</text>
+    </view>
+
+    <view v-if="visible" class="dr__mask">
+      <view class="dr__panel" :style="panelStyle">
+        <view class="dr__header">
+          <text class="dr__header-title">选择时间段</text>
+          <view class="dr__close" @click="close">
+            <text class="dr__close-text">×</text>
+          </view>
+        </view>
+
+        <view class="dr__week-row">
+          <text
+            v-for="item in weekLabels"
+            :key="item"
+            class="dr__week-cell"
+            :class="(item === '日' || item === '六') ? 'dr__week-cell--weekend' : ''"
+          >{{ item }}</text>
+        </view>
+
+        <scroll-view class="dr__calendar" direction="vertical" :scroll-into-view="scrollIntoMonth">
+          <view v-for="month in visibleMonths" :id="month.id" :key="month.key" class="dr__month">
+            <text class="dr__month-title">{{ month.title }}</text>
+            <view class="dr__grid">
+              <view
+                v-for="day in month.days"
+                :key="day.key"
+                class="dr__day"
+                :class="getDayClass(day)"
+                @click="chooseDay(day)"
+              >
+                <text class="dr__day-main" :class="getDayTextClass(day)">{{ dayLabel(day) }}</text>
+                <text class="dr__day-sub" :class="getDayTextClass(day)">{{ getDaySubText(day) }}</text>
+              </view>
+            </view>
+          </view>
+        </scroll-view>
+
+        <view class="dr__footer">
+          <view class="dr__summary">
+            <view class="dr__summary-item">
+              <text class="dr__summary-label">开始</text>
+              <text class="dr__summary-date">{{ formatSummaryDisplay(tempStartDate) }}</text>
+            </view>
+            <text class="dr__summary-days">{{ rangeDaysText }}</text>
+            <view class="dr__summary-item">
+              <text class="dr__summary-label">结束</text>
+              <text class="dr__summary-date">{{ formatSummaryDisplay(tempEndDate) }}</text>
+            </view>
+          </view>
+          <view v-if="allowAllTime" class="dr__all" @click="confirmAllTime">
+            <text class="dr__all-text">全部时间</text>
+          </view>
+          <view class="dr__confirm" @click="confirm">
+            <text class="dr__confirm-text">确认</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getStatusBarHeight } from '@/utils/status-bar'
+  import { rpx2px } from '@/utils/rpx'
+
+  const props = defineProps({
+    triggerLabel: { type: String, default: '' },
+    allowAllTime: { type: Boolean, default: false },
+    startDate: { type: String, default: '' },
+    endDate: { type: String, default: '' },
+
+    /**
+     * 面板是全屏浮层（position: fixed 覆盖整屏），需要自己让出状态栏。
+     * 自定义导航栏页面（首页、日常审核、pages/index）保持默认 true；
+     * 带原生导航栏的页面（我方记录）传 false —— 那里的 fixed 以页面内容区为基准，
+     * 顶部已被导航栏让开，再补状态栏会多出一截空白。
+     */
+    insetStatusBar: { type: Boolean, default: true }
+  })
+
+  /** 全屏面板的顶部留白：状态栏真实高度 + 24rpx 呼吸 */
+  const panelStyle = computed(() => {
+    const statusHeight = props.insetStatusBar ? getStatusBarHeight() : 0
+    return 'padding-top:' + (statusHeight + rpx2px(24)) + 'px'
+  })
+
+  const emit = defineEmits(['confirm', 'all-time'])
+
+  function confirmAllTime() {
+    close()
+    emit('all-time')
+  }
+
+  function pad(value) {
+    return String(value).padStart(2, '0')
+  }
+
+  function formatDate(date) {
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+  }
+
+  function parseDate(value) {
+    if (value instanceof Date) return new Date(value.getFullYear(), value.getMonth(), value.getDate())
+    const matched = String(value || '').match(/^(\d{4})-(\d{1,2})-(\d{1,2})/)
+    if (!matched) return new Date()
+    return new Date(Number(matched[1]), Number(matched[2]) - 1, Number(matched[3]))
+  }
+
+  function addMonths(date, amount) {
+    return new Date(date.getFullYear(), date.getMonth() + amount, 1)
+  }
+
+  function getMonthDays(date) {
+    return new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()
+  }
+
+  function compareDate(a, b) {
+    return String(a).localeCompare(String(b))
+  }
+
+  function diffDays(start, end) {
+    return Math.max(0, Math.round((parseDate(end).getTime() - parseDate(start).getTime()) / 86400000) + 1)
+  }
+
+  const visible = ref(false)
+  const tempStartDate = ref('')
+  const tempEndDate = ref('')
+  const scrollIntoMonth = ref('')
+  const weekLabels = ['日', '一', '二', '三', '四', '五', '六']
+  const today = formatDate(new Date())
+
+  const rangeText = computed(() => {
+    if (!props.startDate && !props.endDate) return '选择时间段'
+    return formatFullDisplay(props.startDate) + ' - ' + formatFullDisplay(props.endDate || props.startDate)
+  })
+
+  const visibleMonths = computed(() => {
+    const base = parseDate(tempStartDate.value || props.startDate || today)
+    const firstMonth = new Date(base.getFullYear(), base.getMonth(), 1)
+    const startMonth = addMonths(firstMonth, -6)
+    const list = []
+    for (let i = 0; i < 18; i += 1) {
+      list.push(buildMonth(addMonths(startMonth, i)))
+    }
+    return list
+  })
+
+  const rangeDaysText = computed(() => {
+    if (!tempStartDate.value || !tempEndDate.value) return ''
+    return '共' + diffDays(tempStartDate.value, tempEndDate.value) + '天'
+  })
+
+  function open() {
+    tempStartDate.value = props.startDate || today
+    tempEndDate.value = props.endDate || props.startDate || today
+    visible.value = true
+    scrollIntoMonth.value = ''
+    // 等面板渲染后再定位到起始月，否则 scroll-into-view 找不到目标节点
+    setTimeout(() => {
+      scrollIntoMonth.value = getMonthId(parseDate(tempStartDate.value))
+    }, 60)
+  }
+
+  function close() {
+    visible.value = false
+  }
+
+  function buildMonth(date) {
+    const year = date.getFullYear()
+    const month = date.getMonth()
+    const days = []
+    for (let i = 0; i < new Date(year, month, 1).getDay(); i += 1) {
+      days.push({ key: year + '-' + month + '-empty-' + i, empty: true })
+    }
+    for (let day = 1; day <= getMonthDays(date); day += 1) {
+      const fullDate = year + '-' + pad(month + 1) + '-' + pad(day)
+      days.push({ key: fullDate, label: day, fullDate, isToday: fullDate === today })
+    }
+    const remain = days.length % 7
+    if (remain) {
+      for (let i = remain; i < 7; i += 1) {
+        days.push({ key: year + '-' + month + '-tail-empty-' + i, empty: true })
+      }
+    }
+    return {
+      id: getMonthId(date),
+      key: year + '-' + (month + 1),
+      title: year + '年' + pad(month + 1) + '月',
+      days
+    }
+  }
+
+  function getMonthId(date) {
+    return 'date-range-month-' + date.getFullYear() + '-' + pad(date.getMonth() + 1)
+  }
+
+  function chooseDay(day) {
+    if (!day || day.empty) return
+    const date = day.fullDate
+    if (!tempStartDate.value || (tempStartDate.value && tempEndDate.value)) {
+      tempStartDate.value = date
+      tempEndDate.value = ''
+      return
+    }
+    if (compareDate(date, tempStartDate.value) < 0) {
+      tempEndDate.value = tempStartDate.value
+      tempStartDate.value = date
+    } else {
+      tempEndDate.value = date
+    }
+  }
+
+  /** 选中态：返回拼接好的类名字符串（不用 class 数组绑定，避免各端表现不一致） */
+  function getDayClass(day) {
+    if (!day || day.empty) return 'dr__day--empty'
+    let cls = ''
+    if (day.isToday) cls = cls + ' dr__day--today'
+    if (day.fullDate === tempStartDate.value) cls = cls + ' dr__day--start'
+    if (day.fullDate === tempEndDate.value) cls = cls + ' dr__day--end'
+    if (
+      tempStartDate.value &&
+      tempEndDate.value &&
+      compareDate(day.fullDate, tempStartDate.value) > 0 &&
+      compareDate(day.fullDate, tempEndDate.value) < 0
+    ) {
+      cls = cls + ' dr__day--range'
+    }
+    return cls
+  }
+
+  function getDayTextClass(day) {
+    if (!day || day.empty) return ''
+    if (day.fullDate === tempStartDate.value || day.fullDate === tempEndDate.value) return 'dr__day-text--on'
+    return ''
+  }
+
+  function dayLabel(day) {
+    if (!day || day.empty) return ''
+    return String(day.label)
+  }
+
+  function getDaySubText(day) {
+    if (!day || day.empty) return ''
+    if (day.fullDate === tempStartDate.value) return '开始'
+    if (day.fullDate === tempEndDate.value) return '结束'
+    return day.isToday ? '今天' : ''
+  }
+
+  function formatFullDisplay(value) {
+    if (!value) return '--'
+    const date = parseDate(value)
+    return date.getFullYear() + '.' + pad(date.getMonth() + 1) + '.' + pad(date.getDate())
+  }
+
+  function formatSummaryDisplay(value) {
+    if (!value) return '--'
+    const date = parseDate(value)
+    return date.getFullYear() + '年' + pad(date.getMonth() + 1) + '月' + pad(date.getDate()) + '日'
+  }
+
+  function confirm() {
+    const startDate = tempStartDate.value || today
+    const endDate = tempEndDate.value || startDate
+    emit('confirm', {
+      startDate: compareDate(startDate, endDate) <= 0 ? startDate : endDate,
+      endDate: compareDate(startDate, endDate) <= 0 ? endDate : startDate
+    })
+    close()
+  }
+
+  defineExpose({ open })
+</script>
+
+<style lang="scss">
+  .dr__all {
+    height: 88rpx;
+    margin-bottom: 16rpx;
+    border: 1rpx solid #1d6df2;
+    border-radius: 16rpx;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dr__all-text {
+    font-size: 28rpx;
+    color: #1d6df2;
+  }
+  .dr {
+    flex: 1;
+  }
+
+  .dr__trigger {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    height: 72rpx;
+    padding: 0 24rpx;
+    border-radius: 999rpx;
+    /* 原来 #f2f4f7 与页面底色 #f5f6fa 几乎同色，胶囊边界看不出来；
+       换成品牌浅蓝 #eaf1fe —— 与卡片图标块、状态徽章同一个色号，不新增颜色 */
+    background-color: #eaf1fe;
+  }
+
+  .dr__trigger-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .dr__trigger-arrow {
+    margin-left: 8rpx;
+    font-size: 20rpx;
+    color: #1d6df2;
+  }
+
+  /* 全屏筛选：整屏白底，不再是底部半屏弹层。
+     用 fixed 覆盖整屏而不是新建路由页，这样选中区间后直接回填给父页面，
+     不用在页面间传参，返回时表格也不会重建。 */
+  .dr__mask {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9980;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 面板撑满整屏：头部与底部固定，中间日历自己滚 */
+  .dr__panel {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    padding-left: 24rpx;
+    padding-right: 24rpx;
+    padding-bottom: 24rpx;
+    padding-top: 24rpx;
+  }
+
+  .dr__header {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 20rpx;
+    border-bottom: 1rpx solid #eef0f5;
+  }
+
+  .dr__header-title {
+    font-size: 32rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .dr__close {
+    width: 60rpx;
+    height: 60rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dr__close-text {
+    font-size: 38rpx;
+    color: #9aa3b1;
+  }
+
+  .dr__week-row {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+    padding: 16rpx 0 8rpx;
+  }
+
+  .dr__week-cell {
+    width: 96rpx;
+    text-align: center;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .dr__week-cell--weekend {
+    color: #d93b33;
+  }
+
+  /* 占满头部与底部之间的剩余高度。
+     scroll-view 必须有确定高度才能滚，所以 flex: 1 之外再显式给 height: 0 */
+  .dr__calendar {
+    flex: 1;
+    height: 0;
+    background-color: #ffffff;
+  }
+
+  .dr__month {
+    padding-bottom: 16rpx;
+  }
+
+  .dr__month-title {
+    padding: 16rpx 0 8rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .dr__grid {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .dr__day {
+    width: 96rpx;
+    height: 96rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dr__day--empty {
+    background-color: transparent;
+  }
+
+  .dr__day--range {
+    background-color: #eaf1fe;
+  }
+
+  .dr__day--start {
+    background-color: #1d6df2;
+    border-top-left-radius: 16rpx;
+    border-bottom-left-radius: 16rpx;
+  }
+
+  .dr__day--end {
+    background-color: #1d6df2;
+    border-top-right-radius: 16rpx;
+    border-bottom-right-radius: 16rpx;
+  }
+
+  .dr__day-main {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .dr__day-sub {
+    font-size: 20rpx;
+    color: #9aa3b1;
+    line-height: 22rpx;
+  }
+
+  .dr__day-text--on {
+    color: #ffffff;
+  }
+
+  .dr__footer {
+    flex-shrink: 0;
+    padding-top: 20rpx;
+    border-top: 1rpx solid #eef0f5;
+  }
+
+  .dr__summary {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8rpx 0 20rpx;
+  }
+
+  .dr__summary-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .dr__summary-label {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .dr__summary-date {
+    margin-top: 4rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .dr__summary-days {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .dr__confirm {
+    height: 88rpx;
+    border-radius: 16rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dr__confirm-text {
+    font-size: 28rpx;
+    color: #ffffff;
+  }
+</style>

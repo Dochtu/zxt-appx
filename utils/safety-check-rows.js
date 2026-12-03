@@ -1,0 +1,294 @@
+/** 日检表「检查记录」自动填充 —— 取数 + 归一 + 合并（唯一真源） */
+
+import { fetchTaskPage, formatDateTime, pickValue } from '@/utils/task-list'
+import {
+  CHECK_RECORD_STATUS,
+  normalizeCheckRecordStatus,
+  normalizeHazardLevel
+} from '@/utils/safety-forms'
+
+/** 记录变更广播事件名：从「安全检查」发布页 / 任务详情返回后，表单据此重新取数 */
+export const CHECK_ROWS_REFRESH_EVENT = 'safety-check:refresh'
+
+/** 单次取数条数（一屏台账够用；不够时用户可下拉刷新逻辑见 reload） */
+export const CHECK_ROWS_PAGE_SIZE = 50
+
+/** 计入台账的任务状态。 */
+const FILLED_STATUS_KEYS = ['unprocessed', 'pending', 'completed', 'overdue']
+
+/** 任务状态 → 日检表状态码（同码同义） */
+const ISSUE_STATUS_TO_RECORD = {
+  '0': CHECK_RECORD_STATUS.UNPROCESSED,
+  '1': CHECK_RECORD_STATUS.REVIEWING,
+  '2': CHECK_RECORD_STATUS.COMPLETED,
+  '3': CHECK_RECORD_STATUS.OVERDUE
+}
+
+/** 该行是否由安全检查任务自动填充（手工补录的行没有 recordId） */
+export function isAutoRow(row) {
+  return !!(row && String(row.recordId || '').trim())
+}
+
+/** 'YYYY-MM-DD HH:mm:ss' / 时间戳 → { date, time }；取不到各返回 '' */
+export function splitDateTime(value) {
+  const text = formatDateTime(value)
+  if (!text) return { date: '', time: '' }
+  const parts = String(text).split(' ')
+  return { date: parts[0] || '', time: parts[1] ? parts[1].slice(0, 5) : '' }
+}
+
+/** 等级：任务给的是中文（"重大"）或码值（'major'），统一归一到 HAZARD_LEVELS 的 key */
+function toLevelKey(task) {
+  const raw = pickValue(task.issueLevelDesc, task.issueLevel, task.level)
+  if (!raw) return ''
+  return normalizeHazardLevel(raw) || String(raw)
+}
+
+/**
+ * 任务条目 → 日检表行。
+ * @param {Object} task fetchTaskPage 归一化后的任务条目
+ * @returns {Object} 表格行
+ */
+export function buildCheckRow(task) {
+  if (!task || typeof task !== 'object') return null
+  const issueId = pickValue(task.issueId, task.taskId)
+  if (!issueId) return null
+
+  const point = pickValue(
+    task.buildingCheckpointName,
+    task.pointName,
+    task.checkpointName,
+    task.bcName,
+    task.buildingName,
+    task.description
+  )
+  const checkedAt = splitDateTime(pickValue(task.discoverTime, task.createTime))
+  const status = ISSUE_STATUS_TO_RECORD[String(task.issueStatus)] || ''
+  // ★ 处理时间只在办理之后才有意义：
+  //   未处理的行若取 update_time，值恰好等于创建时刻，会给读者"已经处理过"的错觉；
+  //   状态认不出（''）时同样留空 —— 宁可不显示，也不编一个时间出来。
+  const handled = status === CHECK_RECORD_STATUS.REVIEWING || status === CHECK_RECORD_STATUS.COMPLETED
+  const handledAt = handled
+    ? splitDateTime(pickValue(task.verifyTime, task.handleTime, task.finishTime, task.updateTime))
+    : { date: '', time: '' }
+
+  return {
+    // recordId 是**来源任务主键**：既用于合并去重，也是「查看任务」的跳转凭据。
+    // 手工补录的行没有它，因此可以据此区分"系统记的"与"人补的"。
+    recordId: String(issueId),
+    point: String(point || ''),
+    checkDate: checkedAt.date,
+    checkTime: checkedAt.time,
+    // 检查内容 / 问题描述取用户发布时填的 issueDesc（normalizeTask 已把它
+    // 落到 description / issueDesc 两个键上，两个都兜住，避免归一化口径变化时丢内容）。
+    problem: String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || ''),
+    level: toLevelKey(task),
+    // ★ 未处理的检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
+    //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理留空。
+    handle: status === CHECK_RECORD_STATUS.UNPROCESSED
+      ? ''
+      : String(pickValue(task.issueSol, task.handleNote, task.rectify, '') || ''),
+    // 负责人：优先任务上的责任人姓名；后端 B4 已补 charge_person_name，
+    // 老接口 / 未部署时依次回落到 responsibleUserName / assigneeUserName。
+    handler: String(
+      pickValue(task.chargePersonName, task.responsibleUserName, task.assigneeUserName, '') || ''
+    ),
+    handleTime: handledAt.date ? `${handledAt.date} ${handledAt.time}`.trim() : '',
+    status
+  }
+}
+
+/**
+ * 拉取当日的安全检查任务并翻译成表格行（每一次检查都入表）。
+ * @param {Object} [options] { pageSize, range: { beginTime, endTime } }
+ * @returns {Promise<{ rows: Array<Object>, error: boolean }>}
+ */
+export async function fetchCheckRows(options = {}) {
+  const pageSize = Number(options.pageSize) > 0 ? Number(options.pageSize) : CHECK_ROWS_PAGE_SIZE
+  const range = options.range && typeof options.range === 'object' ? options.range : {}
+  const params = {}
+  if (range.beginTime) params.beginTime = range.beginTime
+  if (range.endTime) params.endTime = range.endTime
+
+  const results = await Promise.all(
+    FILLED_STATUS_KEYS.map(status =>
+      fetchTaskPage({ relation: 'creator', status, params, pageNum: 1, pageSize })
+        .then(res => ({ ok: true, list: res.list || [] }))
+        .catch(error => {
+          console.warn(`[safety-check-rows] 取「${status}」任务失败:`, error)
+          return { ok: false, list: [] }
+        })
+    )
+  )
+
+  const error = results.some(item => !item.ok)
+  const seen = new Set()
+  const rows = []
+
+  results.forEach(item => {
+    item.list.forEach(task => {
+      const row = buildCheckRow(task)
+      if (!row) return
+      if (seen.has(row.recordId)) return
+      seen.add(row.recordId)
+      rows.push(row)
+    })
+  })
+
+  return { rows: sortRows(rows), error }
+}
+
+/** 按检查时间倒序（最新一次检查在最上面）；时间缺失的行排在最后，不参与比较 */
+export function sortRows(rows) {
+  const list = Array.isArray(rows) ? rows.slice() : []
+  return list.sort((a, b) => {
+    const left = `${a.checkDate || ''} ${a.checkTime || ''}`.trim()
+    const right = `${b.checkDate || ''} ${b.checkTime || ''}`.trim()
+    if (!left && !right) return 0
+    if (!left) return 1
+    if (!right) return -1
+    return left < right ? 1 : (left > right ? -1 : 0)
+  })
+}
+
+/**
+ * 把自动行合并进现有行集合（**幂等**）。
+ * @param {Array} existing 当前 model.items
+ * @param {Array} incoming 本次取到的自动行
+ * @param {Object} [options] { preserveMissing } true = 本次取数**部分失败**，
+ * @returns {{ rows: Array, added: number, changed: boolean }}
+ */
+export function mergeCheckRows(existing, incoming, options = {}) {
+  const current = Array.isArray(existing) ? existing : []
+  const fetched = sortRows(Array.isArray(incoming) ? incoming : [])
+  const manual = current.filter(row => !isAutoRow(row))
+
+  const before = current.filter(isAutoRow)
+  let auto = fetched
+  if (options.preserveMissing) {
+    const seen = new Set(fetched.map(row => String(row.recordId || '')))
+    const missing = before.filter(row => !seen.has(String(row.recordId || '')))
+    if (missing.length) auto = sortRows(fetched.concat(missing))
+  }
+
+  const changed = !sameRows(before, auto)
+  const rows = auto.concat(manual)
+  return { rows, added: Math.max(0, auto.length - before.length), changed }
+}
+
+/**
+ * ── 为什么是"更新已有行"而不只是"追加"（同日二次调整）──
+ * @param {Array} existing 当前 model.items
+ * @param {Array} incoming 本次取到的候选行（**当天全部任务**：未处理 / 待审核 / 已完成 / 已超时）
+ * @returns {{ rows: Array, added: number, updated: number, addedRows: Array, updatedRows: Array }}
+ */
+export function upsertCheckRows(existing, incoming) {
+  const current = Array.isArray(existing) ? existing : []
+  const manual = current.filter(row => !isAutoRow(row))
+
+  const pool = new Map()
+  ;(Array.isArray(incoming) ? incoming : []).forEach(row => {
+    const key = String(row && row.recordId ? row.recordId : '').trim()
+    if (key) pool.set(key, row)
+  })
+
+  const addedRows = []
+  const updatedRows = []
+  const auto = []
+
+  current.filter(isAutoRow).forEach(row => {
+    const key = String(row && row.recordId ? row.recordId : '').trim()
+    const next = pool.get(key)
+    if (!next) {
+      auto.push(row)
+      return
+    }
+    pool.delete(key)
+    if (sameRow(row, next)) {
+      auto.push(row)
+      return
+    }
+    auto.push(next)
+    updatedRows.push(next)
+  })
+
+  // 池子里剩下的 = 表里没有的任务 → 追加
+  pool.forEach(row => {
+    auto.push(row)
+    addedRows.push(row)
+  })
+
+  if (!addedRows.length && !updatedRows.length) {
+    return { rows: current, added: 0, updated: 0, addedRows, updatedRows }
+  }
+
+  return {
+    rows: sortRows(auto).concat(manual),
+    added: addedRows.length,
+    updated: updatedRows.length,
+    addedRows,
+    updatedRows
+  }
+}
+
+/** 两批自动行是否等价（逐字段比对，避免无意义的重新赋值）。 */
+const ROW_COMPARE_KEYS = [
+  'recordId',
+  'point',
+  'checkDate',
+  'checkTime',
+  'problem',
+  'level',
+  'handle',
+  'handler',
+  'handleTime',
+  'status'
+]
+
+const cellValue = row => row || {}
+
+/** 单行是否等价（upsertCheckRows 用它判断"这一行需不需要同步"） */
+function sameRow(left, right) {
+  const a = cellValue(left)
+  const b = cellValue(right)
+  return ROW_COMPARE_KEYS.every(
+    key => String(a[key] === undefined || a[key] === null ? '' : a[key]) ===
+      String(b[key] === undefined || b[key] === null ? '' : b[key])
+  )
+}
+
+function sameRows(left, right) {
+  if (left.length !== right.length) return false
+  return left.every((row, index) => sameRow(row, right[index]))
+}
+
+/** 广播"检查记录可能变了"（发布页 / 任务详情返回后调用，见两个安全员页面 onShow） */
+export function notifyCheckRowsRefresh() {
+  try {
+    uni.$emit(CHECK_ROWS_REFRESH_EVENT)
+  } catch (error) {
+    console.warn('[safety-check-rows] 广播刷新事件失败:', error)
+  }
+}
+
+/** 状态 → 徽章样式键（'0' unprocessed / '1' reviewing / '2' completed / '3' overdue） */
+export function checkStatusTone(value) {
+  const status = normalizeCheckRecordStatus(value)
+  if (status === CHECK_RECORD_STATUS.COMPLETED) return 'completed'
+  if (status === CHECK_RECORD_STATUS.REVIEWING) return 'reviewing'
+  if (status === CHECK_RECORD_STATUS.OVERDUE) return 'overdue'
+  if (status === CHECK_RECORD_STATUS.UNPROCESSED) return 'unprocessed'
+  return 'none'
+}
+
+const pad2 = value => String(value).padStart(2, '0')
+
+/** 今天（YYYY-MM-DD）—— 手工补录行的默认检查日期 */
+export function todayDate(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+}
+
+/** 现在（HH:mm）—— 手工补录行的默认检查时间 */
+export function nowTime(date = new Date()) {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+}

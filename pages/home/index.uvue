@@ -1,0 +1,128 @@
+<template>
+  <!--
+    首页 · 迁移自 pages/home/index.vue（97 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；`this.$refs.homeDashboard` → 模板 ref
+    2. `$nextTick` → setTimeout(0)（uvue 不保证 nextTick 回调时机，延后一帧更稳）
+    3. `min-height: 100vh` → flex:1（页面本身就是滚动容器）
+
+    保留的核心逻辑：tabBar 页每次 onShow 都会触发，一次 refresh = 5~6 个接口，
+    所以用 3s 窗口节流；且窗口内的触发**尾部补一次**（旧实现直接 return，
+    用户「提交完立刻返回」落在窗口内时数字不更新，看起来像提交没生效）。
+  -->
+  <view class="home">
+    <!-- inset-status-bar：本页 navigationStyle 是 custom，页面从 y=0 开始画，必须自己让出状态栏 -->
+    <app-header :inset-status-bar="true" :refreshing="pullRefreshing" :compact="true" />
+    <app-home-dashboard ref="dashboardRef" />
+  </view>
+</template>
+
+<script setup>
+  import { ref } from 'vue'
+  import { markLaunchTiming } from '@/utils/splash-session'
+  import { completeSplashLanding } from '@/utils/app-bootstrap'
+
+  /** onShow 刷新的最小间隔（ms） */
+  const SHOW_REFRESH_MIN_INTERVAL = 3000
+
+  const dashboardRef = ref(null)
+
+  /** 上一次 onShow 刷新的时间戳（0 = 还没刷过） */
+  let lastShowRefreshAt = 0
+  /** 节流窗口内被压下的那次刷新 */
+  let pendingRefreshTimer = null
+
+  /**
+   * 下拉刷新进行中 —— 传给 app-header 显示进度线。
+   * 头部吸顶后，原生下拉刷新的转圈控件被压在头部后面，只剩内容位移，
+   * 不补这条线用户会以为"下拉没反应"。
+   */
+  const pullRefreshing = ref(false)
+
+  function callRefresh() {
+    const dashboard = dashboardRef.value
+    if (dashboard && typeof dashboard.refresh === 'function') {
+      dashboard.refresh()
+    }
+  }
+
+  // 启动页已改为独立首屏（pages/splash/index），本页不再挂任何 splash 浮层。
+  // 本页被创建的时刻就是「启动页播完之后」，首屏数据由 dashboard 自带的
+  // refresh() + 加载态负责，不需要再拿遮罩挡空数据。
+
+  function clearPendingRefresh() {
+    if (pendingRefreshTimer) {
+      clearTimeout(pendingRefreshTimer)
+      pendingRefreshTimer = null
+    }
+  }
+
+  /**
+   * 节流刷新（尾部补一次）。
+   * 窗口内的触发会在窗口结束时补执行，多次触发合并成一次。
+   */
+  function scheduleRefresh() {
+    const now = Date.now()
+    const elapsed = now - lastShowRefreshAt
+    if (elapsed >= SHOW_REFRESH_MIN_INTERVAL) {
+      clearPendingRefresh()
+      lastShowRefreshAt = now
+      callRefresh()
+      return
+    }
+    if (pendingRefreshTimer) return
+    pendingRefreshTimer = setTimeout(() => {
+      pendingRefreshTimer = null
+      lastShowRefreshAt = Date.now()
+      callRefresh()
+    }, SHOW_REFRESH_MIN_INTERVAL - elapsed)
+  }
+
+  onShow(() => {
+    // 延后一帧：首次 onShow 可能早于子组件 mounted，此时 ref 还是 null
+    setTimeout(() => {
+      scheduleRefresh()
+    }, 0)
+  })
+
+  onReady(() => {
+    markLaunchTiming('home-ready')
+    completeSplashLanding()
+  })
+
+  onHide(() => {
+    clearPendingRefresh()
+  })
+
+  onUnload(() => {
+    clearPendingRefresh()
+  })
+
+  onPullDownRefresh(() => {
+    const dashboard = dashboardRef.value
+    pullRefreshing.value = true
+    const task = dashboard && typeof dashboard.refresh === 'function'
+      ? dashboard.refresh()
+      : Promise.resolve()
+    Promise.resolve(task)
+      .catch(error => {
+        console.error('[HomePage] 下拉刷新失败:', error)
+      })
+      .finally(() => {
+        pullRefreshing.value = false
+        uni.stopPullDownRefresh()
+      })
+  })
+</script>
+
+<style lang="scss">
+  .home {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+  }
+</style>

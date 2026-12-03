@@ -1,0 +1,482 @@
+<template>
+  <!--
+    待我确认 · 迁移自 pages/safety/todo/index.vue（522 行）
+
+    迁移点：
+    1. 选项式 → <script setup>；`this._loadSeq` 等实例私有字段 → 局部变量
+    2. uni-icons（checkbox-filled / info / right）→ 文本符号
+    3. scoped + 外置样式 → 内联平铺
+    4. `<text>` 全部显式包裹（原 `{{ }}` 有多处裸写在 view 里）
+
+    业务逻辑**逐条保留**，尤其是三处带 ★ 注释的：
+    - 取数失败 ≠ 空列表：失败显示「点击重试」，绝不显示「暂无待确认」
+    - keepConfirmable 过滤器：三张表已「提交即确认」，下发的行会被全部剔除；
+      保留它是防御历史在途记录与将来恢复确认链的情况
+    - 分页判断用**原始** rows：改用过滤后行数时，「本页恰好全是月表」会误判为到底
+  -->
+  <view class="td">
+    <view class="td__bar">
+      <text class="td__bar-text">{{ headSub }}</text>
+    </view>
+
+    <view v-if="loading && list.length === 0" class="td__state">
+      <text class="td__state-text">加载中...</text>
+    </view>
+
+    <!-- 失败隔离：取数失败显示「点击重试」，绝不显示「暂无待确认」 -->
+    <view v-else-if="loadError" class="td__state" @click="reload">
+      <text class="td__state-text td__state-text--error">加载失败，点击重试</text>
+    </view>
+
+    <view v-else-if="list.length === 0" class="td__state">
+      <text class="td__state-title">暂无待确认事项</text>
+      <text class="td__state-desc">{{ emptyDesc }}</text>
+    </view>
+
+    <view v-else>
+      <view class="td__list">
+        <view v-for="item in list" :key="item.formId" class="td__item" @click="openDetail(item)">
+          <view class="td__item-head">
+            <text class="td__item-title">{{ titleOf(item) }}</text>
+            <text class="td__item-status" :class="'td__item-status--' + statusMeta(item).tone">{{ statusMeta(item).name }}</text>
+          </view>
+
+          <view class="td__item-meta">
+            <text class="td__item-meta-main">{{ submitLine(item) }}</text>
+            <text class="td__item-meta-time">{{ formatDateTime(item.submitTime) }}</text>
+          </view>
+
+          <view class="td__row">
+            <text class="td__row-label">所属周期</text>
+            <text class="td__row-value">{{ formatPeriod(item.periodStart, item.periodEnd) }}</text>
+          </view>
+          <view class="td__row">
+            <text class="td__row-label">接收角色</text>
+            <text class="td__row-value">{{ item.targetRoleName || UNAVAILABLE }}</text>
+          </view>
+
+          <view v-if="isMisroutedRecord(item)" class="td__warn">
+            <text class="td__warn-text">接收角色异常（疑似跨级），进入后无法确认，请联系管理员核对数据</text>
+          </view>
+
+          <view v-if="item.summaryText" class="td__summary">
+            <text class="td__summary-text">{{ item.summaryText }}</text>
+          </view>
+
+          <view class="td__foot">
+            <text class="td__pending">{{ formatPendingHours(item.pendingHours) }}</text>
+            <view class="td__action">
+              <text class="td__action-text">去签字确认</text>
+              <text class="td__action-arrow">›</text>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <view v-if="list.length" class="td__more" @click="loadMore">
+        <text class="td__more-text" :class="canLoadMore ? 'td__more-text--on' : ''">{{ loadMoreText }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import { getInspectionTodo } from '@/api/inspectionForm'
+  import {
+    UNAVAILABLE,
+    formatDateTime,
+    formatPeriod,
+    formatPendingHours,
+    getFormKeyLabel,
+    getFormStatusMeta,
+    needsUpperConfirm
+  } from '@/utils/inspection-constant'
+  import { isMisroutedRecord } from '@/utils/inspection-access'
+
+  const PAGE_SIZE = 10
+
+  const list = ref([])
+  const total = ref(null)
+  const pageNum = ref(1)
+  const hasMore = ref(true)
+  const loading = ref(false)
+  const loadError = ref(false)
+  /** 请求序号：重载后，先前那次请求回来时会被丢弃 */
+  let loadSeq = 0
+  /** 已从列表里剔除的「无需确认」条数（用于把展示总数一并修正） */
+  let dropped = 0
+
+  const headSub = computed(() => {
+    if (loadError.value) return '取数失败，点击列表区域可重试'
+    if (loading.value && list.value.length === 0) return '正在加载...'
+    const count = total.value === null ? list.value.length : total.value
+    if (count > 0) return '待你确认 ' + count + ' 份'
+    return '暂无需确认的检查表'
+  })
+
+  /**
+   * ★ 周巡表也改为「提交即确认」后，三张表都不再产生待签字事项。
+   *   本页保留作历史在途记录的入口，这里必须说清「本来就没有」，
+   *   而不是让用户以为漏看了什么。
+   */
+  const emptyDesc = '日检表、周巡表、月调度表都已改为「提交即确认」，提交后无需上级签字，这里不会再有新的待确认事项。'
+
+  const canLoadMore = computed(() => hasMore.value && list.value.length > 0)
+
+  const loadMoreText = computed(() => {
+    if (loading.value) return '加载中...'
+    return hasMore.value ? '点击加载更多' : '没有更多了'
+  })
+
+  /** 状态元信息（优先用后端下发的 formStatusName 作为展示名） */
+  function statusMeta(item) {
+    const meta = getFormStatusMeta(item && item.formStatus)
+    const serverName = item && item.formStatusName
+    return serverName ? Object.assign({}, meta, { name: String(serverName) }) : meta
+  }
+
+  function titleOf(item) {
+    const title = item && item.formTitle
+    if (title) return String(title)
+    return getFormKeyLabel(item && item.formKey) || '检查表'
+  }
+
+  /** 「提交人 · 身份」一行 */
+  function submitLine(item) {
+    const name = (item && item.submitUserName) || ''
+    const role = (item && item.submitRoleName) || ''
+    if (name && role) return name + ' · ' + role
+    return name || role || UNAVAILABLE
+  }
+
+  /** 单页取数（信封 B：{ rows, total }） */
+  function fetchPage(page) {
+    return getInspectionTodo({ pageNum: page, pageSize: PAGE_SIZE }, { silent: true })
+  }
+
+  /** 是否还有下一页 */
+  function resolveHasMore(rows, totalValue, page) {
+    const rowCount = Array.isArray(rows) ? rows.length : 0
+    if (rowCount === 0) return false
+    if (typeof totalValue === 'number' && Number.isFinite(totalValue)) {
+      return page * PAGE_SIZE < totalValue
+    }
+    return rowCount >= PAGE_SIZE
+  }
+
+  /**
+   * 只保留「确实需要我确认」的行。
+   * 三张表都是「提交即确认」，本过滤器会把下发的行全部剔除；
+   * 保留它不是废码，而是防御历史在途记录或将来恢复确认链的表类型。
+   */
+  function keepConfirmable(rows) {
+    const rowsArr = Array.isArray(rows) ? rows : []
+    const kept = rowsArr.filter(item => needsUpperConfirm(item && item.formKey))
+    dropped += rowsArr.length - kept.length
+    return kept
+  }
+
+  /** 展示用总数 = 后端 total − 已剔除条数；total 未知时原样返回（null 有语义，不能变成 0） */
+  function totalAfterFilter(totalValue) {
+    if (typeof totalValue !== 'number' || !Number.isFinite(totalValue)) return totalValue
+    return Math.max(0, totalValue - dropped)
+  }
+
+  /** 追加去重。主键用 formId；缺失时退回下标，保证 key 稳定唯一 */
+  function appendUnique(existing, incoming) {
+    const seen = {}
+    const result = []
+    existing.concat(incoming).forEach((item, index) => {
+      const key = (item && item.formId) || ('row-' + index)
+      if (seen[key]) return
+      seen[key] = true
+      result.push(item)
+    })
+    return result
+  }
+
+  /** 整体重载第 1 页。永不 reject（失败只置 loadError），便于直接挂下拉刷新 */
+  function reload() {
+    // ★ 不能直接"复用/丢弃"在途请求：下拉刷新和 onShow 刷新撞上在途请求时会被静默吞掉，
+    //   用户看到下拉圈转完但列表没变（审计 P2-7）。
+    //   先推进序号作废旧请求、释放闸门，保证本轮一定发出。
+    if (loading.value) {
+      loadSeq += 1
+      loading.value = false
+    }
+
+    pageNum.value = 1
+    hasMore.value = true
+    loadError.value = false
+
+    const seq = ++loadSeq
+    loading.value = true
+
+    return fetchPage(1).then(res => {
+      if (seq !== loadSeq) return
+      const rows = res && res.rows
+      const totalValue = res && res.total
+      // 分页判断用原始 rows：改用过滤后行数时，「本页恰好全是月表」会误判为到底
+      hasMore.value = resolveHasMore(rows, totalValue, 1)
+      dropped = 0
+      list.value = keepConfirmable(rows)
+      total.value = totalAfterFilter(totalValue)
+    }).catch(error => {
+      if (seq !== loadSeq) return
+      console.error('[safety/todo] 待确认列表取数失败:', error)
+      // 失败 ≠ 空：清空但不显示「暂无」，改为错误态供重试
+      list.value = []
+      total.value = null
+      hasMore.value = false
+      loadError.value = true
+    }).then(() => {
+      if (seq === loadSeq) loading.value = false
+    })
+  }
+
+  function loadMore() {
+    if (loading.value || !hasMore.value) return
+    const seq = loadSeq
+    const next = pageNum.value + 1
+    loading.value = true
+
+    return fetchPage(next).then(res => {
+      if (seq !== loadSeq) return
+      const rows = res && res.rows
+      const totalValue = res && res.total
+      pageNum.value = next
+      hasMore.value = resolveHasMore(rows, totalValue, next)
+      list.value = appendUnique(list.value, keepConfirmable(rows))
+      total.value = totalAfterFilter(totalValue)
+    }).catch(error => {
+      if (seq !== loadSeq) return
+      console.error('[safety/todo] 加载更多失败:', error)
+      // 加载更多失败：保留已有列表与 hasMore，用户可再次点击重试
+    }).then(() => {
+      if (seq === loadSeq) loading.value = false
+    })
+  }
+
+  function openDetail(item) {
+    const formId = item && item.formId
+    if (!formId) {
+      uni.showToast({ title: '表单ID缺失，无法打开', icon: 'none' })
+      return
+    }
+    uni.navigateTo({ url: '/pages/safety/formDetail/index?formId=' + encodeURIComponent(formId) })
+  }
+
+  // 用 onShow 而不是 onLoad：从详情页返回，列表必须反映最新状态
+  onShow(() => {
+    reload()
+  })
+
+  onPullDownRefresh(() => {
+    reload().then(() => uni.stopPullDownRefresh())
+  })
+</script>
+
+<style lang="scss">
+  .td {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+  }
+
+  .td__bar {
+    padding: 16rpx 24rpx;
+    background-color: #ffffff;
+  }
+
+  .td__bar-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .td__state {
+    padding: 100rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .td__state-text {
+    font-size: 28rpx;
+    color: #9aa3b1;
+  }
+
+  .td__state-text--error {
+    color: #d93b33;
+  }
+
+  .td__state-title {
+    font-size: 28rpx;
+    color: #5f6b7d;
+  }
+
+  .td__state-desc {
+    margin-top: 16rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+    line-height: 38rpx;
+    text-align: center;
+  }
+
+  .td__list {
+    padding: 20rpx 24rpx 0;
+  }
+
+  .td__item {
+    margin-bottom: 24rpx;
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .td__item-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .td__item-title {
+    flex: 1;
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 500;
+    max-width: 420rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .td__item-status {
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #f0f3f7;
+    color: #5f6b7d;
+    font-size: 22rpx;
+  }
+
+  .td__item-status--warn {
+    background-color: #fdf0e8;
+    color: #f2762c;
+  }
+
+  .td__item-status--ok {
+    background-color: #eaf7ee;
+    color: #41c76d;
+  }
+
+  .td__item-meta {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .td__item-meta-main {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .td__item-meta-time {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .td__row {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .td__row-label {
+    width: 150rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .td__row-value {
+    flex: 1;
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .td__warn {
+    margin-top: 12rpx;
+    padding: 12rpx 16rpx;
+    border-radius: 16rpx;
+    background-color: #fdf6e8;
+  }
+
+  .td__warn-text {
+    font-size: 22rpx;
+    color: #a86a1f;
+    line-height: 32rpx;
+  }
+
+  .td__summary {
+    margin-top: 12rpx;
+  }
+
+  .td__summary-text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+  }
+
+  .td__foot {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .td__pending {
+    font-size: 22rpx;
+    color: #f2762c;
+  }
+
+  .td__action {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .td__action-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+  }
+
+  .td__action-arrow {
+    margin-left: 4rpx;
+    font-size: 28rpx;
+    color: #1d6df2;
+  }
+
+  .td__more {
+    padding: 24rpx 0 40rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .td__more-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .td__more-text--on {
+    color: #1d6df2;
+  }
+</style>

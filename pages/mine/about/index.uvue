@@ -1,0 +1,215 @@
+<template>
+  <!--
+    关于我们 · 迁移自 pages/mine/about/index.vue
+
+    迁移点：
+    1. iconfont 伪元素图标（icon-user / icon-service / icon-version）→ <app-icon>
+    2. uni-icons type="right" → <app-icon name="right">
+    3. `.menu-cell + .menu-cell`（相邻兄弟选择器，App 端不支持）→ 给首行加分割线类
+    4. `linear-gradient` 背景（ucss 的 background-image 不在支持清单）→ 纯色
+    5. `min-height: calc(100vh - var(--window-bottom))` → flex:1
+  -->
+  <view class="about">
+    <view class="about__header">
+      <image class="about__logo" src="/static/icons/192x192.png" mode="aspectFit"></image>
+      <text class="about__name">{{ appName }}</text>
+    </view>
+
+    <view class="about__content">
+      <view class="about__section">
+        <text class="about__section-title">协议与政策</text>
+      </view>
+
+      <view class="about__card">
+        <view class="about__cell about__cell--line" @click="handleOpenAgreement(AGREEMENT_TYPE.PRIVACY)">
+          <view class="about__cell-left">
+            <view class="about__icon-box">
+              <app-icon name="user" :size="34" color="#1d6df2" />
+            </view>
+            <text class="about__cell-title">用户隐私协议</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+
+        <view class="about__cell" @click="handleOpenAgreement(AGREEMENT_TYPE.SERVICE)">
+          <view class="about__cell-left">
+            <view class="about__icon-box">
+              <app-icon name="service" :size="34" color="#1d6df2" />
+            </view>
+            <text class="about__cell-title">服务政策</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+      </view>
+
+      <view class="about__section">
+        <text class="about__section-title">应用信息</text>
+      </view>
+
+      <view class="about__card">
+        <!-- 长按版本信息行 = 复制角标诊断日志（售后/厂商工单取证用，无可见 UI 改动） -->
+        <view class="about__cell" @longpress="handleCopyBadgeLog">
+          <view class="about__cell-left">
+            <view class="about__icon-box">
+              <app-icon name="version" :size="34" color="#1d6df2" />
+            </view>
+            <text class="about__cell-title">版本信息</text>
+          </view>
+          <text class="about__cell-value">v{{ version }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+  import { useConfigStore } from '@/store'
+  import { openAgreement, AGREEMENT_TYPE } from '@/utils/agreement'
+  import { copyBadgeReport } from '@/utils/badge-diag'
+
+  /** 应用名称与应用图标同源，与 manifest.json 的 name 保持一致 */
+  const appName = '智巡通'
+
+  const configStore = useConfigStore()
+  /**
+   * 版本号以运行时的安装包信息为唯一来源（manifest.json 的 versionName）。
+   * 旧实现读 config.appInfo.version，而 manifest 已升到 2.0.0、config 还停在 1.2.0，
+   * 关于页与系统设置显示的版本对不上（审计 P1-16）。
+   * 取不到时再回落配置值，绝不写死第三份。
+   */
+  const version = computed(() => {
+    try {
+      const baseInfo = typeof uni.getAppBaseInfo === 'function' ? uni.getAppBaseInfo() : null
+      const runtimeVersion = baseInfo && (baseInfo.appVersion || baseInfo.appVersionName)
+      if (runtimeVersion) return runtimeVersion
+    } catch (error) {
+      // 非 App 平台（H5/小程序）没有该 API，直接走兜底
+    }
+    const cfg = configStore.config
+    return (cfg && cfg.appInfo && cfg.appInfo.version) || '-'
+  })
+
+  /** 打开协议页：与登录页、首次引导弹框走同一入口方法，内容必然一致 */
+  function handleOpenAgreement(type) {
+    openAgreement(type)
+  }
+
+  /**
+   * 长按「版本信息」→ 复制角标诊断报告到剪贴板。
+   * 用途：向 OPPO 提交角标工单时，厂商要求提供设备与调用日志；
+   * 现场（用户设备、无 adb）也能一键取证，直接粘贴进工单正文。
+   * 非 Android 平台 copyBadgeReport 返回 false 并提示，不报错。
+   */
+  function handleCopyBadgeLog() {
+    const ok = copyBadgeReport()
+    uni.showToast({
+      title: ok ? '角标诊断日志已复制' : '日志复制失败，请连电脑抓取',
+      icon: 'none'
+    })
+  }
+</script>
+
+<style lang="scss">
+  .about {
+    flex-grow: 1;
+    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
+       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
+       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
+    flex-shrink: 0;
+    background-color: #f5f6fa;
+    padding-bottom: 60rpx;
+  }
+
+  .about__header {
+    margin: 24rpx 24rpx 0;
+    padding: 40rpx 24rpx 40rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 8rpx 24rpx rgba(34, 44, 70, 0.08);
+  }
+
+  /* 图标自带白底圆角，这里不再叠 border-radius（叠了会看到"框套框"的双层边） */
+  .about__logo {
+    width: 160rpx;
+    height: 160rpx;
+  }
+
+  .about__name {
+    margin-top: 24rpx;
+    color: #1f2533;
+    font-size: 38rpx;
+    font-weight: 500;
+    line-height: 50rpx;
+    letter-spacing: 2rpx;
+  }
+
+  .about__content {
+    padding: 0 24rpx;
+  }
+
+  .about__section-title {
+    margin: 32rpx 8rpx 16rpx;
+    color: #5f6b7d;
+    font-size: 24rpx;
+    line-height: 34rpx;
+  }
+
+  .about__section {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .about__card {
+    padding: 6rpx 26rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 8rpx 24rpx rgba(34, 44, 70, 0.08);
+  }
+
+  .about__cell {
+    min-height: 104rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* 原实现用 .menu-cell + .menu-cell 的相邻兄弟选择器画分隔线，App 端不支持；
+     改为给非末行显式加类 */
+  .about__cell--line {
+    border-bottom: 1rpx solid #f0f3f8;
+  }
+
+  .about__cell-left {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .about__icon-box {
+    width: 72rpx;
+    height: 72rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 24rpx;
+    background-color: #eaf1fe;
+  }
+
+  .about__cell-title {
+    margin-left: 22rpx;
+    color: #1f2533;
+    font-size: 28rpx;
+    line-height: 42rpx;
+  }
+
+  .about__cell-value {
+    color: #9aa3b1;
+    font-size: 28rpx;
+  }
+</style>

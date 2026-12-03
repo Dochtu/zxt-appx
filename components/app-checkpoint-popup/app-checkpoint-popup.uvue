@@ -1,0 +1,1029 @@
+<template>
+  <!--
+    检查点详情弹窗 · 迁移自 pages/checkpoint/checkpoint.vue（739 行：模板 124 + 脚本 454 + 样式 161）
+    它放在 pages/ 下但实际是被 publishtask 当弹窗组件用的，所以按组件迁到 components/。
+
+    迁移点：
+    1. 选项式 → <script setup>；props / emits 改 defineProps / defineEmits；watch 带 immediate 迁为 watch(..., { immediate: true })
+    2. DangerPopup → app-danger-modal；AppDialog ref → <app-dialog />（共享状态，不需要宿主 ref）
+    3. `:style="{ borderColor, backgroundColor }"` 对象绑定 → 字符串。
+       ★ `border-color` 四值简写在 ucss 里支持情况不明，所以拆成四个 border-*-color 分别给，
+         样式表里保留 `border-top: 12rpx solid <默认色>` 这类简写（宽度/线型不变，只有颜色会随等级变）
+    4. `gap`（3 处）→ 子元素 margin；`overflow-y: auto` 的候选框改为不设 max-height，
+       让候选行直接进外层 scroll-view 滚动 —— App 端嵌套滚动不可靠，且单滚动区在手机上更好用
+    5. 后代 / 标签选择器（`.cp-back text` 等 5 处）→ 平铺成独立类名；`hover-class` 因此去掉
+       （它只能作用在容器上，原来靠 `.cp-back-hover text` 改内层文字，平铺后无处安放）
+    6. `border-bottom: none !important` → 直接删（本文件没有需要抵消的全局边框）
+    7. **对象展开 `{ ...obj }` 全部改掉**：本工程 .uvue 里从未用过展开（UTS 是类型化的，
+       动态键对象的展开/索引容易在编译期报类型错）。改用 shallowCopy() 与显式取值函数，
+       顺带把 `LEVEL_TEXT[level]`、`LEVEL_COLORS[level]` 这种数字键索引改成 if 链。
+    8. **async/await 保留**：早期迁移标注写"必须改 Promise 链"，实测过度保守 ——
+       bootstrap / app-home-dashboard / ledger / login 的真实代码都在用 await。
+       本文件 6 个方法都是 await + try/finally，手改成链式只会引入错误。
+
+    行为保持不变的关键点（都是踩过坑的判定）：
+    - 候选区状态分支顺序：加载中 > 加载失败 > 候选 > 无匹配 > 无数据。失败态排在候选之前，
+      保证"刷新失败"永远不会被旧数据掩盖；「检索中」改为独立轻量提示，不占用候选分支
+    - 用户真实改文本 → 上一次落定的检查点作废；否则会出现「输入框显示 A、提交的却是 B」
+    - 详情失败时可重试；最近点位只提供选择入口，提交前校验实时详情。
+    - 裸 id 反查部门码（在 utils/app-scan.js 里）
+
+    检查点名称口径（2026-11 定稿）：名称 = 单位名称 · 所属楼宇 · 房间号，
+    由 utils/checkpoint-normalizer 的 formatCheckpointAddress 统一产出，
+    点选回填与详情顶部两处复用它。
+
+    ★ 但**候选行不按这一整串渲染**：三段挤一行时单位名一长，房间号就被省略号吃掉，
+      而现场找人第一眼看的就是房间号。候选行改为两行式 ——
+      主行「房间号 + 楼宇」（房间号 flex-shrink:0 永不截断），副行「单位 · 名称 · 用途」。
+      详见 optionRoomText / optionSubText。
+
+    检索覆盖：逐段（单位/楼宇/楼层/房间号/位置）+ 整串兜底（顺序连写、首尾跳段连写），
+    输入单位、楼宇、房间号任意一条或连写都能命中；空格分隔多个词时按 AND 组合检索
+    （见 utils/checkpoint-matcher.js#splitKeywords）。
+  -->
+  <view class="cp-page">
+    <view class="cp-content" :style="contentStyle">
+      <view class="cp-header">
+        <!-- 左侧占位：与右侧返回键等宽，保证标题在卡片内真正居中 -->
+        <view class="cp-header-side"></view>
+        <text class="cp-header-title">检查点详情</text>
+        <!-- 返回键：只关闭详情卡片，回到下面的「安全检查」界面（不退出页面） -->
+        <view class="cp-back" @click="handleBack">
+          <text class="cp-back-text">返回</text>
+        </view>
+      </view>
+
+      <!-- 点卡片空白处收起候选区：弥补「失焦不再无条件关闭」后缺少的收起入口。
+           候选区自身用 @click.stop 拦住冒泡，避免点选项时又被这里收掉。 -->
+      <scroll-view class="cp-body" direction="vertical" @click="onBodyTap">
+        <!-- 检查点名称（扫码进入）：检查点由二维码唯一确定 → 只读自动填充，
+             不提供任何手动选择入口，避免用户误以为还要自己再挑一个 -->
+        <view v-if="scanMode" class="cp-info-item">
+          <text class="cp-label">检查点名称：</text>
+          <view class="cp-value-wrap">
+            <text class="cp-value">{{ detailTitle }}</text>
+            <text class="cp-scan-badge">扫码自动填充</text>
+          </view>
+        </view>
+
+        <!-- 检查点名称（手动进入）：输入即本地模糊匹配，必须点选才落定（不做自动填充） -->
+        <view v-else class="cp-info-item cp-info-item-picker">
+          <text class="cp-label">检查点名称：</text>
+          <view class="cp-checkpoint-picker-wrap" @click.stop>
+            <input
+              class="cp-checkpoint-input"
+              v-model="checkpointSearchText"
+              placeholder="搜索单位 / 楼宇 / 房间号 / 检查点名称"
+              @focus="onCheckpointSearchFocus"
+              @blur="onCheckpointSearchBlur"
+            />
+
+            <view v-if="checkpointDropdownVisible && showingRecent" class="cp-checkpoint-hint">
+              <text class="cp-checkpoint-hint-text">{{ displayedOptions.length ? '最近使用' : '输入楼宇、房间号或名称搜索' }}</text>
+              <text class="cp-checkpoint-retry" @touchstart="onListTouchStart" @click.stop="browseAll">浏览全部检查点</text>
+            </view>
+
+            <!-- 候选下拉：服务端命中优先、本地命中补充（需求文档 §5.1），点选即落定 -->
+            <view
+              v-if="checkpointDropdownVisible && displayedOptions.length"
+              class="cp-checkpoint-dropdown"
+              @touchstart="onListTouchStart"
+            >
+              <view
+                v-for="(item, index) in displayedOptions"
+                :key="checkpointOptionKey(item, index)"
+                class="cp-checkpoint-option"
+                :class="String(item.checkpointId) === String(selectedCheckpointId) ? 'cp-checkpoint-option--active' : ''"
+                @click="selectCheckpointOption(index)"
+              >
+                <!-- 行内两段式：房间号领读（永不截断），楼宇紧随其后可省略；
+                     单位/用途放到副行。三段塞一行时单位名一长就把房间号挤出屏幕，
+                     而现场找人最先看的就是房间号，不能让它被省略号吃掉。 -->
+                <view class="cp-checkpoint-option-head">
+                  <text class="cp-checkpoint-option-room">{{ optionRoomText(item) }}</text>
+                  <text
+                    v-if="optionBuildingText(item)"
+                    class="cp-checkpoint-option-building"
+                  >{{ optionBuildingText(item) }}</text>
+                </view>
+                <!-- 副行：单位 · 房间名 · 用途（去重后拼接，可能为空） -->
+                <text v-if="optionSubText(item)" class="cp-checkpoint-option-location">{{ optionSubText(item) }}</text>
+              </view>
+            </view>
+
+            <view v-if="checkpointDropdownVisible && !showingRecent" class="cp-checkpoint-hint" @touchstart="onListTouchStart">
+              <text v-if="loadingOptions" class="cp-checkpoint-hint-text">正在加载检查点…</text>
+              <text v-else-if="loadError" class="cp-checkpoint-retry" @click.stop="loadNextPage">{{ loadError }} · 点击重试</text>
+              <text v-else-if="hasMore" class="cp-checkpoint-retry" @click.stop="loadNextPage">加载更多检查点</text>
+              <text v-else-if="!displayedOptions.length" class="cp-checkpoint-hint-text">{{ searchKeywordText ? '未找到匹配的检查点，请换个关键词' : '本部门暂无可选检查点' }}</text>
+            </view>
+          </view>
+        </view>
+
+        <!-- 其余检查点信息（只读展示）：后台/二维码给了什么就完整展示什么 -->
+        <view v-for="field in readonlyFields" :key="field.key" class="cp-info-item">
+          <text class="cp-label">{{ field.label }}</text>
+          <text class="cp-value">{{ field.value || '-' }}</text>
+        </view>
+      </scroll-view>
+
+      <text v-if="detailLoading" class="cp-checkpoint-hint-text">正在读取检查点详情…</text>
+      <view class="cp-footer">
+        <view class="cp-btn cp-btn-view" @click="openDangerSourceList">
+          <text class="cp-btn-text cp-btn-text--view">查看危险源</text>
+        </view>
+        <view class="cp-btn cp-btn-confirm" @click="confirm">
+          <text class="cp-btn-text">{{ detailLoadFailed ? '处理详情加载失败' : '确定' }}</text>
+        </view>
+      </view>
+    </view>
+
+    <app-danger-modal
+      v-if="showDangerModal"
+      :list-data="dangerList"
+      @close="onDangerClose"
+    />
+
+    <!-- 统一弹窗宿主：本组件内的「请先选择检查点」「详情未加载完整」走它 -->
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch, onUnmounted } from 'vue'
+  import {
+    scanPointQr,
+    getCheckpointDangerSourceList,
+    isCheckpointAccessError
+  } from '@/api/checkpoint'
+  import { loadPickerPage, recentCheckpoints, rememberCheckpoint, forgetCheckpoint } from '@/utils/checkpoint-pool'
+  import { getSessionVersion } from '@/utils/auth'
+  import {
+    normalizeCheckpoint,
+    formatCheckpointAddress,
+    getCheckpointUnitName
+  } from '@/utils/checkpoint-normalizer'
+  import { alertDialog, confirmDialog } from '@/utils/app-dialog'
+
+  const REMOTE_SEARCH_DEBOUNCE = 300
+
+  /**
+   * 失焦后「不算离开」的宽限期（毫秒）。
+   * 用户滑动候选列表时 input 会先失焦，若此时直接收起，等于一滑就退出搜索。
+   * 只要这段时间内在列表上触摸过，就认为用户仍在浏览。
+   */
+  const LIST_TOUCH_GRACE = 700
+
+  const FIELDS = [
+    { key: 'checkpointName', label: '检查点名称：', suffix: '' },
+    { key: 'unitName', label: '单位名称：', suffix: '' },
+    { key: 'buildingName', label: '所属楼宇：', suffix: '' },
+    { key: 'buildingFloor', label: '楼层：', suffix: '层' },
+    { key: 'roomNum', label: '房间号：', suffix: '' },
+    { key: 'pointPurposeDisplay', label: '房间用途：', suffix: '' },
+    { key: 'deptName', label: '所属部门：', suffix: '' },
+    { key: 'pointLevelText', label: '检查点等级：', suffix: '' },
+    { key: 'responsibleUserName', label: '责任人：', suffix: '' },
+    { key: 'responsibleLevel2UserName', label: '二级责任人：', suffix: '' },
+    { key: 'secretaryUserName', label: '学院领导：', suffix: '' },
+    { key: 'maintainer', label: '维保人：', suffix: '' },
+    { key: 'checkpointLocation', label: '检查点位置：', suffix: '' },
+    { key: 'checkInspection', label: '检查要点：', suffix: '' },
+    { key: 'remark', label: '备注：', suffix: '' }
+  ]
+
+  /**
+   * 核心字段：即便后台为空也要显示（渲染成「-」）。
+   * unitName 列入核心：它是检查点名称的首段，缺失必须让用户看得见（属于数据问题，不该静默隐藏）。
+   */
+  const CORE_FIELD_KEYS = ['unitName', 'buildingName', 'deptName', 'pointPurposeDisplay', 'responsibleUserName']
+
+  const props = defineProps({
+    checkpointId: { type: String, default: '' },
+    borderColorValue: { type: String, default: '#ccc' },
+    /** 扫码进入时由父级带下来的**完整**检查点数据（scanPointQr 原样结果，已归一化）。 */
+    prefill: { type: Object, default: null },
+    /** 是否由扫码进入：true → 检查点已由二维码唯一确定，不展示手动选择入口 */
+    fromScan: { type: Boolean, default: false }
+  })
+
+  const emit = defineEmits(['save', 'confirm', 'close'])
+
+  const detail = ref({})
+  const scanMode = ref(false)
+  const displayedOptions = ref([])
+  const checkpointDropdownVisible = ref(false)
+  const dangerList = ref([])
+  const showDangerModal = ref(false)
+  const checkpointSearchText = ref('')
+  const selectedCheckpointId = ref('')
+  const loadingOptions = ref(false)
+  const hasMore = ref(false)
+  const showingRecent = ref(true)
+  const loadError = ref('')
+  const detailLoadFailed = ref(false)
+  const detailLoading = ref(false)
+  const sessionVersion = getSessionVersion()
+  let pageNum = 0
+  let legacyMatches = null
+  let searchSeq = 0
+  let detailSeq = 0
+  let allowListFallback = false
+  let checkpointBlurTimer = null
+  let lastListTouchAt = 0
+  let initialFill = false
+  let remoteTimer = null
+
+  /** 订单级颜色：1 红 / 2 橙 / 3 蓝 / 4 绿（与后台检查点等级同源） */
+  function levelColorOf(level) {
+    const key = String(level === undefined || level === null ? '' : level)
+    if (key === '1') return '#ef4444'
+    if (key === '2') return '#fb923c'
+    if (key === '3') return '#3b82f6'
+    if (key === '4') return '#22c55e'
+    return ''
+  }
+
+  function levelTextOf(level) {
+    const key = String(level === undefined || level === null ? '' : level)
+    if (key === '1') return '一级'
+    if (key === '2') return '二级'
+    if (key === '3') return '三级'
+    if (key === '4') return '四级'
+    return ''
+  }
+
+  /** 浅拷贝（替代 `{ ...obj }`，见文件头第 7 条） */
+  function shallowCopy(src) {
+    const out = {}
+    if (src && typeof src === 'object') {
+      Object.keys(src).forEach(k => {
+        out[k] = src[k]
+      })
+    }
+    return out
+  }
+
+  function hasValue(value) {
+    return value !== '' && value !== undefined && value !== null
+  }
+
+  /** 安全取文本：null / undefined 一律当空串，避免 String(undefined) 变成 "undefined" 显示出来 */
+  function textOf(value) {
+    return hasValue(value) ? String(value).trim() : ''
+  }
+
+  /** 检查点等级的展示文案（原来靠 `{...detail, pointLevelText}` 展开出来，现在单独算） */
+  const levelText = computed(() => {
+    const level = detail.value.pointLevelId
+    const mapped = levelTextOf(level)
+    if (mapped) return mapped
+    return hasValue(level) ? String(level) + '级' : ''
+  })
+
+  /** 取一个展示字段的值（pointLevelText 是算出来的，unitName 需走回退，其余直接读 detail） */
+  function fieldValue(key) {
+    if (key === 'pointLevelText') return levelText.value
+    if (key === 'unitName') {
+      const unit = getCheckpointUnitName(detail.value)
+      return unit ? unit : ''
+    }
+    const raw = detail.value[key]
+    return hasValue(raw) ? String(raw) : ''
+  }
+
+  /**
+   * 检查点名称（详情顶部只读展示）= 单位名称 · 所属楼宇 · 房间号。
+   * 三段全缺时 formatCheckpointAddress 会回退到 checkpointName 字段，保证不留空。
+   */
+  const detailTitle = computed(() => formatCheckpointAddress(detail.value) || '-')
+
+  /** 只读展示字段（检查点名称已单独渲染，故排除） */
+  const readonlyFields = computed(() => {
+    const out = []
+    // 单位名称回退自「所属部门」时两者同值，此时只保留「单位名称」一行，
+    // 避免同一信息重复展示两遍
+    const showDeptName = fieldValue('deptName') !== fieldValue('unitName')
+    for (let i = 0; i < FIELDS.length; i++) {
+      const field = FIELDS[i]
+      if (field.key === 'checkpointName') continue
+      if (field.key === 'deptName' && !showDeptName) continue
+      const raw = fieldValue(field.key)
+      const filled = raw !== ''
+      // 非核心字段：后台没值就整行不渲染
+      if (!filled && CORE_FIELD_KEYS.indexOf(field.key) < 0) continue
+      let value = raw
+      // suffix 仅用于补单位（如楼层 →「2层」）；后端已带单位时不重复拼接
+      if (filled && field.suffix) {
+        const tail = raw.slice(raw.length - field.suffix.length)
+        if (tail !== field.suffix) value = raw + field.suffix
+      }
+      out.push({ key: field.key, label: field.label, value: value })
+    }
+    return out
+  })
+
+  const searchKeywordText = computed(() => String(checkpointSearchText.value || '').trim())
+
+  const borderColor = computed(() => {
+    const byLevel = levelColorOf(detail.value.pointLevelId)
+    if (byLevel) return byLevel
+    return props.borderColorValue || '#d29a24'
+  })
+
+  const bgColor = computed(() => {
+    const hex = String(borderColor.value).replace('#', '')
+    if (hex.length !== 6) return '#ffffff'
+    const r = parseInt(hex.substring(0, 2), 16)
+    const g = parseInt(hex.substring(2, 4), 16)
+    const b = parseInt(hex.substring(4, 6), 16)
+    if (isNaN(r) || isNaN(g) || isNaN(b)) return '#ffffff'
+    const mix = c => Math.round(255 - (255 - c) * 0.12)
+    return 'rgb(' + mix(r) + ',' + mix(g) + ',' + mix(b) + ')'
+  })
+
+  /**
+   * 卡片边框色 + 底色。
+   * ★ 不用 `border-color` 四值简写（ucss 支持情况不明），四个方向各给一条；
+   *   样式表里的 `border-*: Nsolid 默认色` 只负责宽度与线型。
+   */
+  const contentStyle = computed(() => {
+    const c = borderColor.value
+    return (
+      'border-top-color:' + c + ';' +
+      'border-left-color:' + c + ';' +
+      'border-right-color:' + c + ';' +
+      'border-bottom-color:' + c + ';' +
+      'background-color:' + bgColor.value + ';'
+    )
+  })
+
+  /** 候选行 key：checkpointId 缺失时退回名称 + 下标，避免同 id 重复导致渲染错乱 */
+  function checkpointOptionKey(item, index) {
+    return String(item.checkpointId || item.checkpointName || 'checkpoint') + '-' + String(index)
+  }
+
+  /**
+   * 候选行主标签：房间号优先。
+   *
+   * 现场找人第一眼看房间号，而「单位·楼宇·房间号」三段挤在一行时，
+   * 单位名一长就会把房间号挤出可视区（ellipsis 在尾部），信息反而丢失。
+   * 房间号缺失时退回检查点名称，保证不留空。
+   */
+  function optionRoomText(item) {
+    const room = textOf(item.roomNum)
+    if (room) return room
+    return textOf(item.checkpointName) || '未命名检查点'
+  }
+
+  /** 候选行次标签：所属楼宇（允许省略号截断，不影响房间号的可见性） */
+  function optionBuildingText(item) {
+    return textOf(item.buildingName)
+  }
+
+  /** 候选行副行：单位 · 房间名 · 用途。与房间号重复的名称不再重复展示，全空时整行不渲染 */
+  function optionSubText(item) {
+    const unit = getCheckpointUnitName(item)
+    const name = textOf(item.checkpointName)
+    const room = textOf(item.roomNum)
+    const purpose = textOf(item.pointPurpose)
+
+    const parts = []
+    if (unit) parts.push(unit)
+    if (name && name !== room) parts.push(name)
+    if (purpose && purpose !== name && !name.includes(purpose)) parts.push(purpose)
+    return parts.join(' · ')
+  }
+
+  /** 初始化。 */
+  async function initPage(checkpointId) {
+    const prefill =
+      props.fromScan && props.prefill && typeof props.prefill === 'object' ? props.prefill : null
+    scanMode.value = !!(props.fromScan && (prefill || checkpointId))
+    detailSeq++
+    allowListFallback = false
+    detailLoading.value = false
+    detail.value = {}
+    detailLoadFailed.value = false
+    selectedCheckpointId.value = ''
+    if (checkpointBlurTimer) clearTimeout(checkpointBlurTimer)
+    checkpointBlurTimer = null
+    initialFill = checkpointSearchText.value !== ''
+    checkpointSearchText.value = ''
+    resetResults()
+    checkpointDropdownVisible.value = !scanMode.value && !checkpointId
+    dangerList.value = []
+    showDangerModal.value = false
+
+    if (scanMode.value && prefill) {
+      detail.value = normalizeCheckpoint(prefill, checkpointId ? { checkpointId: checkpointId } : {})
+      selectedCheckpointId.value = detail.value.checkpointId || checkpointId || ''
+      dangerList.value =
+        prefill.dangerList ||
+        prefill.dangers ||
+        prefill.dangerSources ||
+        prefill.dangerSourceList ||
+        []
+      return
+    }
+
+    if (checkpointId) {
+      await loadCheckpointDetail(checkpointId, { checkpointId: checkpointId })
+    }
+  }
+
+  function resetResults() {
+    searchSeq++
+    if (remoteTimer) clearTimeout(remoteTimer)
+    remoteTimer = null
+    showingRecent.value = !searchKeywordText.value
+    displayedOptions.value = showingRecent.value ? recentCheckpoints() : []
+    pageNum = 0
+    legacyMatches = null
+    hasMore.value = !showingRecent.value
+    loadingOptions.value = false
+    loadError.value = ''
+  }
+
+  function browseAll() {
+    resetResults()
+    showingRecent.value = false
+    hasMore.value = true
+    displayedOptions.value = []
+    loadNextPage()
+  }
+
+  async function loadNextPage() {
+    if (loadingOptions.value || !hasMore.value || sessionVersion !== getSessionVersion()) return
+    const seq = searchSeq
+    const next = pageNum + 1
+    loadingOptions.value = true
+    loadError.value = ''
+    try {
+      const result = await loadPickerPage(searchKeywordText.value, next, legacyMatches)
+      if (seq !== searchSeq || sessionVersion !== getSessionVersion()) return
+      const seen = new Set(displayedOptions.value.map(item => String(item.checkpointId)))
+      displayedOptions.value = displayedOptions.value.concat(result.options.filter(item => {
+        const id = String(item.checkpointId)
+        if (seen.has(id)) return false
+        seen.add(id)
+        return true
+      }))
+      legacyMatches = result.legacyMatches
+      hasMore.value = result.hasMore
+      pageNum = next
+    } catch (error) {
+      if (seq !== searchSeq || sessionVersion !== getSessionVersion()) return
+      loadError.value = '检查点加载失败'
+      if (isCheckpointAccessError(error)) displayedOptions.value = []
+    } finally {
+      if (seq === searchSeq) loadingOptions.value = false
+    }
+  }
+
+  async function loadCheckpointDetail(checkpointId, fallback) {
+    const seq = ++detailSeq
+    const current = () => seq === detailSeq && sessionVersion === getSessionVersion()
+    detailLoading.value = true
+    detailLoadFailed.value = false
+    detail.value = {}
+    try {
+      const res = await scanPointQr(checkpointId)
+      if (!current()) return
+      const data = res && res.data
+      if (!data) throw new Error('未取得检查点详情')
+      detail.value = normalizeCheckpoint(data, fallback)
+      selectedCheckpointId.value = detail.value.checkpointId
+      if (!checkpointSearchText.value && !scanMode.value) {
+        const name = formatCheckpointAddress(detail.value) || detail.value.checkpointName || ''
+        initialFill = !!name
+        checkpointSearchText.value = name
+      }
+      dangerList.value = data.dangerList || data.dangers || data.dangerSources || data.dangerSourceList || []
+    } catch (error) {
+      if (!current()) return
+      if (isCheckpointAccessError(error) || Number(error && (error.bizCode || error.statusCode)) === 404) {
+        forgetCheckpoint(checkpointId)
+        displayedOptions.value = displayedOptions.value.filter(item => String(item.checkpointId) !== String(checkpointId))
+        selectedCheckpointId.value = ''
+      } else {
+        detail.value = shallowCopy(fallback)
+        detailLoadFailed.value = true
+      }
+      uni.showToast({ title: (error && error.message) || '检查点详情加载失败', icon: 'none' })
+    } finally {
+      if (current()) detailLoading.value = false
+    }
+  }
+
+  /** 卡片右上角「返回」：**只关闭卡片本身**。 */
+  function handleBack() {
+    if (showDangerModal.value) {
+      showDangerModal.value = false
+      return
+    }
+    // 只关闭卡片：收起候选区 + 通知父级隐藏卡片（不 navigateBack）
+    checkpointDropdownVisible.value = false
+    emit('close')
+  }
+
+  function onCheckpointSearchFocus() {
+    // 先清掉上一次的延迟关闭：否则「刚重新展开就被旧定时器收走」
+    if (checkpointBlurTimer) {
+      clearTimeout(checkpointBlurTimer)
+      checkpointBlurTimer = null
+    }
+    checkpointDropdownVisible.value = true
+  }
+
+  /**
+   * 失焦 → 延迟关闭候选区。
+   *
+   * ★ 不能无条件关：候选列表就在页面滚动区里，用户上下滑动浏览时 input 会先失焦，
+   *   250ms 后列表被收走，表现就是「一滑就退出搜索」。
+   *   这里加一道判断 —— 刚刚在列表上触摸过，说明用户在浏览而不是要离开，保持展开。
+   *   真正收起靠：点选候选项、点箭头、点其他输入控件（此时不会触发列表触摸）。
+   */
+  function onCheckpointSearchBlur() {
+    if (checkpointBlurTimer) {
+      clearTimeout(checkpointBlurTimer)
+      checkpointBlurTimer = null
+    }
+    checkpointBlurTimer = setTimeout(() => {
+      checkpointBlurTimer = null
+      if (Date.now() - lastListTouchAt < LIST_TOUCH_GRACE) return
+      checkpointDropdownVisible.value = false
+    }, 250)
+  }
+
+  /** 候选区触摸：只记时间戳，不阻止滚动。供上面的 blur 判断"滑动浏览"与"离开" */
+  function onListTouchStart() {
+    lastListTouchAt = Date.now()
+  }
+
+  /**
+   * 点卡片空白处收起候选区。
+   *
+   * 这是「失焦不再无条件关闭」之后的主要收起入口（另一个是点选候选项）。
+   * ★ 加 300ms 时间窗：滚动结束时系统可能把小位移识别成一次 click，
+   *   没有这道过滤的话，滑到底松手就会把列表收掉 —— 又回到原来的问题。
+   */
+  function onBodyTap() {
+    if (Date.now() - lastListTouchAt < 300) return
+    checkpointDropdownVisible.value = false
+  }
+
+  async function selectCheckpointOption(index) {
+    // 点选即落定：先清掉在途的失焦关闭，避免它把后续状态改乱
+    if (checkpointBlurTimer) {
+      clearTimeout(checkpointBlurTimer)
+      checkpointBlurTimer = null
+    }
+    // 注意：索引针对的是过滤后的 displayedOptions，不是原始列表
+    if (sessionVersion !== getSessionVersion()) {
+      emit('close')
+      return
+    }
+    const checkpoint = displayedOptions.value[index]
+    if (!checkpoint) return
+    if (!checkpoint.checkpointId) {
+      uni.showToast({ title: '未获取到检查点ID', icon: 'none' })
+      return
+    }
+
+    allowListFallback = !showingRecent.value
+    selectedCheckpointId.value = checkpoint.checkpointId
+    // 选中动作会触发 watch，这里用 initialFill 抑制一次，避免把刚落定的选择当成"用户改文本"而作废
+    initialFill = checkpointSearchText.value !== (formatCheckpointAddress(checkpoint) || checkpoint.checkpointName || '')
+    // 回填完整检查点名称（单位·楼宇·房间号），与候选行主标题、详情顶部保持一致
+    checkpointSearchText.value = formatCheckpointAddress(checkpoint) || checkpoint.checkpointName || ''
+    checkpointDropdownVisible.value = false
+    dangerList.value = []
+    await loadCheckpointDetail(checkpoint.checkpointId, checkpoint)
+  }
+
+  async function confirm() {
+    if (sessionVersion !== getSessionVersion()) {
+      emit('close')
+      return
+    }
+    if (detailLoading.value) {
+      uni.showToast({ title: '正在读取检查点详情', icon: 'none' })
+      return
+    }
+    // 匹配失败 / 未选择时不允许"猜一个"通过：明确阻断并给出出路
+    if (!detail.value.checkpointId) {
+      await alertDialog({
+        title: '请先选择检查点',
+        content: '输入名称搜索并点选，或直接扫码。',
+        tone: 'warning',
+        confirmText: '知道了'
+      })
+      return
+    }
+    if (detailLoadFailed.value) {
+      const failed = detail.value
+      if (allowListFallback) {
+        const seq = detailSeq
+        const retry = await confirmDialog({
+          title: '检查点详情未加载完整', content: '重试读取负责人等详情，或使用当前列表中的信息。',
+          confirmText: '重试加载', cancelText: '使用列表信息', tone: 'warning'
+        })
+        if (seq !== detailSeq || sessionVersion !== getSessionVersion()) return
+        if (!retry) {
+          emit('confirm', failed)
+          emit('close')
+          return
+        }
+      }
+      await loadCheckpointDetail(failed.checkpointId, failed)
+      return
+    }
+    rememberCheckpoint(detail.value)
+    emit('confirm', detail.value)
+    emit('close')
+  }
+
+  async function openDangerSourceList() {
+    const seq = detailSeq
+    const checkpointId = detail.value.checkpointId
+    if (!checkpointId || sessionVersion !== getSessionVersion()) {
+      uni.showToast({ title: '未获取到检查点ID', icon: 'none' })
+      return
+    }
+
+    checkpointDropdownVisible.value = false
+    uni.showLoading({ title: '加载危险源...', mask: true })
+    try {
+      const res = await getCheckpointDangerSourceList(checkpointId)
+      if (seq !== detailSeq || sessionVersion !== getSessionVersion()) return
+      dangerList.value = normalizeDangerSourceList(res ? res.data : null)
+      showDangerModal.value = true
+    } catch (e) {
+      const message =
+        typeof e === 'string' || typeof e === 'number' ? String(e) : e && e.message ? e.message : ''
+      uni.showToast({
+        title: message ? '危险源加载失败：' + message : '危险源加载失败',
+        icon: 'none'
+      })
+    } finally {
+      uni.hideLoading()
+    }
+  }
+
+  function normalizeDangerSourceList(data) {
+    if (Array.isArray(data)) return data
+    if (!data) return []
+    const list =
+      data.list ||
+      data.rows ||
+      data.records ||
+      data.dangerList ||
+      data.dangers ||
+      data.dangerSources ||
+      data.dangerSourceList
+    return Array.isArray(list) ? list : []
+  }
+
+  function onDangerClose() {
+    showDangerModal.value = false
+  }
+
+  // checkpointId 变化 → 整个弹窗重新初始化（immediate 保证首次挂载也走一次）
+  watch(
+    () => props.checkpointId,
+    value => {
+      // 无扫码（手动选择检查点）时也必须初始化，
+      // 否则 detail 为空、候选池永远不加载，输入框无法匹配任何检查点
+      initPage(value || '')
+    },
+    { immediate: true }
+  )
+
+  watch(checkpointSearchText, () => {
+    if (initialFill) {
+      // 扫码回填 / 选中选项时的程序化赋值，不重新打开下拉
+      initialFill = false
+      return
+    }
+    // 用户真实改动了文本 → 上一次落定的检查点已作废。
+    // 否则会出现「输入框显示 A、提交的却是 B」的脏关联。
+    if (selectedCheckpointId.value) {
+      selectedCheckpointId.value = ''
+      detail.value = {}
+      dangerList.value = []
+      detailLoadFailed.value = false
+    }
+    detailSeq++
+    detailLoading.value = false
+    checkpointDropdownVisible.value = true
+    resetResults()
+    if (searchKeywordText.value) {
+      // 输入防抖期间也显示加载态，避免闪过无结果提示。
+      loadingOptions.value = true
+      remoteTimer = setTimeout(() => {
+        loadingOptions.value = false
+        remoteTimer = null
+        loadNextPage()
+      }, REMOTE_SEARCH_DEBOUNCE)
+    }
+  })
+
+  onUnmounted(() => {
+    detailSeq++
+    searchSeq++
+    if (remoteTimer) clearTimeout(remoteTimer)
+    if (checkpointBlurTimer) clearTimeout(checkpointBlurTimer)
+  })
+</script>
+
+<style lang="scss">
+  .cp-page {
+  /* ★ 不再写 min-height / height: 100vh —— ucss 的长度单位只有 px / rpx / 数字（height 额外接受百分比），
+     **vh、vw 整个不支持**，写了会在编译期报 "property value '100vh' is not supported"。
+     position: fixed + 四边 0 本身就已经把尺寸定死了，这两行本来就是冗余声明。 */
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 1000;
+    background-color: rgba(0, 0, 0, 0.68);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    padding: 24rpx;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  /* 边框色由模板的行内样式覆盖（按检查点等级变化），这里只定宽度与线型 */
+  .cp-content {
+    width: 100%;
+    max-width: 650rpx;
+    background-color: #ffffff;
+    border-radius: 16rpx;
+    border-top: 12rpx solid #d29a24;
+    border-left: 4rpx solid #d29a24;
+    border-right: 4rpx solid #d29a24;
+    border-bottom: 4rpx solid #d29a24;
+    padding: 32rpx 24rpx;
+    box-sizing: border-box;
+  }
+
+  /* 卡片头部：左占位 / 居中标题 / 右上角返回键（用 flex 而非绝对定位，避免不同端高度差异） */
+  .cp-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 32rpx;
+  }
+
+  .cp-header-side {
+    width: 120rpx;
+    flex-shrink: 0;
+  }
+
+  .cp-header-title {
+    flex: 1;
+    min-width: 0rpx;
+    font-size: 32rpx;
+    font-weight: bold;
+    text-align: center;
+  }
+
+  .cp-back {
+    width: 120rpx;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+
+  /* 原来写作 `.cp-back text`（后代 + 标签选择器，App 端整条丢弃），平铺成自己的类 */
+  .cp-back-text {
+    padding: 4rpx 18rpx;
+    font-size: 24rpx;
+    line-height: 1.6;
+    color: #1d6df2;
+    background-color: #f2f7ff;
+    border: 2rpx solid #cfe2ff;
+    border-radius: 24rpx;
+  }
+
+  /* max-height 只接受 length（px / rpx / 数字），**不接受百分比，更不接受 vh**。
+     52vh 在常见手机上约 420px，这里落成确定值：候选行本身也在 scroll-view 里滚。 */
+  .cp-body {
+    max-height: 420px;
+    margin-bottom: 32rpx;
+  }
+
+  .cp-info-item {
+    display: flex;
+    flex-direction: row;
+    margin-bottom: 16rpx;
+    line-height: 1.5;
+  }
+
+  .cp-info-item-picker {
+    align-items: flex-start;
+  }
+
+  .cp-label {
+    color: #5f6b7d;
+    width: 180rpx;
+    flex-shrink: 0;
+  }
+
+  .cp-value {
+    color: #1f2533;
+    font-weight: 500;
+    word-break: break-all;
+  }
+
+  /* 扫码进入时的只读名称行：值 + 「扫码自动填充」标记。
+     原来用 gap: 12rpx，ucss 不支持 → 标记自带左边距 */
+  .cp-value-wrap {
+    flex: 1;
+    min-width: 0rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .cp-scan-badge {
+    flex-shrink: 0;
+    margin-left: 12rpx;
+    padding: 2rpx 14rpx;
+    font-size: 20rpx;
+    line-height: 1.6;
+    color: #1d6df2;
+    background-color: #eef6ff;
+    border: 2rpx solid #cfe2ff;
+    border-radius: 24rpx;
+  }
+
+  /* ===== 检查点名称匹配 ===== */
+  .cp-checkpoint-picker-wrap {
+    flex: 1;
+    min-width: 0rpx;
+  }
+
+  .cp-checkpoint-input {
+    width: 100%;
+    min-height: 54rpx;
+    padding: 0 16rpx;
+    background-color: #f8fbff;
+    border: 2rpx solid #d8e5f8;
+    border-radius: 10rpx;
+    font-size: 28rpx;
+    color: #1f2533;
+    box-sizing: border-box;
+  }
+
+  .cp-checkpoint-hint {
+    margin-top: 10rpx;
+    padding: 10rpx 16rpx;
+    background-color: #f8fbff;
+    border-radius: 10rpx;
+  }
+
+  .cp-checkpoint-hint-text {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  /* 候选框不再设 max-height + overflow-y（App 端嵌套滚动不可靠），
+     候选行直接进外层 scroll-view 一起滚 —— 手机上单滚动区反而更好用 */
+  .cp-checkpoint-dropdown {
+    margin-top: 10rpx;
+    background-color: #ffffff;
+    border: 2rpx solid #e4eefc;
+    border-radius: 10rpx;
+  }
+
+  .cp-checkpoint-empty {
+    margin-top: 10rpx;
+    padding: 20rpx 16rpx;
+    background-color: #fafafa;
+    border: 2rpx dashed #e0e0e0;
+    border-radius: 10rpx;
+  }
+
+  .cp-checkpoint-empty-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .cp-checkpoint-empty-text--error {
+    color: #d93b33;
+  }
+
+  .cp-checkpoint-empty-sub {
+    margin-top: 8rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .cp-checkpoint-empty-error {
+    background-color: #fff6f6;
+    border: 2rpx dashed #f3c9c9;
+  }
+
+  .cp-checkpoint-retry {
+    margin-top: 10rpx;
+    padding: 6rpx 20rpx;
+    font-size: 24rpx;
+    color: #1d6df2;
+    background-color: #ffffff;
+    border: 2rpx solid #1d6df2;
+    border-radius: 24rpx;
+  }
+
+  /* gap: 2rpx → 副标题自带上边距 */
+  .cp-checkpoint-option {
+    min-height: 68rpx;
+    padding: 12rpx 16rpx;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .cp-checkpoint-option--active {
+    background-color: #eef6ff;
+  }
+
+  /* 主行：房间号固定不收缩 + 楼宇占满剩余宽度并允许省略。
+     不用 gap（ucss 不支持），楼宇自带左间距 */
+  .cp-checkpoint-option-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .cp-checkpoint-option-room {
+    flex-shrink: 0;
+    color: #1f2533;
+    font-weight: 600;
+    font-size: 30rpx;
+    /* 双保险：即使某些端忽略 flex-shrink，nowrap 也能保证房间号不被折行/挤压 */
+    white-space: nowrap;
+  }
+
+  .cp-checkpoint-option-building {
+    flex: 1;
+    min-width: 0rpx;
+    margin-left: 12rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cp-checkpoint-option-location {
+    margin-top: 2rpx;
+    color: #9aa3b1;
+    font-size: 22rpx;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* gap: 20rpx → 第二个按钮自带间距 */
+  .cp-footer {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .cp-btn {
+    width: 100%;
+    height: 80rpx;
+    border-radius: 40rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-btn-view {
+    background-color: #1d6df2;
+  }
+
+  .cp-btn-confirm {
+    margin-top: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 0 0 2rpx #cccccc;
+  }
+
+  .cp-btn-text {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .cp-btn-text--view {
+    color: #ffffff;
+  }
+</style>

@@ -1,0 +1,230 @@
+<template>
+  <!--
+    危险源信息弹窗 · 迁移自 pages/danger/danger.vue（119 行）
+    它虽然放在 pages/ 下，实际是被 pages/checkpoint 当弹窗组件用的，所以按组件迁到 components/。
+
+    迁移点：
+    1. 选项式 → <script setup>；props / emits 改 defineProps / defineEmits
+    2. `rich-text :nodes="字符串"` → 剥掉标签后用 <text> 渲染。
+       uni-app x 有 rich-text，但 nodes 传裸字符串的支持不稳（它要的是节点数组），
+       而这里后端下发的「防护措施」都是短句（顶多带 <br> 或 <b>），
+       渲染成纯文本在信息完整性上无损，比冒"整块空白"的风险划算。
+    3. scoped + 简写属性 → 内联 + 全称属性（`background` → `background-color` 等）
+  -->
+  <view class="dg-page">
+    <view class="dg-content">
+      <text class="dg-header">危险源信息</text>
+
+      <scroll-view class="dg-body" direction="vertical">
+        <view v-if="list.length === 0" class="dg-empty">
+          <text class="dg-empty-text">暂无危险源数据</text>
+        </view>
+
+        <view v-for="(item, i) in list" :key="i" class="dg-card">
+          <view class="dg-title">
+            <text class="dg-tag">危险源：</text>
+            <text class="dg-name">{{ dangerName(item) }}</text>
+          </view>
+          <view class="dg-detail">
+            <text class="dg-detail-label">防护措施：</text>
+            <text class="dg-rich">{{ protectiveMeasure(item) }}</text>
+          </view>
+          <view class="dg-detail">
+            <text class="dg-detail-label">位置信息：</text>
+            <text class="dg-location">{{ locationText(item) }}</text>
+          </view>
+        </view>
+      </scroll-view>
+
+      <view class="dg-footer">
+        <view class="dg-btn" @click="onBack">
+          <text class="dg-btn-text">返回</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+
+  const props = defineProps({
+    listData: {
+      type: Array,
+      default: () => []
+    }
+  })
+
+  const emit = defineEmits(['close'])
+
+  const list = computed(() => (Array.isArray(props.listData) ? props.listData : []))
+
+  function dangerName(item) {
+    if (!item) return '-'
+    return item.dangerName || item.name || item.dangerSourceName || '-'
+  }
+
+  /**
+   * 防护措施原文。
+   * 后端可能给 HTML 片段（<br> / <b> / &nbsp;），rich-text 的路子已放弃（见文件头），
+   * 这里只做"能读"处理：换行标签转真换行、其余标签剥掉、实体还原。
+   */
+  function protectiveMeasure(item) {
+    if (!item) return '-'
+    const raw = item.protectiveMeasure || item.measure || item.protectiveMeasures || ''
+    if (!raw) return '-'
+    return String(raw)
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&amp;/gi, '&')
+      .trim() || '-'
+  }
+
+  function locationText(item) {
+    if (!item) return '-'
+    const values = [
+      item.buildingName || item.bCName || item.bcName,
+      item.floor,
+      item.roomName || item.roomNo,
+      item.location
+    ].filter(Boolean)
+    return values.length ? values.join(' ') : '-'
+  }
+
+  function onBack() {
+    emit('close')
+  }
+</script>
+
+<style lang="scss">
+  .dg-page {
+  /* ★ 不再写 min-height / height: 100vh —— ucss 的长度单位只有 px / rpx / 数字（height 额外接受百分比），
+     **vh、vw 整个不支持**，写了会在编译期报 "property value '100vh' is not supported"。
+     position: fixed + 四边 0 本身就已经把尺寸定死了，这两行本来就是冗余声明。 */
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 1100;
+    background-color: rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    padding: 24rpx;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .dg-content {
+    width: 100%;
+    max-width: 650rpx;
+    background-color: #ffffff;
+    border-radius: 16rpx;
+    border-top: 12rpx solid #e74c3c;
+    border-left: 4rpx solid #e74c3c;
+    border-right: 4rpx solid #e74c3c;
+    border-bottom: 4rpx solid #e74c3c;
+    padding: 32rpx 24rpx;
+    box-sizing: border-box;
+  }
+
+  .dg-header {
+    font-size: 32rpx;
+    font-weight: bold;
+    text-align: center;
+    color: #d93b33;
+    margin-bottom: 32rpx;
+  }
+
+  /* 同 app-checkpoint-popup：max-height 只接受 length，52vh ≈ 420px */
+  .dg-body {
+    max-height: 420px;
+    margin-bottom: 32rpx;
+  }
+
+  .dg-empty {
+    padding: 20rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .dg-empty-text {
+    color: #9aa3b1;
+    font-size: 24rpx;
+  }
+
+  .dg-card {
+    background-color: #f8f9fb;
+    border-radius: 16rpx;
+    padding: 20rpx;
+    margin-bottom: 24rpx;
+    border-left: 8rpx solid #e74c3c;
+  }
+
+  .dg-title {
+    margin-bottom: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .dg-tag {
+    background-color: #e74c3c;
+    color: #ffffff;
+    font-size: 20rpx;
+    padding: 4rpx 12rpx;
+    border-radius: 4rpx;
+    margin-right: 15rpx;
+  }
+
+  .dg-name {
+    font-weight: bold;
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+
+  .dg-detail {
+    font-size: 24rpx;
+    line-height: 1.6;
+    margin-top: 10rpx;
+  }
+
+  .dg-detail-label {
+    color: #5f6b7d;
+    font-weight: bold;
+  }
+
+  .dg-rich {
+    color: #1f2533;
+    padding-top: 5rpx;
+  }
+
+  .dg-footer {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .dg-btn {
+    width: 100%;
+    height: 80rpx;
+    border-radius: 40rpx;
+    background-color: #ffffff;
+    box-shadow: 0 0 0 2rpx #cccccc;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dg-btn-text {
+    font-size: 28rpx;
+    color: #1f2533;
+  }
+</style>
