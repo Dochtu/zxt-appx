@@ -1,0 +1,36 @@
+{
+  "captured_at": "2026-12-03T16:47:47+08:00",
+  "data_kind": "synthetic-demo",
+  "platform": "uni-app x Web build, Chrome mobile viewport",
+  "viewport": "390 × 844 CSS px, deviceScaleFactor 2; PNG 780 × 1688",
+  "source_base_commit": "c3f289eb004c03ea6a7d08b61d3c34a27dcd3f14",
+  "screenshots": [
+    {
+      "file": "01-home-web.png",
+      "label": "首页任务",
+      "width": 780,
+      "height": 1688,
+      "bytes": 161805,
+      "sha256": "1d721fafd1d093594d43691c0eead9cff420787b674b7a145aa521c943c9e45f"
+    },
+    {
+      "file": "02-task-center-web.png",
+      "label": "任务中心",
+      "width": 780,
+      "height": 1688,
+      "bytes": 186014,
+      "sha256": "1b3ce38ea07efc6eb884d96a0c71783bbebdc86e1a20337b045e8876d004bd56"
+    },
+    {
+      "file": "03-safety-workbench-web.png",
+      "label": "安全管理与日检表",
+      "width": 780,
+      "height": 1688,
+      "bytes": 189435,
+      "sha256": "1967357cfe1c2e8e83073e68b033f1c0c4d612efdfe85ed8d78b76415e80dd17"
+    }
+  ],
+  "source_adjustments": [
+    "Add index.html with the uni-app x /main Web entry"
+  ]
+}

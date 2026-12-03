@@ -6,6 +6,16 @@
 
 项目使用 **uni-app x 蒸汽模式、Vue 3、Pinia 和 UTS**。当前源码版本为 `2.0.2 / 209`，包含 Android、iOS、HarmonyOS 配置与适配代码；业务界面主要采用 `.uvue` 和 JavaScript 实现。
 
+## 界面预览
+
+手机尺寸 Web 预览截图，使用合成账号和任务；以下图片不是 Android 原生截图。运行环境见[截图说明](docs/screenshots/README.md)。
+
+<p>
+  <img src="docs/screenshots/01-home-web.png" width="230" alt="首页任务（演示数据）" />
+  <img src="docs/screenshots/02-task-center-web.png" width="230" alt="任务中心（演示数据）" />
+  <img src="docs/screenshots/03-safety-workbench-web.png" width="230" alt="安全管理与日检表（演示数据）" />
+</p>
+
 ## 核心业务
 
 | 场景 | App 端能力 |
@@ -44,6 +54,8 @@ flowchart LR
 1. 使用支持 uni-app x 蒸汽模式的 HBuilderX 打开根目录。入口使用 HBuilderX 内置的 Vue / Pinia，根目录无需执行 `npm install`。
 2. 在 [config.js](config.js) 配置后端地址、客户端标识、续期接口和 WebView 域名。业务后端与账号需单独准备。
 3. 在 [manifest.json](manifest.json) 检查 AppID、包名、权限和推送配置，通过 HBuilderX 运行到设备；UTS 插件需要相应的自定义基座。
+
+Web 预览通过根目录 `index.html` 的 `/main` 入口启动；在 HBuilderX 选择运行到浏览器即可。Web 预览不包含 App 原生插件效果。
 
 详细配置见[开发与运行说明](docs/development.md)，鸿蒙签名见[平台配置说明](harmony-configs/README.md)。证书、私钥和本机签名口令不入库。
 
