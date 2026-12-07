@@ -5,7 +5,7 @@ export default {
   //   上游交付文档确认的线上地址为 https://zxt.shicihui.site。
   //   本工作副本当前指向自有部署域名 https://app.zxtong.site（本地联调选择，合并时保留）；
   //   如需与仓库默认对齐，只改这一行。
-  baseUrl: 'https://www.rexmie5fp.nyat.app:12592',
+  baseUrl: 'https://app.zxtong.site',
   clientId: '428a8310cd442757ae699df5d894f051',
   /**
    * 登录态策略：双 Token + 滑动续期。ss

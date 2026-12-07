@@ -11,6 +11,9 @@
  *   失效统一由 401 → 刷新失败 → utils/session.js#handleAuthFailure 处理。
  */
 
+import config from '@/config'
+
+const CredentialServerKey = 'App-Credential-Server'
 const TokenKey = 'App-Token'
 const RefreshTokenKey = 'App-Refresh-Token'
 /** 旧版本遗留的时间戳键：不再写入，仅在清态时顺手删掉，避免脏键永久残留 */
@@ -82,6 +85,12 @@ function unwrapToken(stored) {
 
 /** 读一条落盘凭证，顺带过滤历史脏数据（'undefined' / 'null' 字符串） */
 function readCredential(key) {
+  const server = uni.getStorageSync(CredentialServerKey)
+  if (server !== config.baseUrl) {
+    // 历史凭证没有服务归属，升级后需要重新登录，避免发往其他服务。
+    if (uni.getStorageSync(TokenKey) || uni.getStorageSync(RefreshTokenKey)) removeToken()
+    return ''
+  }
   const value = unwrapToken(uni.getStorageSync(key))
   if (!value || value === 'undefined' || value === 'null') return ''
   return value
@@ -111,8 +120,9 @@ export function setToken(token) {
     removeToken()
     return ''
   }
-  sessionVersion += 1
+  uni.setStorageSync(CredentialServerKey, config.baseUrl)
   uni.setStorageSync(TokenKey, wrapToken(String(token)))
+  sessionVersion += 1
   return token
 }
 
@@ -122,6 +132,7 @@ export function setRefreshToken(token) {
     uni.removeStorageSync(RefreshTokenKey)
     return ''
   }
+  uni.setStorageSync(CredentialServerKey, config.baseUrl)
   uni.setStorageSync(RefreshTokenKey, wrapToken(String(token)))
   return token
 }
@@ -145,17 +156,24 @@ export function setCredentials(accessToken, refreshToken = '', expectedSessionVe
     removeToken()
     return ''
   }
-  if (expectedSessionVersion === undefined) {
-    setToken(accessToken)
-  } else {
+  const keys = [TokenKey, RefreshTokenKey, CredentialServerKey]
+  const previous = keys.map(key => uni.getStorageSync(key))
+  try {
+    uni.setStorageSync(CredentialServerKey, config.baseUrl)
+    // 先保存轮换后的 refresh token，全部成功后再推进会话版本。
+    if (refreshToken) uni.setStorageSync(RefreshTokenKey, wrapToken(String(refreshToken)))
+    else uni.removeStorageSync(RefreshTokenKey)
     uni.setStorageSync(TokenKey, wrapToken(String(accessToken)))
+  } catch (error) {
+    keys.forEach((key, index) => {
+      try {
+        if (previous[index]) uni.setStorageSync(key, previous[index])
+        else uni.removeStorageSync(key)
+      } catch (restoreError) {}
+    })
+    throw error
   }
-  if (refreshToken) {
-    setRefreshToken(refreshToken)
-  } else {
-    uni.removeStorageSync(RefreshTokenKey)
-    console.warn('[auth] 响应未包含 refresh_token，本会话不启用自动续期')
-  }
+  if (expectedSessionVersion === undefined) sessionVersion += 1
   return accessToken
 }
 
@@ -165,6 +183,7 @@ export function removeToken() {
   uni.removeStorageSync(TokenKey)
   uni.removeStorageSync(RefreshTokenKey)
   uni.removeStorageSync(LEGACY_TokenTimeKey)
+  uni.removeStorageSync(CredentialServerKey)
 }
 
 /**

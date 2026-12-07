@@ -69,8 +69,8 @@
             <image class="trp__photo" :src="photo.path" mode="aspectFill" @click="previewReplyImage(index)" />
             <text v-if="photo.url" class="trp__count">已上传</text>
             <text v-else-if="photo.status === 'uploading'" class="trp__count">上传中…</text>
-            <view v-else class="trp__photo-actions">
-              <text class="trp__photo-retry" @click="retryPhoto(photo)">{{ photo.status === 'failed' ? '失败 · 重试' : '待传 · 上传' }}</text>
+            <view v-if="photo.status !== 'uploading'" class="trp__photo-actions">
+              <text v-if="!photo.url" class="trp__photo-retry" @click="retryPhoto(photo)">{{ photo.status === 'failed' ? '失败 · 重试' : '待传 · 上传' }}</text>
               <text class="trp__photo-remove" @click="discardPhoto(photo)">移除</text>
             </view>
           </view>

@@ -5,7 +5,7 @@ import constant from '@/utils/constant'
 import { isEmpty } from "@/utils/validate"
 import { getInfo, login, logout } from '@/api/login'
 import { cancelAccount as cancelAccountApi } from '@/api/system/user'
-import { getToken, setCredentials } from '@/utils/auth'
+import { getToken, setCredentials, getSessionVersion } from '@/utils/auth'
 import { bindPushClientId, unbindPushClientId } from '@/utils/push'
 import { clearLoginState, registerLoginStateCleanup } from '@/utils/session'
 import { clearRememberedLogin } from '@/utils/remember-login'
@@ -122,9 +122,9 @@ export const useUserStore = defineStore('user', () => {
         // roles 和 permissions 在 res.data 下
         const roles = res.data?.roles || res.roles
         const permissions = res.data?.permissions || res.permissions
-        if (roles && roles.length > 0) {
+        SET_PERMISSIONS(Array.isArray(permissions) ? permissions : [])
+        if (Array.isArray(roles) && roles.length > 0) {
           SET_ROLES(roles)
-          SET_PERMISSIONS(permissions)
         } else {
           SET_ROLES(['ROLE_DEFAULT'])
         }
@@ -160,16 +160,21 @@ export const useUserStore = defineStore('user', () => {
   }
 
   const logOutAction = () => {
+    const sessionVersion = getSessionVersion()
     return new Promise((resolve) => {
       Promise.resolve()
-        .then(() => unbindPushClientId())
+        .then(() => sessionVersion === getSessionVersion() ? unbindPushClientId() : undefined)
         .catch(() => {})
         // ★ 不传参：api/login.js#logout 声明无参，且此时 token 还没清
         //   （clearLoginState 在下面的 finally 里），鉴权头由 utils/request.js
         //   读 getToken() 自动带上 —— 原来传的 token.value 是被忽略的死参数。
-        .then(() => logout())
+        .then(() => sessionVersion === getSessionVersion() ? logout() : undefined)
         .catch(() => {})
         .finally(() => {
+          if (sessionVersion !== getSessionVersion()) {
+            resolve()
+            return
+          }
           SET_TOKEN('')
           SET_ROLES([])
           SET_PERMISSIONS([])

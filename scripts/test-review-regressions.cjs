@@ -5,6 +5,9 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { test } = require('node:test')
 
+require('./test-signature-regressions.cjs')
+require('./test-splash-regressions.cjs')
+
 const root = path.resolve(__dirname, '..')
 
 test('inspection tables retain all columns, stable row IDs and editable and read-only values', async () => {
@@ -128,7 +131,7 @@ test('task reply keeps entered text and blocks submission while photos are uploa
   assert.equal(page.replyText.value, '已清理通道内的堆放物品')
 })
 
-function createRuntime(uniOverrides = {}) {
+function createRuntime(uniOverrides = {}, contextOverrides = {}) {
   const memory = new Map()
   const requests = []
   const uploads = []
@@ -140,6 +143,7 @@ function createRuntime(uniOverrides = {}) {
     clearTimeout() {},
     setInterval: () => 1,
     clearInterval() {},
+    ...contextOverrides,
     uni: {
       getStorageSync: key => memory.get(key) ?? '',
       setStorageSync: (key, value) => memory.set(key, structuredClone(value)),
@@ -804,13 +808,13 @@ test('same-session concurrent 401s share a refresh and replay with the rotated t
   await Promise.all([first, second])
 })
 
-test('a burst of 401s shares refresh and replays in bounded batches', async () => {
+test('a burst of 200 requests shares refresh and replays in bounded batches (client simulation)', async () => {
   const runtime = createRuntime()
   const auth = await runtime.moduleOf('@/utils/auth')
   const request = (await runtime.moduleOf('@/utils/request')).default
   auth.setCredentials('A-token', 'A-refresh')
 
-  const pending = Array.from({ length: 100 }, (_, index) => request({ url: '/bounded', params: { index } }))
+  const pending = Array.from({ length: 200 }, (_, index) => request({ url: '/bounded', params: { index } }))
   for (const original of runtime.requests.splice(0)) {
     original.success({ statusCode: 401, data: { code: 401 } })
   }
@@ -831,7 +835,7 @@ test('a burst of 401s shares refresh and replays in bounded batches', async () =
     }
   }
   assert.equal(peak, 6)
-  assert.equal(completed, 100)
+  assert.equal(completed, 200)
   await Promise.all(pending)
   assert.equal(runtime.requests.length, 0)
 })
@@ -1649,6 +1653,38 @@ test('checkpoint picker pages respect server page size and do not fall back on f
   assert.equal(calls[1].params.pageSize, 30)
 })
 
+test('checkpoint paging interprets Spring business errors and gateway errors through the request layer', async () => {
+  for (const [statusCode, code, fallback] of [
+    [200, 404, true], [200, 405, true], [404, null, true], [405, null, true],
+    [200, 403, false], [200, 500, false], [503, null, false]
+  ]) {
+    let legacyCalls = 0
+    const rt = createRuntime({
+      request(options) {
+        const path = new URL(options.url).pathname
+        if (path.endsWith('/checkpoint/selectable/page')) {
+          options.success({ statusCode, data: code === null ? '' : { code, msg: 'fixture' } })
+        } else if (path.endsWith('/checkpoint/list/by-scan')) {
+          legacyCalls++
+          options.success({ statusCode: 200, data: { code: 200, data: [{ checkpointId: '11' }] } })
+        } else {
+          assert.ok(path.includes('/system/dict/'), path)
+          options.success({ statusCode: 200, data: { code: 200, data: [] } })
+        }
+      }
+    })
+    const picker = await rt.moduleOf('@/utils/checkpoint-pool')
+    const page = picker.loadPickerPage('', 1)
+    if (fallback) {
+      assert.equal((await page).options[0].checkpointId, '11')
+      assert.equal(legacyCalls, 1)
+    } else {
+      await assert.rejects(page, error => (error.bizCode || error.statusCode) === (code || statusCode))
+      assert.equal(legacyCalls, 0)
+    }
+  }
+})
+
 test('legacy checkpoint results reach the next page and recent rows are scoped to the session', async () => {
   const rt = createRuntime()
   const rows = Array.from({ length: 33 }, (_, i) => ({ checkpointId: String(i + 1), roomNum: 'A' + i, responsibleUserName: 'Private' }))
@@ -1869,4 +1905,461 @@ test('daily aggregation rejects malformed pages and compares zoned snapshots as 
   const manual = { point: '楼', problem: '补录', sourceRowId: 'original:1' }
   const forms = [{ row: { formId: '1' }, model: { items: [manual] } }, { row: { formId: '2' }, model: { items: [manual] } }]
   assert.equal(latestDailyRecords(forms).reduce((n, e) => n + e.model.items.length, 0), 1)
+})
+
+async function createDialogRuntime(native = false) {
+  const timers = []
+  const modals = []
+  const runtime = createRuntime({ showModal: options => modals.push(options) }, {
+    setTimeout: callback => { timers.push(callback); return timers.length }
+  })
+  const dialog = await runtime.moduleOf('@/utils/app-dialog')
+  if (!native) dialog.registerDialogHost()
+  return { runtime, dialog, modals, runTimers: () => { while (timers.length) timers.shift()() } }
+}
+
+test('same-frame dialogs cancel the replaced waiter and keep the latest result', async () => {
+  const { dialog, runTimers } = await createDialogRuntime()
+  let first = 'pending'
+  let second = 'pending'
+  dialog.confirmDialog({ title: 'first' }).then(value => { first = value })
+  dialog.confirmDialog({ title: 'second' }).then(value => { second = value })
+  runTimers()
+  await flush()
+  assert.equal(first, false)
+  assert.equal(second, 'pending')
+  assert.equal(dialog.dialogState.title, 'second')
+  dialog.closeDialog({ confirm: true })
+  await flush()
+  assert.equal(second, true)
+})
+
+test('reset cancels a dialog before its deferred mount and cannot reopen it', async () => {
+  const { dialog, runTimers } = await createDialogRuntime()
+  let result = 'pending'
+  dialog.confirmDialog({ title: 'old page' }).then(value => { result = value })
+  dialog.resetDialog()
+  runTimers()
+  await flush()
+  assert.equal(result, false)
+  assert.equal(dialog.isDialogVisible(), false)
+})
+
+test('a late native modal result cannot confirm a replaced dialog', async () => {
+  const { dialog, modals, runTimers } = await createDialogRuntime(true)
+  let first = 'pending'
+  let second = 'pending'
+  dialog.confirmDialog({ title: 'first' }).then(value => { first = value })
+  runTimers()
+  dialog.confirmDialog({ title: 'second' }).then(value => { second = value })
+  runTimers()
+  modals[0].success({ confirm: true })
+  await flush()
+  assert.equal(first, false)
+  assert.equal(second, 'pending')
+  modals[1].success({ confirm: true })
+  await flush()
+  assert.equal(second, true)
+})
+
+async function createUserRuntime(overrides = {}) {
+  const runtime = createRuntime()
+  const auth = await runtime.moduleOf('@/utils/auth')
+  const cleanup = []
+  let clears = 0
+  runtime.mockModule('vue', {
+    reactive: value => value, ref: value => ({ value }),
+    computed: getter => ({ get value() { return getter() } })
+  })
+  runtime.mockModule('pinia', { defineStore: (_, setup) => setup })
+  runtime.mockModule('@/api/login', {
+    getInfo: overrides.getInfo || (async () => ({ data: { user: { userId: 'A' }, roles: [] } })),
+    login() {}, logout: overrides.logout || (async () => {})
+  })
+  runtime.mockModule('@/api/system/user', { cancelAccount() {} })
+  runtime.mockModule('@/utils/push', {
+    bindPushClientId: async () => {}, unbindPushClientId: overrides.unbind || (async () => {})
+  })
+  runtime.mockModule('@/utils/session', {
+    clearLoginState: () => { clears++; auth.removeToken(); cleanup.forEach(fn => fn()) },
+    registerLoginStateCleanup: fn => cleanup.push(fn)
+  })
+  runtime.mockModule('@/utils/remember-login', { clearRememberedLogin() {} })
+  auth.setCredentials('A', 'A-refresh')
+  const { useUserStore } = await runtime.moduleOf('@/store/modules/user')
+  return { ...runtime, auth, user: useUserStore(), getClears: () => clears }
+}
+
+test('logout cannot send a later logout request under the next account', async () => {
+  let finishUnbind
+  let logouts = 0
+  const runtime = await createUserRuntime({
+    unbind: () => new Promise(resolve => { finishUnbind = resolve }),
+    logout: async () => { logouts++ }
+  })
+  const pending = runtime.user.logOut()
+  await flush()
+  runtime.auth.setCredentials('B', 'B-refresh')
+  finishUnbind()
+  await pending
+  assert.equal(logouts, 0)
+  assert.equal(runtime.auth.getToken(), 'B')
+  assert.equal(runtime.getClears(), 0)
+})
+
+test('a delayed logout response preserves a newly signed-in account', async () => {
+  let finishLogout
+  const runtime = await createUserRuntime({ logout: () => new Promise(resolve => { finishLogout = resolve }) })
+  const pending = runtime.user.logOut()
+  await flush()
+  runtime.auth.setCredentials('B', 'B-refresh')
+  finishLogout()
+  await pending
+  assert.equal(runtime.auth.getToken(), 'B')
+  assert.equal(runtime.getClears(), 0)
+})
+
+test('profile refresh removes permissions omitted by a lower-privilege profile', async () => {
+  const runtime = await createUserRuntime()
+  runtime.user.permissions.value = ['*:*:*']
+  await runtime.user.getInfo()
+  assert.deepEqual(Array.from(runtime.user.permissions.value), [])
+  assert.deepEqual(Array.from(runtime.user.roles.value), ['ROLE_DEFAULT'])
+})
+
+test('HTTP 409 form writes reach the optimistic-lock conflict handler', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/api/inspectionForm')
+  const pending = forms.confirmInspectionForm({ formId: 'shared', version: '1' })
+    .catch(error => error)
+  runtime.requests[0].success({ statusCode: 409, data: { message: 'Conflict' } })
+  const error = await pending
+  assert.equal(error.statusCode, 409)
+  assert.equal(forms.isFormWriteConflict(error), true)
+})
+
+test('malformed inspection pages fail instead of hiding records as an empty result', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/api/inspectionForm')
+  for (const body of [{ code: 200, data: {} }, { code: 200, rows: null }, { code: 200, data: { rows: 'invalid' } }]) {
+    const pending = forms.getMyInspectionForm().then(() => false, () => true)
+    runtime.requests[runtime.requests.length - 1].success({ statusCode: 200, data: body })
+    assert.equal(await pending, true, JSON.stringify(body))
+  }
+  const empty = forms.getMyInspectionForm()
+  runtime.requests[runtime.requests.length - 1].success({ statusCode: 200, data: { code: 200, data: null } })
+  assert.equal((await empty).rows.length, 0)
+})
+
+async function prepareWeeklySubmission(options = {}) {
+  const runtime = await createFormRuntime('0', options)
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const page = runtime.page
+  page.formKey = 'weekly'
+  page.staticRoleKey = 'safety_director'
+  page.model = forms.createSafetyFormModel('weekly')
+  Object.assign(page.model, { reportStart: '2026-11-30', reportEnd: '2026-12-06', foundTotal: '0', analysis: '本周检查情况' })
+  page.confirmPeriodAlignment = async () => true
+  page.confirmAggregateReady = async () => true
+  page.showFormErrors = errors => assert.fail(JSON.stringify(errors))
+  page.alert = () => {}
+  page.confirmToRecords = () => assert.fail('an incomplete receipt is not confirmed success')
+  return runtime
+}
+
+test('a weekly submission cannot use a new account after awaiting confirmation', async () => {
+  const writes = []
+  const runtime = await prepareWeeklySubmission({ submit: async payload => { writes.push(payload); return null } })
+  const auth = await runtime.moduleOf('@/utils/auth')
+  let finishConfirmation
+  runtime.page.confirmPeriodAlignment = () => new Promise(resolve => { finishConfirmation = resolve })
+  const pending = runtime.page.onSubmit()
+  auth.setCredentials('B', 'B-refresh')
+  finishConfirmation(true)
+  await pending
+  assert.equal(writes.length, 0)
+})
+
+test('an incomplete weekly receipt preserves the draft and does not report success', async () => {
+  const runtime = await prepareWeeklySubmission({ submit: async () => null })
+  runtime.page.remoteFormId = 'existing-draft'
+  runtime.page.remoteFormStatus = '0'
+  runtime.page.onSaveDraft()
+  await runtime.page.onSubmit()
+  assert.equal(runtime.memory.get(runtime.page.draftKey()).analysis, '本周检查情况')
+  assert.equal(runtime.page.formReadonly, false)
+})
+
+test('dialogs queued during splash remain sequential and reset invalidates old queued work', async () => {
+  const { runtime, dialog, runTimers } = await createDialogRuntime()
+  const splash = await runtime.moduleOf('@/utils/splash-session')
+  splash.beginSplash()
+  let first = 'pending'
+  let second = 'pending'
+  dialog.confirmDialog({ title: 'first queued' }).then(value => { first = value })
+  dialog.confirmDialog({ title: 'second queued' }).then(value => { second = value })
+  splash.finishSplash()
+  runTimers()
+  await flush()
+  assert.equal(first, 'pending')
+  assert.equal(dialog.dialogState.title, 'first queued')
+  dialog.closeDialog({ confirm: true })
+  await flush()
+  runTimers()
+  assert.equal(first, true)
+  assert.equal(second, 'pending')
+  dialog.closeDialog({ confirm: true })
+  await flush()
+  assert.equal(second, true)
+  splash.beginSplash()
+  dialog.confirmDialog({ title: 'abandoned page' }).then(value => { first = value })
+  dialog.resetDialog()
+  splash.finishSplash()
+  runTimers()
+  await flush()
+  assert.equal(first, false)
+  assert.equal(dialog.isDialogVisible(), false)
+})
+
+test('an old task-statistics failure cannot trigger fallback requests with the new account', async () => {
+  const runtime = createRuntime()
+  const auth = await runtime.moduleOf('@/utils/auth')
+  const stats = await runtime.moduleOf('@/utils/task-stats')
+  auth.setCredentials('A', 'A-refresh')
+  const pending = stats.getTaskStats()
+  const original = runtime.requests.shift()
+  auth.setCredentials('B', 'B-refresh')
+  original.success({ statusCode: 200, data: { code: 200, data: {} } })
+  await flush()
+  const followups = runtime.requests.splice(0)
+  for (const request of followups) request.success({ statusCode: 200, data: { code: 200, total: 9, rows: [] } })
+  const result = await pending
+  assert.equal(followups.length, 0)
+  assert.equal(result.mine.completed, null)
+})
+
+test('HTTP upload failures cannot be accepted as successful image receipts', async () => {
+  const runtime = createRuntime()
+  const upload = (await runtime.moduleOf('@/utils/upload')).default
+  for (const statusCode of [429, 500, 503]) {
+    const pending = upload({ url: '/common/upload', filePath: '/photo.jpg' }).catch(error => error)
+    runtime.uploads.shift().success({ statusCode, data: JSON.stringify({ code: 200, data: { url: '/unconfirmed.jpg' } }) })
+    const error = await pending
+    assert.equal(error.statusCode, statusCode)
+  }
+})
+
+test('200 repeated submit actions on one daily form send one write with one retry token', async () => {
+  const writes = []
+  let finishWrite
+  const runtime = await createFormRuntime('0', { submit: payload => {
+    writes.push(structuredClone(payload))
+    return new Promise(resolve => { finishWrite = resolve })
+  } })
+  const page = runtime.page
+  page.model.zeroReport = true
+  page.confirmPeriodAlignment = async () => true
+  page.confirmAggregateReady = async () => true
+  page.confirmToRecords = () => {}
+  const actions = Array.from({ length: 200 }, () => page.onSubmit())
+  await flush()
+  assert.equal(writes.length, 1)
+  assert.ok(writes[0].clientSubmissionId)
+  finishWrite({ formId: 'confirmed-once', formStatus: '2', clientSubmissionId: writes[0].clientSubmissionId })
+  await Promise.all(actions)
+  await page.onSubmit()
+  assert.equal(writes.length, 1)
+  assert.equal(page.formReadonly, true)
+})
+test('release fixes isolate credentials, reject legacy origins and settle storage failures', async () => {
+  const runtime = createRuntime()
+  const auth = await runtime.moduleOf('@/utils/auth')
+  const config = (await runtime.moduleOf('@/config')).default
+  auth.setCredentials('old-access', 'old-refresh')
+  config.baseUrl = 'https://changed.invalid'
+  assert.equal(auth.getToken(), '')
+  assert.equal(auth.getRefreshToken(), '')
+  runtime.memory.set('App-Token', 'legacy-access')
+  assert.equal(auth.getToken(), '')
+
+  let failWrite = false
+  const failing = createRuntime({ setStorageSync(key, value) {
+    if (failWrite) throw new Error('storage full')
+    failing.memory.set(key, value)
+  } })
+  const credentials = await failing.moduleOf('@/utils/auth')
+  credentials.setCredentials('access', 'refresh')
+  const renewal = await failing.moduleOf('@/utils/token-refresh')
+  failWrite = true
+  const first = renewal.refreshAccessToken()
+  const firstError = assert.rejects(first, /保存失败/)
+  failing.requests.shift().success({ statusCode: 200, data: { code: 200, data: { access_token: 'new', refresh_token: 'new-refresh' } } })
+  await firstError
+  failWrite = false
+  const second = renewal.refreshAccessToken()
+  assert.equal(failing.requests.length, 1)
+  refreshSuccess(failing.requests.shift())
+  await second
+})
+
+test('resume recognizes a standalone kicked-out code', async () => {
+  const runtime = createRuntime()
+  const auth = await runtime.moduleOf('@/utils/auth')
+  auth.setCredentials('access', 'refresh')
+  const renewal = await runtime.moduleOf('@/utils/token-refresh')
+  const failure = assert.rejects(renewal.refreshOnResume(), { authFailReason: 'KICKED_OUT' })
+  runtime.requests.shift().success({ statusCode: 200, data: { code: 4011 } })
+  await failure
+})
+
+test('explicit daily validation rejection allows corrected content, network uncertainty retains its snapshot', async () => {
+  for (const error of [Object.assign(new Error('invalid'), { bizCode: 422 }), new Error('offline')]) {
+    const writes = []
+    const runtime = await createFormRuntime('0', { submit: async payload => { writes.push(structuredClone(payload)); throw error } })
+    const page = runtime.page
+    page.model.zeroReport = true
+    page.model.inspector = 'Old'
+    await page.onSubmit()
+    page.model.inspector = 'Corrected'
+    await page.onSubmit()
+    assert.equal(JSON.parse(writes[1].contentJson).inspector, error.bizCode ? 'Corrected' : 'Old')
+    assert.equal(writes[0].clientSubmissionId === writes[1].clientSubmissionId, !error.bizCode)
+  }
+})
+
+test('conflict reloads the original ID for every form and retains versions on read failure', async () => {
+  for (const formKey of ['daily', 'weekly', 'monthly']) {
+    const runtime = await createFormRuntime('0', { getDetail: () => ({
+      formId: 'original', formStatus: '0', version: '8', contentJson: JSON.stringify({ inspector: 'latest' })
+    }) })
+    const page = runtime.page
+    page.formKey = formKey
+    page.remoteFormId = 'original'
+    page.remoteVersion = '1'
+    page.linkTaskId = 'task-1'
+    page.alert = () => {}
+    await page.handleSubmitConflict()
+    assert.equal(page.remoteFormId, 'original')
+    assert.equal(page.remoteVersion, '8')
+    runtime.setDetailFailure(true)
+    await page.handleSubmitConflict()
+    assert.equal(page.remoteFormId, 'original')
+    assert.equal(page.remoteVersion, '8')
+  }
+})
+
+test('zero flat statistics and repeated exports preserve actual values and separate files', async () => {
+  const runtime = createRuntime()
+  const stats = await runtime.moduleOf('@/utils/task-stats')
+  const data = Object.fromEntries(['total', 'pending', 'completed', 'unprocessed', 'overdue'].map(key => ['mine.' + key, 0]))
+  for (const value of Object.values(stats.normalizeTaskStats({ data }).mine)) assert.equal(value, 0)
+  const exporter = await runtime.moduleOf('@/utils/safety-excel-export')
+  const date = new Date('2026-12-06T10:00:00')
+  assert.notEqual(exporter.buildExportFileName('daily', date), exporter.buildExportFileName('daily', date))
+  const cycle = await runtime.moduleOf('@/utils/point-task-form')
+  assert.match(cycle.getCycleWindow(1).startDate, /^\d{4}-\d{2}-\d{2}$/)
+})
+
+test('a draft can acquire a late profile only within its original session and before disposal', async () => {
+  const runtime = createRuntime()
+  runtime.account.id = ''
+  const { openFieldDraft } = await runtime.moduleOf('@/utils/field-draft')
+  const draft = openFieldDraft('publish', 'current')
+  assert.equal(draft.active(), false)
+  runtime.account.id = 'A'
+  assert.equal(draft.active(), true)
+  draft.dispose()
+  assert.equal(draft.active(), false)
+})
+
+test('checkpoint change clears missing location and room fields', async () => {
+  const runtime = createRuntime()
+  const { normalizeCheckpoint } = await runtime.moduleOf('@/utils/checkpoint-normalizer')
+  const src = fs.readFileSync(path.join(root, 'pages/work/publishtask/publishtask.uvue'), 'utf8')
+  const context = { normalizeCheckpoint, persons: { value: [{}, {}, {}] }, applyPersonFromCheckpoint() {}, loadCheckpointTagItems() {}, P_ASSIGNEE: 0, P_SECONDARY: 1, P_SECRETARY: 2 }
+  for (const key of 'checkpointId unitName checkpointName buildingName buildingId buildingFloor roomNum checkpointLocation pointPurpose pointPurposeId pointLevelId checkInspection statue maintainer tagLoadedCheckpointId'.split(' ')) context[key] = { value: '' }
+  const apply = vm.runInNewContext('(' + src.match(/function applyCheckpointInfo\([^]*?\n  \}/)[0] + ')', context)
+  apply({ checkpointId: 'A', checkpointLocation: 'A location', roomNum: 'A101' })
+  apply({ checkpointId: 'B' })
+  assert.equal(context.checkpointId.value, 'B')
+  assert.equal(context.checkpointLocation.value, '')
+  assert.equal(context.roomNum.value, '')
+})
+
+test('ledger date cancellation and failed append preserve the active query and retry page', async () => {
+  const runtime = createRuntime()
+  const { buildTimeFilterParams } = await runtime.moduleOf('@/utils/task-stats')
+  const source = fs.readFileSync(path.join(root, 'pages/ledger/index.uvue'), 'utf8')
+  const setup = source.match(/^<script setup>([^]*?)<\/script>/m)[1].replace(/^\s*import .*$/gm, '')
+  const calls = []
+  let fail = true
+  const ledger = vm.runInNewContext(setup + ';({ refresh, loadMore, openDatePicker, pickPreset, showDatePicker, hasMore, appendError })', {
+    ref: value => ({ value }), reactive: value => value, computed: fn => ({ get value() { return fn() } }), onShow() {}, PAGE_SIZE: 10,
+    console: { error() {} }, buildTimeFilterParams, resolveHasMore: () => true,
+    appendUniqueTasks: (old, next) => ({ list: [...old, ...next], added: next.length }),
+    fetchTaskPage: async options => {
+      calls.push(options)
+      if (options.pageNum === 2 && fail) throw new Error('offline')
+      return { list: [{ issueId: String(options.pageNum) }], total: 3 }
+    }
+  })
+  await ledger.refresh()
+  ledger.openDatePicker()
+  ledger.pickPreset('week')
+  ledger.showDatePicker.value = false
+  await ledger.loadMore()
+  assert.deepEqual(Object.keys(calls[1].params), [])
+  assert.equal(ledger.hasMore.value, true)
+  assert.equal(ledger.appendError.value, true)
+  fail = false
+  await ledger.loadMore()
+  assert.equal(calls[2].pageNum, 2)
+  assert.equal(ledger.appendError.value, false)
+})
+test('load tests reject missing task counts and accept zero counts', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts/load-test-read.js'), 'utf8')
+  const definitions = source.slice(source.indexOf('function count'), source.indexOf('function buildOptions'))
+  const accepts = vm.runInNewContext(definitions + ';endpoints[1].accepts')
+  assert.equal(accepts({ mine: {} }), false)
+  const mine = Object.fromEntries(['total', 'unprocessed', 'pending', 'completed', 'overdue'].map(key => [key, 0]))
+  assert.equal(accepts({ mine }), true)
+  assert.equal(accepts(Object.fromEntries(Object.entries(mine).map(([key, value]) => ['mine.' + key, value]))), true)
+})
+
+test('legacy special-check validation clears ended checks and preserves valid existing associations', async () => {
+  const source = fs.readFileSync(path.join(root, 'pages/work/publishtask/publishtask.uvue'), 'utf8')
+  const code = source.match(/async function loadSpecialCheckList\([^]*?\n  \}/)[0]
+  const context = {
+    specialCheckLoading: { value: false }, specialCheckList: { value: [] },
+    specialCheckId: { value: 'ended' }, specialCheckName: { value: 'old' }, specialCheckIndex: { value: -1 },
+    getUnfinishedSpecialChecks: async () => ({ data: [{ specialCheckId: 'active', specialCheckName: 'Current' }] }),
+    normalizeSpecialCheckList: value => value, uni: { showToast() {} }
+  }
+  const load = vm.runInNewContext('(' + code + ')', context)
+  await load(true)
+  assert.equal(context.specialCheckId.value, null)
+  context.specialCheckId.value = 'active'
+  await load(true)
+  assert.equal(context.specialCheckId.value, 'active')
+  assert.equal(context.specialCheckName.value, 'Current')
+})
+
+test('type loading exposes missing severity data as retryable failure', async () => {
+  const source = fs.readFileSync(path.join(root, 'pages/work/publishtask/publishtask.uvue'), 'utf8')
+  const code = source.match(/async function loadIssueEnums\([^]*?\n  \}/)[0]
+  let levels = []
+  const context = {
+    issueEnumsState: { value: '' }, issueTypeOptions: { value: [] }, issueTypes: { value: [] },
+    severityOptions: { value: [] }, severityLevel: { value: '' },
+    getHazardCategories: async () => [{ dictValue: 'A', dictLabel: 'Type' }],
+    getIssueLevels: async () => levels, getListFromResponse: value => value, unwrapDictPayload: value => value,
+    normalizeIssueEnums: value => value, sortIssueLevels: value => value, hazardLevelDisplay: (code, text) => text
+  }
+  const load = vm.runInNewContext('(' + code + ')', context)
+  await load()
+  assert.equal(context.issueEnumsState.value, 'failed')
+  levels = [{ dictValue: 'A', dictLabel: 'General' }]
+  await load()
+  assert.equal(context.issueEnumsState.value, 'ok')
+  assert.equal(context.severityOptions.value.length, 1)
 })

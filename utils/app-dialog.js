@@ -40,6 +40,9 @@ export const dialogState = reactive({
 
 /** 当前这次 open 的 resolve（由 open 写入、close 取走调用） */
 let resolver = null
+// 包含尚未挂载和原生兜底的弹窗；替换/重置后迟到回调不得再确认旧操作。
+let dialogRevision = 0
+let resetRevision = 0
 
 /**
  * 已挂载的 <app-dialog/> 宿主数量 / 按页面路由计数。
@@ -113,17 +116,22 @@ export function openDialog(a, b) {
   //   既不渲染自绘卡片，也不降级成原生 showModal（那同样是"盖在启动页上"）。
   //   把这次请求排队，等启动页播完、目标页的 <app-dialog/> 宿主挂上后再真正打开。
   if (!splashSession.finished) {
+    const waitingRevision = resetRevision
     return new Promise((resolve, reject) => {
       whenAppReady(
-        () => openDialog(a, b).then(resolve, reject),
+        () => waitingRevision === resetRevision
+          ? openDialog(a, b).then(resolve, reject)
+          : resolve({ confirm: false, cancel: true, content: '' }),
         () => resolve({ confirm: false, cancel: true, content: '' })
       )
     })
   }
 
+  const revision = ++dialogRevision
   const options = b === undefined ? (a || {}) : (b || {})
 
   settle({ confirm: false, cancel: true, content: '' })
+  dialogState.visible = false
 
   const editable = options.editable === true || options.mode === 'prompt'
   let mode = options.mode
@@ -148,16 +156,20 @@ export function openDialog(a, b) {
   dialogState.inputValue = typeof options.value === 'string' ? options.value : ''
 
   return new Promise(resolve => {
+    // 必须同步登记，连续 open 或跳转 reset 才能取消尚未执行的定时器。
+    resolver = resolve
     // 等一个宏任务再判定：同一帧内挂载的宿主（页面 onLoad 里调弹窗的常见时序）
     // 有机会先 registerDialogHost()，避免误降级成原生弹窗造成两套视觉。
     setTimeout(() => {
+      if (revision !== dialogRevision) return
       if (hasHostForCurrentPage()) {
-        resolver = resolve
         dialogState.visible = true
         return
       }
       // 无宿主：降级原生 showModal，绝不让调用方永久 await
-      resolve(openNativeFallback(options, editable, dialogState.showCancel))
+      openNativeFallback(options, editable, dialogState.showCancel).then(result => {
+        if (revision === dialogRevision) closeDialog(result)
+      })
     }, 0)
   })
 }
@@ -206,6 +218,7 @@ function openNativeFallback(options, editable, showCancel) {
  * @param {{confirm: boolean, cancel: boolean, content: string}} result
  */
 export function closeDialog(result) {
+  dialogRevision += 1
   dialogState.visible = false
   settle(result || { confirm: false, cancel: true, content: '' })
 }
@@ -224,6 +237,8 @@ export function closeDialog(result) {
  * 保证下一个页面不会看到上一次的标题 / 文案 / 输入框残留。
  */
 export function resetDialog() {
+  dialogRevision += 1
+  resetRevision += 1
   dialogState.visible = false
   dialogState.editable = false
   dialogState.required = false

@@ -10,7 +10,7 @@
   -->
   <view class="agreement-page">
     <!-- 远程模式：config.appInfo.agreements[].url 已配置部署地址时走这里 -->
-    <web-view v-if="remoteUrl" :src="remoteUrl"></web-view>
+    <web-view v-if="remoteUrl" :src="remoteUrl" @error="remoteFailed = true"></web-view>
 
     <!-- 内置模式：url 未配置时直接渲染本地正文，保证任何环境下入口都能打开 -->
     <view v-else class="agreement-body">
@@ -53,6 +53,7 @@
 
   /** 当前协议类型，默认隐私协议：type 参数缺失/非法时不至于白屏 */
   const type = ref(AGREEMENT_TYPE.PRIVACY)
+  const remoteFailed = ref(false)
 
   const content = computed(() => AGREEMENT_CONTENTS[type.value] || { blocks: [] })
   const version = AGREEMENT_META.version
@@ -60,9 +61,10 @@
   const company = AGREEMENT_META.company
 
   /** 配置了部署地址就走远程，否则用内置正文 */
-  const remoteUrl = computed(() => getAgreementEntry(type.value).url)
+  const remoteUrl = computed(() => remoteFailed.value ? '' : getAgreementEntry(type.value).url)
 
   onLoad((options) => {
+    uni.getNetworkType({ success: result => { if (result.networkType === 'none') remoteFailed.value = true } })
     const queryType = options && options.type
     type.value = AGREEMENT_CONTENTS[queryType] ? queryType : AGREEMENT_TYPE.PRIVACY
     uni.setNavigationBarTitle({ title: getAgreementEntry(type.value).title })

@@ -36,11 +36,11 @@
             v-for="tab in taskTabs"
             :key="tab.key"
             class="hdb__tab"
-            :class="activeStatus === tab.key ? 'hdb__tab--on' : ''"
+            :class="tab.active ? 'hdb__tab--on' : ''"
             @click="switchStatus(tab.key)"
           >
-            <text class="hdb__tab-label" :class="activeStatus === tab.key ? 'hdb__tab-label--on' : ''">{{ tab.label }}</text>
-            <text class="hdb__tab-count" :class="activeStatus === tab.key ? 'hdb__tab-count--on' : ''">{{ tabCountText(tab.value) }}</text>
+            <text class="hdb__tab-label" :class="tab.active ? 'hdb__tab-label--on' : ''">{{ tab.label }}</text>
+            <text class="hdb__tab-count" :class="tab.active ? 'hdb__tab-count--on' : ''">{{ tabCountText(tab.value) }}</text>
           </view>
         </view>
 
@@ -221,10 +221,12 @@
 
   // ---- 栏位 ----
   const taskTabs = computed(() => {
+    // 选中态随栏位数据一起更新，避免蒸汽模式 v-for 选择器在计数刷新后残留旧样式。
     return buildOverviewCards(stats.value, {
       hiddenKeys: getHiddenTaskTabKeys(accountRoleKey.value)
     }).map(card => ({
       key: card.key,
+      active: activeStatus.value === card.key,
       label: TASK_TAB_LABELS[card.key] || card.label,
       value: !stats.value.listAligned && (card.countFrom === 'list' || card.key === 'completed')
         ? listCountOf(card) : card.value,

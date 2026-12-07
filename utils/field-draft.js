@@ -3,19 +3,28 @@ import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
 
 const owners = new Map()
 let photoSequence = 0
+let draftSequence = 0
 
 /** A page owns its draft until unload, session change, or another instance opens it. */
 export function openFieldDraft(kind, scope) {
   const version = getSessionVersion()
-  const account = String(useUserStore().id ?? '')
-  const key = ['field-draft:v1', kind, account, scope].map(encodeURIComponent).join(':')
-  const owner = {}
-  const available = !!account && !!scope
-  if (available) owners.set(key, owner)
+  let account = String(useUserStore().id ?? '')
+  let key = ''
+  let disposed = false
+  const owner = { sequence: ++draftSequence }
   function active() {
-    return available && owners.get(key) === owner && version === getSessionVersion() &&
-      account === String(useUserStore().id ?? '')
+    if (disposed || version !== getSessionVersion() || !scope) return false
+    const currentAccount = String(useUserStore().id ?? '')
+    if (!account) account = currentAccount
+    if (!account || account !== currentAccount) return false
+    if (!key) {
+      key = ['field-draft:v1', kind, account, scope].map(encodeURIComponent).join(':')
+      const existing = owners.get(key)
+      if (!existing || existing.sequence < owner.sequence) owners.set(key, owner)
+    }
+    return owners.get(key) === owner
   }
+  active()
   return {
     active,
     read() {
@@ -33,6 +42,7 @@ export function openFieldDraft(kind, scope) {
       for (const photo of photos || []) removeDraftPhotoFile(photo)
     },
     dispose() {
+      disposed = true
       if (owners.get(key) === owner) owners.delete(key)
     }
   }

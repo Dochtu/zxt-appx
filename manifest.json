@@ -2,8 +2,8 @@
 	"name": "智巡通",
 	"appid": "__UNI__A2BDC73",
 	"description": "校园安全巡检 · uni-app x 蒸汽模式",
-	"versionName": "2.0.2",
-	"versionCode": "209",
+	"versionName": "2.0.4",
+	"versionCode": "211",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",

@@ -318,9 +318,11 @@
         uni.reLaunch({ url: HOME_PAGE })
       }
     }).catch(() => {
-      if (getToken() && !restorePushRedirect()) {
-        uni.reLaunch({ url: HOME_PAGE })
-      }
+      if (getToken()) alertDialog({
+        title: '用户信息加载失败',
+        content: '请检查网络后重新登录，以获取你的账号和业务身份。',
+        tone: 'warning'
+      })
     })
   }
 

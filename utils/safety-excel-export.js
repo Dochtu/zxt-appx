@@ -100,13 +100,15 @@ export function sanitizeFileName(name) {
   return text(name).replace(/[\\/:*?"<>|\r\n\t]/g, '').replace(/\s+/g, ' ').slice(0, 80)
 }
 
-/** 导出文件名：安全检查_日检表_20261010-0953.xlsx */
+let exportSequence = 0
+
+/** 每次导出使用独立文件，避免同一分钟覆盖。 */
 export function buildExportFileName(formKey, date = new Date()) {
   const form = getSafetyForm(formKey)
   const label = form ? form.name : '安全检查表'
   const d = date instanceof Date ? date : new Date(date)
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
-  return sanitizeFileName(`安全检查_${label}_${stamp}`) + '.xlsx'
+  return sanitizeFileName(`安全检查_${label}_${stamp}_${Date.now().toString(36)}-${String(++exportSequence).padStart(8, '0')}`) + '.xlsx'
 }
 
 /* =====================================================================
@@ -666,8 +668,8 @@ const EXPORT_KEEP_LIMIT = 5
 
 /** 从文件名尾部提取时间戳（YYYYMMDD-HHmm），用于判断新旧 */
 function extractExportStamp(name) {
-  const matched = /_(\d{8}-\d{4})\.xlsx$/i.exec(String(name || ''))
-  return matched ? matched[1] : ''
+  const matched = /_(\d{8}-\d{4})(?:_([a-z0-9]+-\d+))?\.xlsx$/i.exec(String(name || ''))
+  return matched ? matched[1] + (matched[2] || '') : ''
 }
 
 /**

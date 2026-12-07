@@ -13,7 +13,7 @@
 
     保留的三处关键设计（原注释标注过）：
     - `rowKeyOf` 用 recordId 而非行号：自动行按时间倒序重排时，用行号做 key 会让整表重绘
-    - `displayColumns` 只在**展示层**把「状态」列提到序号后；导出仍走 block.columns，纸面版式不变
+    - `displayColumns` 只在**展示层**把日检表「状态」、周巡表「销号情况」提到序号后；导出仍走 block.columns
     - 自动行不给删除，只给「查看」：它是任务链路的事实，删了下次进页还会回来
   -->
   <view class="sf" :class="(formKey === 'weekly' || formKey === 'daily') ? 'sf--uniform' : ''">
@@ -310,8 +310,8 @@
           <text v-if="model[block.key]" class="sf-check__tick">✓</text>
         </view>
         <view class="sf-check__copy">
-          <text class="sf-check__label">{{ readonly ? block.label : (block.title || block.label) }}</text>
-          <text v-if="!readonly && block.hint" class="sf-check__hint">{{ model[block.key] ? '已选择，点击可取消' : block.hint }}</text>
+          <text class="sf-check__label" :class="model[block.key] ? 'sf-check__label--selected' : ''">{{ readonly ? block.label : (block.title || block.label) }}</text>
+          <text v-if="!readonly && block.hint" class="sf-check__hint" :class="model[block.key] ? 'sf-check__hint--selected' : ''">{{ model[block.key] ? '已选择，点击可取消' : block.hint }}</text>
         </view>
       </view>
 
@@ -691,16 +691,17 @@
   }
 
   /**
-   * 展示用的列顺序：只在 App 展示层把「状态」列提到序号之后
+   * 展示用的列顺序：只在 App 展示层把日检表「状态」、周巡表「销号情况」提到序号之后
    * （schema 里它排最后是纸面版式要求，导出仍走 block.columns）。
    */
   function displayColumns(block) {
     // ★ 2026-11-17：先按当前数据过滤条件列 —— 日检表的「来源网格员」只在
     //   安全员汇总过网格员记录之后才出现，未汇总的表仍按附件 1-1 的 9 列展示。
     const cols = visibleTableColumns(block, rowsOf(block))
+    const statusKey = props.formKey === 'weekly' && block.key === 'issues' ? 'closed' : 'status'
     let statusIndex = -1
     for (let i = 0; i < cols.length; i += 1) {
-      if (cols[i] && cols[i].key === 'status') {
+      if (cols[i] && cols[i].key === statusKey) {
         statusIndex = i
         break
       }
@@ -1363,17 +1364,17 @@
   .sf-check {
     margin: 16rpx 0 0;
     padding: 24rpx;
-    border: 1rpx solid #e6ebf2;
+    border: 2rpx solid #16a34a;
     border-radius: 24rpx;
-    background-color: #ffffff;
+    background-color: #f0fdf4;
     display: flex;
     flex-direction: row;
     align-items: center;
   }
 
   .sf-check--selected {
-    border-color: #b8d1fa;
-    background-color: #eef4fe;
+    border-color: #15803d;
+    background-color: #15803d;
   }
 
   .sf-check--readonly {
@@ -1386,7 +1387,7 @@
     height: 40rpx;
     flex-shrink: 0;
     margin-right: 16rpx;
-    border: 1rpx solid #aab7c9;
+    border: 2rpx solid #16a34a;
     border-radius: 10rpx;
     background-color: #ffffff;
     display: flex;
@@ -1396,13 +1397,13 @@
   }
 
   .sf-check__indicator--on {
-    background-color: #1d6df2;
-    border-color: #1d6df2;
+    background-color: #ffffff;
+    border-color: #ffffff;
   }
 
   .sf-check__tick {
     font-size: 22rpx;
-    color: #ffffff;
+    color: #15803d;
   }
 
   .sf-check__copy {
@@ -1414,14 +1415,22 @@
   .sf-check__label {
     font-size: 28rpx;
     font-weight: 600;
-    color: #1f2533;
+    color: #166534;
+  }
+
+  .sf-check__label--selected {
+    color: #ffffff;
   }
 
   .sf-check__hint {
     margin-top: 8rpx;
     font-size: 22rpx;
     line-height: 34rpx;
-    color: #5f6b7d;
+    color: #166534;
+  }
+
+  .sf-check__hint--selected {
+    color: #ffffff;
   }
 
   .sf-signs {

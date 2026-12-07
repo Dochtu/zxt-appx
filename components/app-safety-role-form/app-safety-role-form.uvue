@@ -80,7 +80,7 @@
           @click="!isButtonDisabled(button) && onAction(button.action)"
         >
           <app-icon v-if="isDailyForm && rowIndex === 0" :name="button.action === 'exportExcel' ? 'share' : 'list'" :size="28" color="#5f6b7d" />
-          <text class="srf__btn-text" :class="[buttonClass(button) === 'srf__btn--primary' ? 'srf__btn-text--primary' : 'srf__btn-text--ghost', isDailyForm && rowIndex === 0 ? 'srf__btn-text--utility' : '']">{{ buttonLabel(button) }}</text>
+          <text class="srf__btn-text" :class="[buttonClass(button) === 'srf__btn--ghost' ? 'srf__btn-text--ghost' : 'srf__btn-text--primary', isDailyForm && rowIndex === 0 ? 'srf__btn-text--utility' : '']">{{ buttonLabel(button) }}</text>
         </view>
       </view>
     </view>
@@ -288,6 +288,7 @@
   }
 
   function buttonClass(button) {
+    if (button && button.action === 'submit' && isDailyForm.value && page.model.zeroReport) return 'srf__btn--success'
     const style = (button && button.style) || 'ghost'
     return style === 'primary' ? 'srf__btn--primary' : 'srf__btn--ghost'
   }
@@ -488,6 +489,11 @@
 
   .srf__btn--primary {
     background-color: #1d6df2;
+    margin-right: 0;
+  }
+
+  .srf__btn--success {
+    background-color: #15803d;
     margin-right: 0;
   }
 

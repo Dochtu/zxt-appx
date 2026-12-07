@@ -1,7 +1,8 @@
 <template>
   <view class="aua" :style="avatarStyle">
+    <!-- 姓名常驻底层：历史透明头像、图片加载中或加载失败时都能显示。 -->
+    <text class="aua__name" :style="nameStyle">{{ layout.text }}</text>
     <image v-if="showImage" class="aua__image" :src="src" mode="aspectFill" @error="handleImageError" />
-    <text v-else class="aua__name" :style="nameStyle">{{ layout.text }}</text>
   </view>
 </template>
 
@@ -36,6 +37,7 @@
 
 <style lang="scss">
   .aua {
+    position: relative;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
@@ -44,6 +46,9 @@
   }
 
   .aua__image {
+    position: absolute;
+    left: 0;
+    top: 0;
     width: 100%;
     height: 100%;
   }

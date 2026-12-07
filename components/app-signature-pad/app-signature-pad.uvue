@@ -470,8 +470,9 @@
     popupLastPoint = null
     if (!ctx2d) return
     try {
-      // 已按 dpr scale，clearRect 用 CSS 坐标
-      ctx2d.clearRect(0, 0, canvasCssWidth + PEN_WIDTH, canvasCssHeight + PEN_WIDTH)
+      // Android 蒸汽模式的 clearRect 未按绘制 scale 放大清除范围，CSS 尺寸只能擦掉部分笔迹。
+      // 用完整表面像素覆盖；遵循变换的端即使多清一圈，也会裁在当前画布内。
+      ctx2d.clearRect(0, 0, canvasAttrW.value + PEN_WIDTH, canvasAttrH.value + PEN_WIDTH)
     } catch (e) {
       // 清不掉就交给下一次重置
     }

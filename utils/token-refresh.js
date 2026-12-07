@@ -57,7 +57,8 @@ function authError(body, statusCode, fallbackMessage) {
   const raw = data.authFailReason
   const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : ''
   const error = new Error((body && body.msg) || fallbackMessage)
-  error.authFailReason = KNOWN_REASONS.indexOf(normalized) !== -1 ? normalized : 'EXPIRED'
+  error.authFailReason = KNOWN_REASONS.indexOf(normalized) !== -1 ? normalized
+    : (Number(body && body.code) === 4011 || statusCode === 4011 ? 'KICKED_OUT' : 'EXPIRED')
   error.bizCode = Number(body && body.code) || statusCode || 401
   return error
 }
@@ -138,7 +139,14 @@ export function refreshAccessToken() {
         }
         // 标准契约要求返回新 refresh_token（轮换）。后端灰度期若沿用旧值，
         // 这里不打断现有会话，仍以旧 refresh token 继续，避免用户无故掉线。
-        setCredentials(access, refresh || current, sessionVersion)
+        try {
+          setCredentials(access, refresh || current, sessionVersion)
+        } catch (cause) {
+          const error = new Error('登录凭证保存失败，请检查设备空间后重试')
+          error.networkError = true
+          reject(error)
+          return
+        }
         // 联调观测点：logcat 过滤 [token-refresh]。并发 401 场景下本条只应出现一次，
         // 若出现多次说明 single-flight 失效，一次性轮换的 refresh token 会被并发打爆。
         console.log('[token-refresh] 续期成功' +

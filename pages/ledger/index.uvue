@@ -34,7 +34,7 @@
       </scroll-view>
 
       <view class="lg__filter-row">
-        <view class="lg__date-picker" @click="showDatePicker = true">
+        <view class="lg__date-picker" @click="openDatePicker">
           <text class="lg__date-icon">▾</text>
           <text class="lg__date-value">{{ dateRangeLabel }}</text>
         </view>
@@ -95,7 +95,10 @@
         </view>
       </view>
 
-      <view v-if="!hasMore && rows.length" class="lg__status">
+      <view v-if="appendError" class="lg__status" @click="loadMore">
+        <text class="lg__status-text lg__status-text--error">加载失败，点击重试</text>
+      </view>
+      <view v-else-if="!hasMore && rows.length" class="lg__status">
         <text class="lg__status-text">没有更多了</text>
       </view>
     </scroll-view>
@@ -105,28 +108,28 @@
         <text class="lg__picker-title">选择时间范围</text>
 
         <view class="lg__picker-quick">
-          <view class="lg__quick-btn" :class="isAllTime ? 'lg__quick-btn--on' : ''" @click="pickAllTime">
-            <text class="lg__quick-text" :class="isAllTime ? 'lg__quick-text--on' : ''">全部时间</text>
+          <view class="lg__quick-btn" :class="pendingAllTime ? 'lg__quick-btn--on' : ''" @click="pickAllTime">
+            <text class="lg__quick-text" :class="pendingAllTime ? 'lg__quick-text--on' : ''">全部时间</text>
           </view>
-          <view class="lg__quick-btn" :class="dateRange.preset === 'week' ? 'lg__quick-btn--on' : ''" @click="pickPreset('week')">
-            <text class="lg__quick-text" :class="dateRange.preset === 'week' ? 'lg__quick-text--on' : ''">近 7 天</text>
+          <view class="lg__quick-btn" :class="pendingDateRange.preset === 'week' ? 'lg__quick-btn--on' : ''" @click="pickPreset('week')">
+            <text class="lg__quick-text" :class="pendingDateRange.preset === 'week' ? 'lg__quick-text--on' : ''">近 7 天</text>
           </view>
-          <view class="lg__quick-btn" :class="dateRange.preset === 'month' ? 'lg__quick-btn--on' : ''" @click="pickPreset('month')">
-            <text class="lg__quick-text" :class="dateRange.preset === 'month' ? 'lg__quick-text--on' : ''">近 30 天</text>
+          <view class="lg__quick-btn" :class="pendingDateRange.preset === 'month' ? 'lg__quick-btn--on' : ''" @click="pickPreset('month')">
+            <text class="lg__quick-text" :class="pendingDateRange.preset === 'month' ? 'lg__quick-text--on' : ''">近 30 天</text>
           </view>
         </view>
 
         <view class="lg__picker-row">
           <text class="lg__picker-label">开始日期</text>
-          <picker mode="date" :value="dateRange.beginDate" @change="onBeginDate">
-            <text class="lg__picker-value">{{ dateRange.beginDate || '不限' }}</text>
+          <picker mode="date" :value="pendingDateRange.beginDate" @change="onBeginDate">
+            <text class="lg__picker-value">{{ pendingDateRange.beginDate || '不限' }}</text>
           </picker>
         </view>
 
         <view class="lg__picker-row">
           <text class="lg__picker-label">结束日期</text>
-          <picker mode="date" :value="dateRange.endDate" @change="onEndDate">
-            <text class="lg__picker-value">{{ dateRange.endDate || '不限' }}</text>
+          <picker mode="date" :value="pendingDateRange.endDate" @change="onEndDate">
+            <text class="lg__picker-value">{{ pendingDateRange.endDate || '不限' }}</text>
           </picker>
         </view>
 
@@ -183,6 +186,9 @@
   let loadSeq = 0
   const loadError = ref(false)
   const showDatePicker = ref(false)
+  const appendError = ref(false)
+  const pendingDateRange = reactive({ beginDate: '', endDate: '', preset: '' })
+  const pendingAllTime = computed(() => !pendingDateRange.beginDate && !pendingDateRange.endDate)
 
   const dateRange = reactive({
     beginDate: '',
@@ -208,35 +214,41 @@
     refresh()
   }
 
+  function openDatePicker() {
+    Object.assign(pendingDateRange, dateRange)
+    showDatePicker.value = true
+  }
+
   function pickAllTime() {
-    dateRange.beginDate = ''
-    dateRange.endDate = ''
-    dateRange.preset = ''
+    pendingDateRange.beginDate = ''
+    pendingDateRange.endDate = ''
+    pendingDateRange.preset = ''
   }
 
   function pickPreset(key) {
     if (key === 'week') {
-      dateRange.beginDate = offsetDate(7)
-      dateRange.endDate = todayStr()
-      dateRange.preset = 'week'
+      pendingDateRange.beginDate = offsetDate(7)
+      pendingDateRange.endDate = todayStr()
+      pendingDateRange.preset = 'week'
     } else if (key === 'month') {
-      dateRange.beginDate = offsetDate(30)
-      dateRange.endDate = todayStr()
-      dateRange.preset = 'month'
+      pendingDateRange.beginDate = offsetDate(30)
+      pendingDateRange.endDate = todayStr()
+      pendingDateRange.preset = 'month'
     }
   }
 
   function onBeginDate(e) {
-    dateRange.beginDate = e.detail.value
-    dateRange.preset = ''
+    pendingDateRange.beginDate = e.detail.value
+    pendingDateRange.preset = ''
   }
 
   function onEndDate(e) {
-    dateRange.endDate = e.detail.value
-    dateRange.preset = ''
+    pendingDateRange.endDate = e.detail.value
+    pendingDateRange.preset = ''
   }
 
   function confirmDate() {
+    Object.assign(dateRange, pendingDateRange)
     showDatePicker.value = false
     refresh()
   }
@@ -279,6 +291,7 @@
   async function load(append = false) {
     const seq = ++loadSeq
     loading.value = true
+    appendError.value = false
     const targetPage = append ? pageNum.value + 1 : 1
 
     try {
@@ -308,8 +321,11 @@
     } catch (error) {
       if (seq !== loadSeq) return
       console.error('[ledger] 我发布的任务取数失败:', error)
-      hasMore.value = false
-      if (!append) loadError.value = true
+      if (append) appendError.value = true
+      else {
+        hasMore.value = false
+        loadError.value = true
+      }
     } finally {
       if (seq === loadSeq) loading.value = false
     }

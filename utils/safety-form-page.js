@@ -47,7 +47,7 @@ import {
 import { CHECK_ROWS_REFRESH_EVENT } from '@/utils/safety-check-rows'
 import { useUserStore } from '@/store'
 import { openDialog } from '@/utils/app-dialog'
-import { getSessionVersion } from '@/utils/auth'
+import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
 
 /** 草稿存储键前缀：带版本号，将来模型结构变了可以直接换前缀，不必写迁移 */
 const DRAFT_PREFIX = 'safety-form-draft:v1:'
@@ -526,6 +526,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
 
 /** 提交并流转：POST /inspectionForm/submit。 */
       async onSubmit() {
+        if (this.sessionVersion !== getSessionVersion()) return
         if (!this.formKey || this.submitting || this.formReadonly) return
         // 前置检查含**确认弹窗**（周期一致性 / 汇总前置），在途时再点一次会开出第二个弹窗
         if (this.preSubmitBusy) return
@@ -555,6 +556,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
         //    报告周期是否就是本周、以及本周日检表是否都已确认。
         if (!(await this.confirmPeriodAlignment())) return
         if (!(await this.confirmAggregateReady())) return
+        if (this.sessionVersion !== getSessionVersion()) return
 
         // ② 客户端校验：报**全部**问题，不让用户逐轮试错
         const errors = validateSafetyForm(this.formKey, this.model)
@@ -590,7 +592,14 @@ export function createSafetyPageMixin(defaultRoleKey) {
         } catch (error) {
           uni.hideLoading()
           this.submitting = false
+          if (this.sessionVersion !== getSessionVersion() || (error && error.sessionChanged)) return
           console.error('[safety-form-page] 提交失败:', error)
+          // 明确的客户端业务拒绝允许修正正文；网络错误和服务端异常保留重试身份。
+          const code = Number(error && (error.bizCode || error.statusCode))
+          if (this.formKey === FORM_KEY.DAILY && code >= 400 && code < 500 && code !== 408 && code !== 429) {
+            delete this.model.clientSubmissionId
+            delete this.model.clientSubmissionContent
+          }
           this.persistDraft(true)
           if (error && error.localDraftFailed) {
             this.notify(error.message)
@@ -611,6 +620,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
 
         uni.hideLoading()
         this.submitting = false
+        if (this.sessionVersion !== getSessionVersion()) return
 
         if (this.formKey === FORM_KEY.DAILY && result && (
             (result.clientSubmissionId && result.clientSubmissionId !== sentPayload.clientSubmissionId)
@@ -620,8 +630,8 @@ export function createSafetyPageMixin(defaultRoleKey) {
           this.alert({ title: '未确认本次提交', content: '服务器返回了其他提交的记录或不完整的重复回执。请核对「我的记录」，本次草稿已保留；同日多张需要后端支持。', tone: 'warning' })
           return
         }
-        if (this.formKey === FORM_KEY.DAILY && (!this.readId(result && result.formId)
-            || [FORM_STATUS.SUBMITTED, FORM_STATUS.CONFIRMED, FORM_STATUS.ARCHIVED].indexOf(this.readStatus(result && result.formStatus)) === -1)) {
+        if (!this.readId(result && result.formId)
+            || [FORM_STATUS.SUBMITTED, FORM_STATUS.CONFIRMED, FORM_STATUS.ARCHIVED].indexOf(this.readStatus(result && result.formStatus)) === -1) {
           // 多张并存时不能拿「当天最新一张」猜测本次提交结果。
           this.persistDraft(true)
           this.alert({ title: '提交回执不完整', content: '请先到「我的记录」核对本次提交。当前草稿已保留，核对前请勿新建另一份重复提交。', tone: 'warning' })
@@ -641,16 +651,6 @@ export function createSafetyPageMixin(defaultRoleKey) {
           return
         }
         this.applyWriteResult(result)
-        // ★ 写接口若只回 R.ok() 而没带 formId / formStatus，本地状态仍停在「未提交」：
-        //   formReadonly 取不到状态 → 表单还能编辑 → 再点一次提交会按「新建」再建一条。
-        //   这种情况下必须回问一次服务端真值，不能靠「后端一定会回 VO」这个假设。
-        if (!this.remoteFormStatus && !this.remoteFormId) {
-          try {
-            await this.hydrateRemoteForm({ force: true })
-          } catch (error) {
-            console.warn('[safety-form-page] 提交成功但返回体缺状态，回查服务端状态失败:', error)
-          }
-        }
         // ⑤ 提交成功才清草稿 —— 本文件头第 2 条约束到这里才真正落地
         this.clearDraft()
         this.showSubmitResult(result)
@@ -661,18 +661,38 @@ export function createSafetyPageMixin(defaultRoleKey) {
        * ★ 不重新提交、也不自动覆盖 —— 冲突意味着别人已经改过，自动重发会静默吞掉对方的修改。
        */
       async handleSubmitConflict() {
-        // 清掉本机状态，hydrate 才会真的去问服务端（并且一定会带回新的 version）
-        this.remoteFormStatus = ''
-        this.remoteVersion = ''
-        this.model.formStatus = ''
-        this.model.formVersion = ''
-        this.hydratedFor = ''
-        await this.hydrateRemoteForm({ force: true })
-        this.alert({
-          title: '内容已更新',
-          content: '该记录已被其他人更新，已为你加载最新状态。请核对后再提交。',
-          tone: 'warning'
-        })
+        const formId = this.remoteFormId
+        if (!formId) {
+          this.alert({ title: '记录发生冲突', content: '请到「我的记录」核对本次提交，当前草稿已保留。', tone: 'warning' })
+          return
+        }
+        const seq = ++this.hydrateSeq
+        this.hydrating = true
+        try {
+          const detail = await getInspectionFormDetail(formId, { silent: true })
+          if (seq !== this.hydrateSeq || this.sessionVersion !== getSessionVersion()) return
+          const parsed = parseSafetyForm(this.formKey, detail && detail.contentJson)
+          const version = this.readId(detail && detail.version)
+          const status = this.readStatus(detail && detail.formStatus)
+          if (!parsed || !version || !status || this.readId(detail.formId || detail.id) !== formId) {
+            throw new Error('表单详情不完整')
+          }
+          this.remoteFormId = formId
+          this.remoteFormStatus = status
+          this.remoteVersion = version
+          this.model = Object.assign(parsed, { formId, formStatus: status, formVersion: version })
+          delete this.model.clientSubmissionId
+          delete this.model.clientSubmissionContent
+          this.remoteContentPending = false
+          this.persistDraft(true)
+          this.alert({ title: '内容已更新', content: '已加载这份记录的最新内容，请核对后再提交。', tone: 'warning' })
+        } catch (error) {
+          if (seq === this.hydrateSeq && this.sessionVersion === getSessionVersion()) {
+            this.alert({ title: '未能加载最新记录', content: '当前草稿和版本已保留，请稍后重试或到「我的记录」核对。', tone: 'warning' })
+          }
+        } finally {
+          if (seq === this.hydrateSeq) this.hydrating = false
+        }
       },
 
       /**
@@ -793,6 +813,8 @@ export function createSafetyPageMixin(defaultRoleKey) {
       },
 
       buildWritePayload(contentJson) {
+        // 周/月表也要守住会话边界，不能只依赖日检表保存草稿时的校验。
+        if (this.sessionVersion !== getSessionVersion()) throw createSessionChangedError()
         const payload = {
           formKey: this.formKey,
           // 提交身份。后端据此校验"当前账号是否具备该身份"，所以不能猜、不能写死

@@ -30,7 +30,8 @@
   let pageReady = false
   let disposed = false
 
-  const holdMs = getToken() && !needAgreementGuide() ? 0 : 1200
+  // 冷启动统一保留展示时长；hold 为 0 会在 setup 中取消内容淡入定时器，导致加载画面不可见。
+  const holdMs = 1200
   beginSplash()
 
   function handleAnimationFinished() {

@@ -52,7 +52,7 @@ function pickStatsSource(res) {
       item.mine ||
       item.published ||
       item.responsible ||
-      item['mine.total'] ||
+      item['mine.total'] !== undefined ||
       item['published.total'] ||
       item['responsible.total']
     )
@@ -199,7 +199,7 @@ export function createUnknownTaskStats() {
  * @returns {{unprocessed:number, pending:number, overdue:number, completedDirect:(number|null), total:(number|null)}}
  */
 function readMineGroup(source) {
-  const hasMine = Boolean(source && (source.mine || source['mine.total']))
+  const hasMine = Boolean(source && (source.mine || source['mine.total'] !== undefined))
 
   if (hasMine) {
     return {
@@ -358,8 +358,9 @@ const inflight = new Map()
  * @returns {Promise<Object>} normalizeTaskStats 的结果；请求失败返回全零（不抛出，页面无需兜底）
  */
 export async function getTaskStats(params, overviewOnly = false) {
+  const sessionVersion = getSessionVersion()
   const effectiveParams = normalizeFilterParams(params === undefined ? currentFilter : params)
-  const key = getSessionVersion() + '|' + filterKeyOf(effectiveParams) + '|' + overviewOnly
+  const key = sessionVersion + '|' + filterKeyOf(effectiveParams) + '|' + overviewOnly
 
   if (inflight.has(key)) return inflight.get(key)
 
@@ -367,6 +368,8 @@ export async function getTaskStats(params, overviewOnly = false) {
     console.error('[task-stats] 统计请求失败', error)
     return null
   }).then(async res => {
+    // 请求层拒绝旧会话后，不得把这次失败降级为新账号的补查请求。
+    if (sessionVersion !== getSessionVersion()) return createUnknownTaskStats()
     const source = pickStatsSource(res)
     const aligned = source.countBasis === 'myList' &&
       ['unprocessed', 'pending', 'completed', 'overdue'].every(status => {
@@ -379,7 +382,9 @@ export async function getTaskStats(params, overviewOnly = false) {
       stats.mine.completed = null
       return stats
     }
-    return withCompleted(stats, await getCompletedCounts(effectiveParams))
+    const completed = await getCompletedCounts(effectiveParams)
+    if (sessionVersion !== getSessionVersion()) return createUnknownTaskStats()
+    return withCompleted(stats, completed)
   })
 
   inflight.set(key, promise)

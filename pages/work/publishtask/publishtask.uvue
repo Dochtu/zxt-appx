@@ -41,20 +41,20 @@
     <view id="publish-point" class="checkpoint-fallback-section">
       <view class="section-row">
         <text class="row-label">检查点<text class="field-req">*</text></text>
-        <view class="row-value">
-          <text class="checkpoint-fallback-value text-ellipsis">{{ checkpointFallbackText }}</text>
-          <view class="checkpoint-pick-btn" @click="openCheckpointPicker">
-            <app-icon name="search" :size="32" color="#1d6df2" />
-            <text class="checkpoint-pick-text">选择检查点</text>
-          </view>
-        </view>
+        <text class="checkpoint-fallback-value">{{ checkpointFallbackText }}</text>
       </view>
-        <view class="scan-btn-inline" @click="onScanTap">
-          <app-icon name="scan" :size="40" color="#1d6df2" />
+      <view class="checkpoint-actions">
+        <view class="checkpoint-action-btn checkpoint-scan-btn" @click="onScanTap">
+          <app-icon name="scan" :size="32" color="#1d6df2" />
           <text class="scan-btn-text">扫一扫</text>
         </view>
+        <view class="checkpoint-action-btn" @click="openCheckpointPicker">
+          <app-icon name="search" :size="32" color="#1d6df2" />
+          <text class="checkpoint-pick-text">选择检查点</text>
+        </view>
+      </view>
       <text class="section-tip">
-        无法扫码时可在此手动选择检查点，用于自动带出楼宇、房间用途与责任人信息；未选检查点无法提交。
+        扫码或选择检查点后自动带出楼宇、房间用途与人员信息；未选检查点无法提交。
       </text>
     </view>
 
@@ -134,7 +134,11 @@
          格式/大小/张数的约束必须写在界面上 —— 否则用户只能靠"传失败"来反推规则。 -->
     <view id="publish-photos" class="upload-section">
       <view class="section-title">
-        <text class="section-title-text">上传照片<text v-if="isNoHazard" class="field-opt">选填</text><text v-else class="field-req">*</text></text>
+        <view class="field-label">
+          <text class="section-title-text">上传照片</text>
+          <text v-if="isNoHazard" class="field-opt">选填</text>
+          <text v-else class="field-req">*</text>
+        </view>
         <!-- #ifndef APP-IOS -->
         <view v-if="uploadedPhotos.length && !isNoHazard" class="ai-analyze-btn" @click="analyzeUploadedPhotos">
           <app-icon name="gear" :size="32" color="#1d6df2" />
@@ -170,7 +174,10 @@
     <!-- 检查项标签（该检查点在后台检查点管理模块中配置的检查要点标签项） -->
     <view v-if="tagSectionVisible && !isNoHazard" class="tag-section">
       <view class="tag-section-head">
-        <text class="tag-section-title">检查项标签<text class="field-opt">选填</text></text>
+        <view class="field-label">
+          <text class="tag-section-title">检查项标签</text>
+          <text class="field-opt">选填</text>
+        </view>
         <text v-if="requiredTagCount > 0" class="tag-required-badge">必查 {{ requiredTagCount }}</text>
       </view>
       <view class="tag-list">
@@ -216,7 +223,10 @@
 
     <!-- 严重等级 -->
     <view v-if="!isNoHazard" id="publish-level" class="severity-section">
-      <text class="row-label row-label--block">问题严重等级<text v-if="isNoHazard" class="field-opt">选填</text><text v-else class="field-req">*</text></text>
+      <view class="field-label row-label--block">
+        <text class="row-label">问题严重等级</text>
+        <text class="field-req">*</text>
+      </view>
       <view class="severity-levels">
         <view
           v-for="lv in severityOptions"
@@ -234,13 +244,9 @@
     <view id="publish-assignee" class="assignee-section">
       <view class="assignee-section-head">
         <text class="assignee-section-title">人员信息</text>
-        <view class="scan-btn-inline" @click="onScanTap">
-          <app-icon name="scan" :size="40" color="#1d6df2" />
-          <text class="scan-btn-text">扫码填充</text>
-        </view>
       </view>
       <text class="section-tip assignee-section-tip">
-        输入姓名后从下拉列表中选择对应人员。任务将派发给所选的「责任人」；现场无二维码或扫码失败也可直接手填。
+        选择检查点后可自动带出人员，也可输入姓名后从下拉列表中选择。任务将派发给所选的「责任人」。
       </text>
 
       <view v-for="(p, pIndex) in persons" :key="p.type" class="assignee-row" :class="pIndex > 0 ? 'assignee-row--gap' : ''">
@@ -300,7 +306,10 @@
     <!-- 上报安全处 -->
     <view v-if="!isNoHazard" class="safety-section">
       <view class="section-row">
-        <text class="row-label">上报安全处<text class="field-opt">选填</text></text>
+        <view class="field-label">
+          <text class="row-label">上报安全处</text>
+          <text class="field-opt">选填</text>
+        </view>
         <view class="row-value">
           <view class="custom-switch" :class="{ 'custom-switch--on': isReported === 1 }" @click="toggleReported">
             <view class="custom-switch-handle" :class="{ 'custom-switch-handle--on': isReported === 1 }" />
@@ -310,10 +319,13 @@
       <text class="section-tip">默认关闭；隐患类型选「消防设施隐患」时会自动开启。开启后整改任务同步上报至安全处审核</text>
     </view>
 
-    <!-- 专项检查 -->
-    <view class="issue-type-section">
+    <!-- 专项检查入口暂不展示，保留已有草稿的关联信息 -->
+    <view v-if="specialCheckEnabled || specialCheckId" class="issue-type-section">
       <view class="section-row">
-        <text class="row-label">专项检查<text class="field-opt">选填</text></text>
+        <view class="field-label">
+          <text class="row-label">专项检查</text>
+          <text class="field-opt">选填</text>
+        </view>
         <picker
           :value="specialCheckIndex"
           :range="specialCheckList"
@@ -329,21 +341,41 @@
       </view>
     </view>
 
+    <view v-if="specialCheckId" class="section-row" @click="clearSpecialCheck">
+      <text class="checkpoint-pick-text">清除专项检查关联</text>
+    </view>
+
     <!-- 截止时间 -->
     <view v-if="!isNoHazard" class="deadline-section">
-      <view class="section-row">
-        <text class="row-label">截止时间<text class="field-req">*</text></text>
-        <view class="row-value">
-          <picker mode="date" :value="deadlineDate" @change="onDeadlineDateChange">
-            <text class="deadline-time">{{ deadlineDate }}</text>
+      <view class="field-label">
+        <text class="row-label">截止时间</text>
+        <text class="field-req">*</text>
+      </view>
+      <view class="deadline-fields">
+        <view class="deadline-field">
+          <text class="deadline-field-label">日期</text>
+          <picker class="deadline-picker" mode="date" fields="day" :value="deadlineDate" @change="onDeadlineDateChange">
+            <view class="deadline-picker-value">
+              <text class="deadline-time">{{ deadlineDate }}</text>
+              <app-icon name="down" :size="24" color="#5f6b7d" />
+            </view>
           </picker>
-          <picker mode="time" :value="deadlineTime" @change="onDeadlineTimeChange">
-            <text class="deadline-time deadline-time--gap">{{ deadlineTime }}</text>
+        </view>
+        <view class="deadline-field deadline-field--time">
+          <text class="deadline-field-label">时间</text>
+          <picker class="deadline-picker" mode="time" :value="deadlineTime" @change="onDeadlineTimeChange">
+            <view class="deadline-picker-value">
+              <text class="deadline-time">{{ deadlineTime }}</text>
+              <app-icon name="down" :size="24" color="#5f6b7d" />
+            </view>
           </picker>
         </view>
       </view>
-      <text class="section-tip">默认截止时间为北京时间当天 24:00（次日 00:00），可手动修改。</text>
+      <text class="section-tip">点击日期或时间选择；默认截止时间为北京时间当天 24:00（次日 00:00）。</text>
     </view>
+
+    <!-- 滚动内容与固定底栏同步预留系统导航区域 -->
+    <view class="bottom-safe-area" />
 
     <!-- 底部操作 -->
     <view class="bottom-action">
@@ -351,6 +383,7 @@
       <view class="submit-btn" @click="handleSubmit">
         <text class="submit-btn-text">{{ isNoHazard ? '提交检查记录' : '提交整改任务' }}</text>
       </view>
+      <view class="bottom-safe-area" />
     </view>
 
     <!-- 隐藏 Canvas（水印）：★ 已停用。2026-11-03 起水印由后端合成，
@@ -456,7 +489,7 @@
   // 等级展示统一走 hazardLevelDisplay：**以字典码值为准**取中文名（文案仅兜底），
   // 这样字典 dictLabel 无论写成「事故重大隐患」还是「重大风险」，界面都显示
   // 「重大事故隐患」这一现行口径（见 utils/safety-forms.js#HAZARD_LEVELS）。
-  import { hazardLevelDisplay, HAZARD_LEVELS } from '@/utils/safety-forms'
+  import { hazardLevelDisplay, HAZARD_LEVELS, normalizeHazardLevel } from '@/utils/safety-forms'
   import { scanPointQr, getCheckpointTagItems } from '@/api/checkpoint'
   import { openFieldDraft, keepDraftPhoto, sendDraftPhoto, removeDraftPhotoFile } from '@/utils/field-draft'
   import { scanAndDispatch } from '@/utils/app-scan'
@@ -540,7 +573,7 @@
   function resolvePhotoSize(path, knownSize) {
     if (typeof knownSize === 'number' && knownSize > 0) return Promise.resolve(knownSize)
     return new Promise(resolve => {
-      uni.getFileInfo({
+      uni.getFileSystemManager().getFileInfo({
         filePath: path,
         success: res => resolve(res.size || 0),
         fail: () => resolve(0)
@@ -805,6 +838,7 @@
   const selectedTagName = ref('')
   const tagMatchHint = ref('')
 
+  const specialCheckEnabled = false
   const specialCheckList = ref([])
   const specialCheckId = ref(null)
   const specialCheckName = ref('')
@@ -1028,14 +1062,22 @@
 
   watch(reportSnapshot, saveReportQuietly, { deep: true })
 
-  onLoad(() => {
+  onLoad(async () => {
+    const session = getSessionVersion()
+    if (!useUserStore().id) {
+      try { await useUserStore().getInfo() } catch (error) {
+        uni.showToast({ title: '账号信息加载失败，请返回后重试', icon: 'none' })
+        return
+      }
+    }
+    if (pageUnloaded || session !== getSessionVersion()) return
     draft = openFieldDraft('publish', 'current')
     try { restoreReport() } catch (error) {
       uni.showToast({ title: '无法读取本机巡检草稿', icon: 'none' })
     }
     loadWatermarkUserInfo()
     loadIssueEnums()
-    loadSpecialCheckList(false)
+    if (specialCheckEnabled || specialCheckId.value) loadSpecialCheckList(false)
     resolvePublishRole()
     consumeStartupPayload()
   })
@@ -1043,7 +1085,7 @@
   // 账号身份变化后本页未必会被重新创建（各 tab 有独立页面栈），
   // 发布身份要跟着 store 走，否则「由谁下发」会停在旧身份。
   onShow(() => {
-    if (draft && !draft.active()) {
+    if (draft && useUserStore().id && !draft.active()) {
       uni.reLaunch({ url: '/pages/home/index' })
       return
     }
@@ -1302,17 +1344,15 @@
   // ---------- 严重等级 ----------
   function severityBtnClass(key) {
     const active = severityLevel.value === key
-    return {
-      'severity-btn--active': active && key !== MAJOR_RISK_CODE,
-      'severity-btn--danger': active && key === MAJOR_RISK_CODE
-    }
+    const level = normalizeHazardLevel(key === 'E' ? MAJOR_RISK_CODE : key) || 'general'
+    return ['severity-btn--' + level, active ? 'severity-btn--' + level + '-active' : '']
   }
 
   function severityBtnTextClass(key) {
     const active = severityLevel.value === key
-    return {
-      'severity-btn-text--active': active
-    }
+    const level = normalizeHazardLevel(key === 'E' ? MAJOR_RISK_CODE : key) || 'general'
+    if (active) return level === 'relatively_major' ? 'severity-btn-text--warning-active' : 'severity-btn-text--active'
+    return 'severity-btn-text--' + level
   }
 
   function onSeveritySelect(level) {
@@ -1473,7 +1513,9 @@
       if (ext && PHOTO_ALLOWED_EXTS.indexOf(ext) < 0) {
         rejected.push({
           index: i,
-          reason: '格式不支持（' + ext.toUpperCase() + '），仅支持 ' + PHOTO_FORMAT_TEXT
+          reason: ['heic', 'heif'].indexOf(ext) !== -1
+            ? 'iPhone 原图为 HEIC 格式，请重新拍照或选择 JPG / PNG 照片'
+            : '格式不支持（' + ext.toUpperCase() + '），仅支持 ' + PHOTO_FORMAT_TEXT
         })
         continue
       }
@@ -1896,6 +1938,21 @@
     const cp = normalizeCheckpoint(rawCheckpoint || {})
     const isSameCheckpoint = String(cp.checkpointId || '') === String(checkpointId.value || '')
 
+    if (!isSameCheckpoint) {
+      unitName.value = ''
+      checkpointName.value = ''
+      buildingName.value = ''
+      buildingId.value = ''
+      buildingFloor.value = ''
+      roomNum.value = ''
+      checkpointLocation.value = ''
+      pointPurpose.value = ''
+      pointPurposeId.value = ''
+      pointLevelId.value = ''
+      checkInspection.value = ''
+      statue.value = ''
+      maintainer.value = ''
+    }
     checkpointId.value = cp.checkpointId || checkpointId.value
     unitName.value = cp.unitName || cp.deptName || unitName.value
     checkpointName.value = cp.checkpointName || checkpointName.value
@@ -2107,7 +2164,7 @@
       }
 
       // 类型字典为空即视为失败：提交时需要它，空着不提示只会让用户以为界面坏了
-      issueEnumsState.value = issueCategories.length ? 'ok' : 'failed'
+      issueEnumsState.value = issueCategories.length && issueLevels.length ? 'ok' : 'failed'
     } catch (e) {
       // 字典取数失败：等级/类型保持空，提交时会被必填校验拦住；
       // 状态置 failed，下拉面板会显示「加载失败，点此重试」而不是空框
@@ -2116,6 +2173,12 @@
   }
 
   // ---------- 专项检查 ----------
+  function clearSpecialCheck() {
+    specialCheckId.value = null
+    specialCheckName.value = ''
+    specialCheckIndex.value = -1
+  }
+
   async function loadSpecialCheckList(force) {
     if (specialCheckLoading.value) return
     if (!force && specialCheckList.value.length) return
@@ -2486,6 +2549,13 @@
       uni.showToast({ title: photoBusy.value ? '请等待照片处理完成' : '请重试或删除尚未上传的照片', icon: 'none' })
       return
     }
+    if (!isNoHazard.value && issueEnumsState.value !== 'ok') {
+      await loadIssueEnums()
+      if (issueEnumsState.value !== 'ok') {
+        uni.showToast({ title: '隐患类型或等级加载失败，请联网重试', icon: 'none' })
+        return
+      }
+    }
     if (!checkpointId.value) {
       scrollToField('point')
       await alertDialog({
@@ -2562,6 +2632,13 @@
         if (!confirmed) return
       }
 
+      if (specialCheckId.value) {
+        await loadSpecialCheckList(true)
+        if (specialCheckId.value && !specialCheckList.value.some(item => String(item.specialCheckId) === String(specialCheckId.value))) {
+          uni.showToast({ title: '专项检查关联未能确认，请重试或清除关联', icon: 'none' })
+          return
+        }
+      }
       uni.showLoading({ title: '提交中...', mask: true })
       if (!draft.active()) throw createSessionChangedError()
       await reportIssue(buildIssueReportPayload())
@@ -2596,7 +2673,8 @@
        表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
     flex-shrink: 0;
     background-color: #f5f5f5;
-    padding: 24rpx 24rpx 200rpx;
+    /* 覆盖提交按钮、草稿操作及底栏内边距；安全区由占位 view 另行预留 */
+    padding: 24rpx 24rpx 220rpx;
     position: relative;
   }
 
@@ -2650,11 +2728,21 @@
   .field-opt {
     margin-left: 10rpx;
     padding: 2rpx 10rpx;
+    flex-shrink: 0;
     font-size: 22rpx;
+    line-height: 32rpx;
     font-weight: 400;
     color: #9aa3b1;
     background-color: #f5f5f5;
     border-radius: 6rpx;
+  }
+
+  /* 标记与标题作为同级元素居中排列，避免嵌套 text 的基线和内边距差异 */
+  .field-label {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
   }
 
   .small-title {
@@ -2840,9 +2928,42 @@
     color: #5f6b7d;
   }
 
-  /* 日期 picker 与时间 picker 之间留 10rpx（原 row-value 的 gap） */
-  .deadline-time--gap {
-    margin-left: 10rpx;
+  .deadline-fields {
+    display: flex;
+    flex-direction: row;
+    margin-top: 20rpx;
+  }
+
+  .deadline-field {
+    flex: 3;
+    min-width: 0rpx;
+  }
+
+  .deadline-field--time {
+    flex: 2;
+    margin-left: 20rpx;
+  }
+
+  .deadline-field-label {
+    margin-bottom: 10rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+  }
+
+  .deadline-picker {
+    width: 100%;
+  }
+
+  .deadline-picker-value {
+    min-height: 88rpx;
+    padding: 16rpx 20rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    background-color: #f5f7fa;
+    border: 1rpx solid #e6eaf0;
+    border-radius: 12rpx;
   }
 
   .section-tip {
@@ -3077,9 +3198,44 @@
     border: 2rpx solid #007aff;
   }
 
-  .severity-btn--danger {
-    background-color: #e53e3e;
-    border: 2rpx solid #e53e3e;
+  .severity-btn--general {
+    background-color: #eff6ff;
+    border-color: #93c5fd;
+  }
+
+  .severity-btn--relatively_major {
+    background-color: #fefce8;
+    border-color: #eab308;
+  }
+
+  .severity-btn--major {
+    background-color: #fff7ed;
+    border-color: #fb923c;
+  }
+
+  .severity-btn--especially_major {
+    background-color: #fef2f2;
+    border-color: #f87171;
+  }
+
+  .severity-btn--general-active {
+    background-color: #1d6df2;
+    border-color: #1d6df2;
+  }
+
+  .severity-btn--relatively_major-active {
+    background-color: #facc15;
+    border-color: #ca8a04;
+  }
+
+  .severity-btn--major-active {
+    background-color: #c2410c;
+    border-color: #c2410c;
+  }
+
+  .severity-btn--especially_major-active {
+    background-color: #dc2626;
+    border-color: #dc2626;
   }
 
   .severity-btn-text {
@@ -3090,6 +3246,28 @@
 
   .severity-btn-text--active {
     color: #ffffff;
+    font-weight: 600;
+  }
+
+  .severity-btn-text--general {
+    color: #1d4ed8;
+  }
+
+  .severity-btn-text--relatively_major {
+    color: #854d0e;
+  }
+
+  .severity-btn-text--major {
+    color: #c2410c;
+  }
+
+  .severity-btn-text--especially_major {
+    color: #b91c1c;
+  }
+
+  .severity-btn-text--warning-active {
+    color: #713f12;
+    font-weight: 600;
   }
 
   /* ========== 底部按钮 ========== */
@@ -3098,9 +3276,15 @@
     bottom: 0;
     left: 0;
     right: 0;
+    z-index: 20;
     padding: 24rpx;
     background-color: #ffffff;
     box-shadow: 0 -2rpx 10rpx rgba(0, 0, 0, 0.1);
+  }
+
+  .bottom-safe-area {
+    height: env(safe-area-inset-bottom);
+    flex-shrink: 0;
   }
 
   .submit-btn {
@@ -3120,7 +3304,6 @@
   }
 
   /* ========== 小按钮 ========== */
-  .scan-btn-inline,
   .ai-analyze-btn {
     display: flex;
     flex-direction: row;
@@ -3130,15 +3313,12 @@
     margin-left: auto;
   }
 
-  .scan-btn-inline {
-    background-color: rgba(59, 130, 246, 0.1);
-  }
-
   .scan-btn-text {
     margin-left: 6rpx;
     font-size: 24rpx;
     font-weight: 500;
     color: #1d6df2;
+    white-space: nowrap;
   }
 
   .ai-analyze-btn {
@@ -3328,21 +3508,38 @@
 
   /* ========== 检查点兜底选择 ========== */
   .checkpoint-fallback-value {
+    flex: 1;
+    min-width: 0rpx;
+    margin-left: 24rpx;
     font-size: 28rpx;
     color: #5f6b7d;
-    max-width: 300rpx;
+    text-align: right;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .checkpoint-pick-btn {
+  .checkpoint-actions {
+    display: flex;
+    flex-direction: row;
+    margin-top: 24rpx;
+  }
+
+  .checkpoint-action-btn {
+    flex: 1;
+    min-width: 0rpx;
+    min-height: 88rpx;
     display: flex;
     flex-direction: row;
     align-items: center;
-    padding: 8rpx 16rpx;
-    border-radius: 24rpx;
+    justify-content: center;
+    padding: 12rpx;
+    border-radius: 12rpx;
     background-color: rgba(59, 130, 246, 0.1);
+  }
+
+  .checkpoint-scan-btn {
+    margin-right: 20rpx;
   }
 
   .checkpoint-pick-text {
@@ -3350,6 +3547,7 @@
     font-size: 24rpx;
     font-weight: 500;
     color: #1d6df2;
+    white-space: nowrap;
   }
 
   /* ========== 检查项标签（该检查点在后台配置的标签项） ========== */

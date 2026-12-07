@@ -34,18 +34,9 @@ function unwrapPage(res) {
     ? body.rows
     : (body.data && Array.isArray(body.data.rows) ? body.data.rows : [])
 
-  // ★ 返回体「解不出 rows」时不能静默兜成空列表：页面会把失败渲染成「暂无记录」，
-  //   用户以为确实没数据、也不会重试。但「什么算违约」已按真实后端校正：
-  //   · data:null  → **正常空结果**（上方已短路），不算违约；
-  //   · 裸信封（只有 code/msg，既无 rows 也无 data）→ 才是真违约，抛错。
+  // 除明确的 data:null 空结果外，列表必须携带数组；畸形数据不能伪装成暂无记录。
   const hasRowsField = Array.isArray(body.rows) || (body.data && Array.isArray(body.data.rows))
-  // 只剩「裸信封」（既无 rows 也无 data 键，只有 code/msg）才算真的契约违约。
-  // data:null 已在上面按空结果短路，不再进这里。
-  const isBareEnvelope = body && typeof body === 'object'
-    && !Object.prototype.hasOwnProperty.call(body, 'rows')
-    && !Object.prototype.hasOwnProperty.call(body, 'data')
-    && (Object.prototype.hasOwnProperty.call(body, 'code') || Object.prototype.hasOwnProperty.call(body, 'msg'))
-  if (!hasRowsField && isBareEnvelope) {
+  if (!hasRowsField) {
     throw new Error('[inspectionForm] 列表返回体缺少 rows 字段：' + JSON.stringify(body).slice(0, 200))
   }
 
@@ -79,6 +70,7 @@ const VERSION_CONFLICT_CODES = [409, 40901]
  */
 export function isFormWriteConflict(error) {
   if (!error) return false
+  if (Number(error.statusCode) === 409) return true
   if (VERSION_CONFLICT_CODES.indexOf(Number(error.bizCode)) !== -1) return true
   const message = String(error.message || '')
   return message.indexOf('version') !== -1 || message.indexOf('刷新记录') !== -1

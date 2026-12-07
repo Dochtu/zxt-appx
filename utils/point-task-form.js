@@ -101,6 +101,10 @@ export function getPointTaskField(key) {
   return POINT_TASK_FIELD_MAP[name] || null
 }
 
+function pad(value) {
+  return String(value).padStart(2, '0')
+}
+
 /** Date → 'YYYY-MM-DD' */
 export function formatDateOnly(date) {
   const target = date instanceof Date && !isNaN(date.getTime()) ? date : new Date()

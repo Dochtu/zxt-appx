@@ -134,6 +134,15 @@ function runUpload(cfg, canRefresh, canReplayLatest = true) {
           handleAuthFail(result, res, cfg, attempt, resolve, reject)
           return
         }
+        // HTTP 失败优先于业务体，网关错误或限流不能被旧的成功字段掩盖。
+        if (statusCode < 200 || statusCode >= 300) {
+          const message = statusCode === 429 ? '上传繁忙，请稍后重试' : '上传服务暂时不可用，请稍后重试'
+          const error = new Error(message)
+          error.statusCode = statusCode
+          notify(cfg, message)
+          reject(error)
+          return
+        }
         if (!result) {
           notify(cfg, '上传响应解析失败，请稍后重试')
           reject(new Error('上传响应解析失败'))
