@@ -128,6 +128,21 @@ export function getMyInspectionForm(params = {}, options = {}) {
   }).then(unwrapPage)
 }
 
+/** 信封 C 适配（数组接口）：{ code, msg, data: [...] } / { rows } / null → 数组。 */
+function unwrapList(res) {
+  if (res === null || res === undefined) return []
+  if (Array.isArray(res)) return res
+  if (typeof res !== 'object') return []
+  if (res.data === null) return []
+  if (Array.isArray(res.data)) return res.data
+  if (Array.isArray(res.rows)) return res.rows
+  if (res.data && typeof res.data === 'object') {
+    if (Array.isArray(res.data.rows)) return res.data.rows
+    if (Array.isArray(res.data.list)) return res.data.list
+  }
+  return []
+}
+
 /**
  * 我的**直接下级**已提交的表单列表。
  * @param {Object} params { formKey, beginTime, endTime, submitUserName?, pageNum?, pageSize? }
@@ -141,6 +156,21 @@ export function getSubordinateInspectionForms(params = {}, options = {}) {
     params,
     silent: silentOf(options)
   }).then(unwrapPage)
+}
+
+/**
+ * 我的下级提交人名单（预留接口，后端未部署时调用方静默降级为从已提交记录提取）。
+ * @param {Object} [params] { formKey? }
+ * @param {Object} [options] { silent }
+ * @returns {Promise<Array<Object>>} 每项建议包含 { userId, userName, roleKey, roleName, deptName }
+ */
+export function getSubordinateUsers(params = {}, options = {}) {
+  return request({
+    url: `${BASE}/subordinate/users`,
+    method: 'get',
+    params,
+    silent: silentOf(options)
+  }).then(unwrapList)
 }
 
 /* =====================================================================

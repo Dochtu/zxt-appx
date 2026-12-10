@@ -72,7 +72,10 @@ export function buildCheckRow(task) {
     ? splitDateTime(pickValue(task.verifyTime, task.handleTime, task.finishTime, task.updateTime))
     : { date: '', time: '' }
 
-  return {
+  const issueCategory = String(pickValue(task.issueCategoryDesc, task.issueCategory, '') || '').trim()
+  const isNoHazard = issueCategory === '无隐患'
+
+  const row = {
     // recordId 是**来源任务主键**：既用于合并去重，也是「查看任务」的跳转凭据。
     // 手工补录的行没有它，因此可以据此区分"系统记的"与"人补的"。
     recordId: String(issueId),
@@ -82,7 +85,7 @@ export function buildCheckRow(task) {
     // 检查内容 / 问题描述取用户发布时填的 issueDesc（normalizeTask 已把它
     // 落到 description / issueDesc 两个键上，两个都兜住，避免归一化口径变化时丢内容）。
     problem: String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || ''),
-    level: toLevelKey(task),
+    level: isNoHazard ? '' : toLevelKey(task),
     // ★ 未处理的检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
     //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理留空。
     handle: status === CHECK_RECORD_STATUS.UNPROCESSED
@@ -96,6 +99,8 @@ export function buildCheckRow(task) {
     handleTime: handledAt.date ? `${handledAt.date} ${handledAt.time}`.trim() : '',
     status
   }
+  if (isNoHazard) row.noHazard = true
+  return row
 }
 
 /**
@@ -239,6 +244,7 @@ const ROW_COMPARE_KEYS = [
   'checkTime',
   'problem',
   'level',
+  'noHazard',
   'handle',
   'handler',
   'handleTime',

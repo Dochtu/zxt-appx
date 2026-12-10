@@ -1576,6 +1576,7 @@ test('old backend day-level duplicates preserve the new daily draft instead of r
     submit: async () => ({ formId: 'morning-form', formStatus: '2', duplicated: true })
   })
   const { page } = runtime
+  page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
   page.model.zeroReport = true
   page.model.inspectorSign = 'signed'
   page.confirmPeriodAlignment = async () => true
@@ -1719,6 +1720,7 @@ test('incomplete daily receipts cannot hydrate an older sheet or clear the new d
   for (const result of [null, { formId: 'new-form' }, { formStatus: '2' }]) {
     const runtime = await createFormRuntime('2', { submit: async () => result })
     const { page } = runtime
+    page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
     page.model.zeroReport = true
     page.model.inspectorSign = 'new signature'
     page.confirmPeriodAlignment = async () => true
@@ -1739,6 +1741,7 @@ test('daily writes stop if their retry token cannot be saved locally', async () 
     uni: { setStorageSync() { throw new Error('storage full') } }
   })
   const { page } = runtime
+  page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
   page.model.zeroReport = true
   page.model.inspectorSign = 'signature'
   page.confirmPeriodAlignment = async () => true
@@ -1877,6 +1880,7 @@ test('lost daily receipt retries the original payload and preserves later correc
 test('an explicitly mismatched daily token is rejected even without duplicated=true', async () => {
   const runtime = await createFormRuntime('2', { submit: async () => ({ formId: 'other', formStatus: '2', clientSubmissionId: 'other-token' }) })
   const { page } = runtime
+  page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
   page.model.zeroReport = true
   page.confirmPeriodAlignment = async () => true
   page.confirmAggregateReady = async () => true
@@ -2157,6 +2161,7 @@ test('200 repeated submit actions on one daily form send one write with one retr
     return new Promise(resolve => { finishWrite = resolve })
   } })
   const page = runtime.page
+  page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
   page.model.zeroReport = true
   page.confirmPeriodAlignment = async () => true
   page.confirmAggregateReady = async () => true
@@ -2217,6 +2222,7 @@ test('explicit daily validation rejection allows corrected content, network unce
     const writes = []
     const runtime = await createFormRuntime('0', { submit: async payload => { writes.push(structuredClone(payload)); throw error } })
     const page = runtime.page
+    page.model.items = [{ point: '教学楼', problem: '无', noHazard: true }]
     page.model.zeroReport = true
     page.model.inspector = 'Old'
     await page.onSubmit()
@@ -2362,4 +2368,359 @@ test('type loading exposes missing severity data as retryable failure', async ()
   await load()
   assert.equal(context.issueEnumsState.value, 'ok')
   assert.equal(context.severityOptions.value.length, 1)
+})
+
+test('buildCheckRow preserves no-hazard flag and clears fallback level for 无隐患 tasks', async () => {
+  const runtime = createRuntime()
+  const { buildCheckRow } = await runtime.moduleOf('@/utils/safety-check-rows')
+  const noHazardRow = buildCheckRow({
+    issueId: 'nh-1',
+    checkpointName: '图书馆一楼',
+    issueCategory: '无隐患',
+    issueCategoryDesc: '无隐患',
+    issueLevel: 'general',
+    issueLevelDesc: '一般',
+    issueDesc: '无',
+    issueStatus: '2'
+  })
+  assert.equal(noHazardRow.noHazard, true)
+  assert.equal(noHazardRow.level, '')
+
+  const hazardRow = buildCheckRow({
+    issueId: 'hz-1',
+    checkpointName: '实验楼',
+    issueCategory: '消防安全',
+    issueLevel: 'general',
+    issueDesc: '灭火器过期',
+    issueStatus: '0'
+  })
+  assert.equal(hazardRow.noHazard, undefined)
+  assert.equal(hazardRow.level, 'general')
+})
+
+test('zeroReport eligibility and daily validation require at least one no-hazard record and reject hazards', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+
+  // 1. Empty items -> rejected
+  const emptyModel = forms.createSafetyFormModel('daily')
+  emptyModel.zeroReport = true
+  const emptyRes = forms.checkZeroReportEligibility(emptyModel)
+  assert.equal(emptyRes.ok, false)
+  assert.equal(emptyRes.reason, 'no-records')
+  assert.equal(emptyRes.title, forms.ZERO_REPORT_NO_RECORD_TITLE)
+  assert.equal(emptyRes.message, forms.ZERO_REPORT_NO_RECORD_MESSAGE)
+  assert.equal(forms.validateSafetyForm('daily', emptyModel)[0].message, forms.ZERO_REPORT_NO_RECORD_MESSAGE)
+
+  // 2. Untouched placeholder row (only auto-filled date/time/status) -> rejected as no records
+  emptyModel.items = [{ point: '', checkDate: '2026-12-10', checkTime: '11:00', status: '2' }]
+  assert.equal(forms.checkZeroReportEligibility(emptyModel).reason, 'no-records')
+
+  // 3. Hazard row (level, empty problem, or non-'无' problem) -> rejected
+  const hazardByLevel = forms.createSafetyFormModel('daily')
+  hazardByLevel.items = [{ point: '实验楼', problem: '无', level: 'general' }]
+  hazardByLevel.zeroReport = true
+  assert.equal(forms.checkZeroReportEligibility(hazardByLevel).reason, 'has-hazard')
+  assert.equal(forms.checkZeroReportEligibility(hazardByLevel).title, forms.ZERO_REPORT_HAS_HAZARD_TITLE)
+  assert.equal(forms.checkZeroReportEligibility(hazardByLevel).message, forms.ZERO_REPORT_HAS_HAZARD_MESSAGE)
+  assert.equal(forms.validateSafetyForm('daily', hazardByLevel)[0].message, forms.ZERO_REPORT_HAS_HAZARD_MESSAGE)
+
+  const hazardByProblem = forms.createSafetyFormModel('daily')
+  hazardByProblem.items = [{ point: '实验楼', problem: '插座松动', level: '' }]
+  hazardByProblem.zeroReport = true
+  assert.equal(forms.checkZeroReportEligibility(hazardByProblem).reason, 'has-hazard')
+  assert.equal(forms.validateSafetyForm('daily', hazardByProblem).length, 1)
+
+  const missingProblem = forms.createSafetyFormModel('daily')
+  missingProblem.items = [{ point: '实验楼', problem: '', level: '' }]
+  missingProblem.zeroReport = true
+  assert.equal(forms.checkZeroReportEligibility(missingProblem).reason, 'has-hazard')
+  assert.equal(forms.validateSafetyForm('daily', missingProblem).length, 1)
+
+  // 4. Valid auto noHazard row -> accepted
+  const autoNoHazard = forms.createSafetyFormModel('daily')
+  autoNoHazard.items = [{ recordId: 'nh-1', point: '图书馆', problem: '无', level: '', noHazard: true }]
+  autoNoHazard.zeroReport = true
+  assert.equal(forms.checkZeroReportEligibility(autoNoHazard).ok, true)
+  assert.equal(forms.validateSafetyForm('daily', autoNoHazard).length, 0)
+
+  // 5. Valid manual no-hazard row ('无' with empty level) -> accepted
+  const manualNoHazard = forms.createSafetyFormModel('daily')
+  manualNoHazard.items = [{ point: '教学楼', problem: '无', level: '' }]
+  manualNoHazard.zeroReport = true
+  assert.equal(forms.checkZeroReportEligibility(manualNoHazard).ok, true)
+  assert.equal(forms.validateSafetyForm('daily', manualNoHazard).length, 0)
+})
+
+test('app-safety-form-table onToggleCheck confirms zeroReport and validates check records via dialogs', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const rows = await runtime.moduleOf('@/utils/safety-check-rows')
+  const source = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
+  const setup = source.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+
+  function mountTable(model, confirmResult = true) {
+    const confirms = []
+    const alerts = []
+    const changes = []
+    const ctx = vm.createContext({
+      ...forms, ...rows,
+      fetchCheckRows: async () => ({ rows: [], error: false }),
+      dayKey: () => '', dayRange: () => ({}),
+      ref: value => ({ value }),
+      computed: getter => ({ get value() { return getter() } }),
+      defineProps: () => ({ formKey: 'daily', model, readonly: false, editableRows: true, preserveRecords: true }),
+      defineEmits: () => (_name, payload) => changes.push(payload),
+      watch() {}, onUnmounted() {}, defineExpose() {},
+      confirmDialog: async opts => {
+        confirms.push(opts)
+        return confirmResult
+      },
+      alertDialog: async opts => {
+        alerts.push(opts)
+      },
+      uni: {}
+    })
+    vm.runInContext(setup, ctx)
+    return { onToggleCheck: ctx.onToggleCheck, confirms, alerts, changes }
+  }
+
+  // Case 1: Cancel confirmation -> leaves zeroReport false and opens no alert
+  const cancelModel = forms.createSafetyFormModel('daily')
+  const tCancel = mountTable(cancelModel, false)
+  await tCancel.onToggleCheck('zeroReport')
+  assert.equal(tCancel.confirms.length, 1)
+  assert.equal(tCancel.confirms[0].title, forms.ZERO_REPORT_CONFIRM_TITLE)
+  assert.equal(tCancel.confirms[0].content, forms.ZERO_REPORT_CONFIRM_CONTENT)
+  assert.equal(tCancel.confirms[0].cancelText, '取消')
+  assert.equal(tCancel.confirms[0].confirmText, '确认')
+  assert.equal(cancelModel.zeroReport, false)
+  assert.equal(tCancel.alerts.length, 0)
+  assert.equal(tCancel.changes.length, 0)
+
+  // Case 2: Confirm with empty items -> alerts to add at least one record, leaves zeroReport false
+  const emptyModel = forms.createSafetyFormModel('daily')
+  const tEmpty = mountTable(emptyModel, true)
+  await tEmpty.onToggleCheck('zeroReport')
+  assert.equal(tEmpty.confirms.length, 1)
+  assert.equal(tEmpty.alerts.length, 1)
+  assert.equal(tEmpty.alerts[0].title, forms.ZERO_REPORT_NO_RECORD_TITLE)
+  assert.equal(tEmpty.alerts[0].content, forms.ZERO_REPORT_NO_RECORD_MESSAGE)
+  assert.equal(tEmpty.alerts[0].confirmText, '知道了')
+  assert.equal(emptyModel.zeroReport, false)
+  assert.equal(tEmpty.changes.length, 0)
+
+  // Case 3: Confirm with hazard item -> alerts hazard exists, leaves zeroReport false
+  const hazardModel = forms.createSafetyFormModel('daily')
+  hazardModel.items = [{ recordId: 'hz-1', point: '实验楼', problem: '灭火器过期', level: 'general' }]
+  const tHazard = mountTable(hazardModel, true)
+  await tHazard.onToggleCheck('zeroReport')
+  assert.equal(tHazard.confirms.length, 1)
+  assert.equal(tHazard.alerts.length, 1)
+  assert.equal(tHazard.alerts[0].title, forms.ZERO_REPORT_HAS_HAZARD_TITLE)
+  assert.equal(tHazard.alerts[0].content, forms.ZERO_REPORT_HAS_HAZARD_MESSAGE)
+  assert.equal(tHazard.alerts[0].confirmText, '知道了')
+  assert.equal(hazardModel.zeroReport, false)
+  assert.equal(tHazard.changes.length, 0)
+
+  // Case 4: Confirm with valid no-hazard item (problem: '无') -> checks zeroReport without alert
+  const noHazardModel = forms.createSafetyFormModel('daily')
+  noHazardModel.items = [{ recordId: 'nh-1', point: '教学楼', problem: '无', level: '', noHazard: true }]
+  const tOk = mountTable(noHazardModel, true)
+  await tOk.onToggleCheck('zeroReport')
+  assert.equal(tOk.confirms.length, 1)
+  assert.equal(tOk.alerts.length, 0)
+  assert.equal(noHazardModel.zeroReport, true)
+  assert.equal(tOk.changes.length, 1)
+
+  // Case 5: Unchecking -> directly sets zeroReport false without any dialog
+  await tOk.onToggleCheck('zeroReport')
+  assert.equal(tOk.confirms.length, 1)
+  assert.equal(tOk.alerts.length, 0)
+  assert.equal(noHazardModel.zeroReport, false)
+  assert.equal(tOk.changes.length, 2)
+})
+
+test('subordinate-form-groups classifies forms by submitter, merges roster, disambiguates duplicate names and deduplicates pages', async () => {
+  const runtime = createRuntime()
+  const groups = await runtime.moduleOf('@/utils/subordinate-form-groups')
+
+  // 1. Grouping without server roster: sorted by latest submit time desc, forms within bucket sorted newest-first
+  const fallbackGrouped = groups.groupFormsBySubmitter([
+    { formId: 'f1', submitUserId: '101', submitUserName: '张三', submitRoleKey: 'network_inspector', submitTime: '2026-12-08 09:00:00' },
+    { formId: 'f2', submitUserId: '102', submitUserName: '李四', submitRoleKey: 'network_inspector', submitTime: '2026-12-10 10:30:00' },
+    { formId: 'f3', submitUserId: '101', submitUserName: '张三', submitRoleKey: 'network_inspector', submitTime: '2026-12-10 08:15:00' },
+    { formId: 'f4', submitTime: '2026-12-09 12:00:00' }
+  ])
+  assert.deepEqual(Array.from(fallbackGrouped, g => g.name), ['李四', '张三', '未记录提交人'])
+  assert.deepEqual(Array.from(fallbackGrouped[1].items, r => r.formId), ['f3', 'f1'])
+  assert.equal(fallbackGrouped[1].count, 2)
+  assert.equal(fallbackGrouped[2].count, 1)
+
+  // 2. Merging roster: matches by userId, matches legacy rows missing submitUserId by unique name, preserves 0-count subordinates
+  const roster = [
+    { userId: '101', userName: '王五', roleKey: 'network_inspector', deptName: '一教' },
+    { userId: '102', userName: '赵六', roleKey: 'network_inspector', deptName: '二教' },
+    { userId: '103', userName: '孙七', roleKey: 'network_inspector', deptName: '三教' }
+  ]
+  const merged = groups.groupFormsBySubmitter([
+    { formId: 'a1', submitUserName: '赵六', submitTime: '2026-12-10 11:00:00' },
+    { formId: 'a2', submitUserId: '101', submitUserName: '王五', submitTime: '2026-12-09 11:00:00' }
+  ], roster)
+  assert.deepEqual(Array.from(merged, g => [g.userId, g.name, g.count]), [
+    ['102', '赵六', 1],
+    ['101', '王五', 1],
+    ['103', '孙七', 0]
+  ])
+
+  // 3. Same-name subordinates with distinct userId stay separate and get disambiguated displayName
+  const sameName = groups.groupFormsBySubmitter([
+    { formId: 's1', submitUserId: '201', submitUserName: '王伟', deptName: '物理学院', submitTime: '2026-12-10 09:00:00' },
+    { formId: 's2', submitUserId: '202', submitUserName: '王伟', deptName: '化学学院', submitTime: '2026-12-10 10:00:00' }
+  ], [
+    { userId: '201', userName: '王伟', deptName: '物理学院', roleKey: 'network_inspector' },
+    { userId: '202', userName: '王伟', deptName: '化学学院', roleKey: 'network_inspector' }
+  ])
+  assert.equal(sameName.length, 2)
+  assert.deepEqual(Array.from(sameName, g => g.displayName), ['王伟（化学学院）', '王伟（物理学院）'])
+
+  // 4. appendUniqueForms deduplicates by formId while keeping rows without ID
+  const combined = groups.appendUniqueForms(
+    [{ formId: 'x1' }, { note: 'no-id-1' }],
+    [{ formId: 'x1' }, { formId: 'x2' }, { note: 'no-id-2' }]
+  )
+  assert.equal(combined.length, 4)
+  assert.deepEqual(Array.from(combined.filter(r => r.formId), r => r.formId), ['x1', 'x2'])
+})
+
+test('dailyReview groups subordinate forms by submitter, falls back silently without roster endpoint, and filters accurately', async () => {
+  const source = fs.readFileSync(path.join(root, 'pages/safety/dailyReview/index.uvue'), 'utf8')
+  const setup = source.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+
+  const runtime = createRuntime()
+  const constants = await runtime.moduleOf('@/utils/inspection-constant')
+  const safetyRole = await runtime.moduleOf('@/utils/safety-role')
+  const safetyForms = await runtime.moduleOf('@/utils/safety-forms')
+  const period = await runtime.moduleOf('@/utils/safety-form-period')
+  const summary = await runtime.moduleOf('@/utils/safety-daily-summary')
+  const groups = await runtime.moduleOf('@/utils/subordinate-form-groups')
+
+  async function mountDailyReview({ roles = ['first_responsible'], fetchFormsImpl, fetchUsersImpl }) {
+    let onLoadCb = null
+    const ctx = vm.createContext({
+      ...constants,
+      ...safetyRole,
+      ...safetyForms,
+      ...period,
+      ...groups,
+      readFormId: summary.readFormId,
+      fetchSubordinateForms: fetchFormsImpl,
+      getSubordinateUsers: fetchUsersImpl,
+      useUserStore: () => ({ roles }),
+      ref: value => ({ value }),
+      computed: getter => ({ get value() { return getter() } }),
+      onLoad(cb) { onLoadCb = cb },
+      onShow() {},
+      onPullDownRefresh() {},
+      uni: { showToast() {}, navigateTo() {}, stopPullDownRefresh() {} },
+      console: { warn() {}, error() {} }
+    })
+    const exportsObj = vm.runInContext(
+      setup + '\n;({ activeFormKey, loadError, rosterFromServer, submitterGroups, visibleGroups, overviewText, hasMore, selectSubmitter, isGroupOpen, loadMore, switchForm })',
+      ctx
+    )
+    if (onLoadCb) onLoadCb({})
+    await flush()
+    return exportsObj
+  }
+
+  // Case A: Roster API returns 404 (not deployed yet) -> silent fallback, forms grouped by submitter
+  const ctxFallback = await mountDailyReview({
+    roles: ['safety_officer'],
+    fetchUsersImpl: async () => {
+      const err = new Error('Not Found')
+      err.statusCode = 404
+      throw err
+    },
+    fetchFormsImpl: async () => ({
+      rows: [
+        { formId: 'd1', submitUserId: 'u1', submitUserName: '张网格', submitRoleKey: 'network_inspector', formStatus: '2', periodStart: '2026-12-10', submitTime: '2026-12-10 09:00:00' },
+        { formId: 'd2', submitUserId: 'u2', submitUserName: '李网格', submitRoleKey: 'network_inspector', formStatus: '2', periodStart: '2026-12-10', submitTime: '2026-12-10 11:00:00' },
+        { formId: 'd3', submitUserId: 'u1', submitUserName: '张网格', submitRoleKey: 'network_inspector', formStatus: '2', periodStart: '2026-12-09', submitTime: '2026-12-09 09:00:00' }
+      ],
+      total: 3,
+      pageCount: 3
+    })
+  })
+  assert.equal(ctxFallback.loadError.value, false)
+  assert.equal(ctxFallback.rosterFromServer.value, false)
+  assert.deepEqual(Array.from(ctxFallback.submitterGroups.value, g => [g.name, g.count]), [['李网格', 1], ['张网格', 2]])
+  assert.equal(ctxFallback.overviewText.value, '共 2 位下级 · 共 3 张')
+
+  // Selecting a submitter filters visibleGroups and auto-opens their section; clicking again resets to all
+  const u1Key = ctxFallback.submitterGroups.value[1].key
+  ctxFallback.selectSubmitter(u1Key)
+  assert.equal(ctxFallback.visibleGroups.value.length, 1)
+  assert.equal(ctxFallback.visibleGroups.value[0].name, '张网格')
+  assert.equal(ctxFallback.isGroupOpen(u1Key), true)
+  ctxFallback.selectSubmitter(u1Key)
+  assert.equal(ctxFallback.visibleGroups.value.length, 2)
+
+  // Case B: Full roster mode + pagination + tab switch
+  const page1Rows = Array.from({ length: 30 }, (_, i) => ({
+    formId: 'p1-' + i,
+    submitUserId: i % 2 === 0 ? 'u1' : 'u2',
+    submitUserName: i % 2 === 0 ? '张网格' : '李网格',
+    submitRoleKey: 'network_inspector',
+    formStatus: '2',
+    periodStart: '2026-12-10',
+    submitTime: '2026-12-10 10:00:00'
+  }))
+  const ctxRoster = await mountDailyReview({
+    roles: ['first_responsible'],
+    fetchUsersImpl: async ({ formKey }) => {
+      if (formKey === 'weekly') {
+        return [{ userId: 'd1', userName: '陈总监', roleKey: 'safety_director', deptName: '校本部' }]
+      }
+      return [
+        { userId: 'u1', userName: '张网格', roleKey: 'network_inspector', deptName: '一教' },
+        { userId: 'u2', userName: '李网格', roleKey: 'network_inspector', deptName: '二教' },
+        { userId: 'u3', userName: '王网格', roleKey: 'network_inspector', deptName: '三教' }
+      ]
+    },
+    fetchFormsImpl: async ({ formKey, pageNum }) => {
+      if (formKey === 'weekly') {
+        return {
+          rows: [{ formId: 'w1', submitUserId: 'd1', submitUserName: '陈总监', submitRoleKey: 'safety_director', formStatus: '2', periodStart: '2026-12-07', periodEnd: '2026-12-13', submitTime: '2026-12-10 16:00:00' }],
+          total: 1,
+          pageCount: 1
+        }
+      }
+      if (pageNum === 2) {
+        return {
+          rows: [{ formId: 'p2-0', submitUserId: 'u3', submitUserName: '王网格', submitRoleKey: 'network_inspector', formStatus: '2', periodStart: '2026-12-10', submitTime: '2026-12-10 08:00:00' }],
+          total: 31,
+          pageCount: 1
+        }
+      }
+      return { rows: page1Rows, total: 31, pageCount: 30 }
+    }
+  })
+
+  assert.equal(ctxRoster.rosterFromServer.value, true)
+  assert.equal(ctxRoster.hasMore.value, true)
+  assert.deepEqual(Array.from(ctxRoster.submitterGroups.value, g => [g.name, g.count]), [['李网格', 15], ['张网格', 15], ['王网格', 0]])
+  assert.equal(ctxRoster.overviewText.value, '已交 2 / 共 3 人 · 已显示 30 / 共 31 张')
+
+  await ctxRoster.loadMore()
+  assert.equal(ctxRoster.hasMore.value, false)
+  assert.deepEqual(Array.from(ctxRoster.submitterGroups.value, g => [g.name, g.count]), [['李网格', 15], ['张网格', 15], ['王网格', 1]])
+
+  await ctxRoster.switchForm('weekly')
+  assert.equal(ctxRoster.activeFormKey.value, 'weekly')
+  assert.equal(ctxRoster.submitterGroups.value.length, 1)
+  assert.equal(ctxRoster.submitterGroups.value[0].name, '陈总监')
+  assert.equal(ctxRoster.isGroupOpen(ctxRoster.submitterGroups.value[0].key), true)
 })

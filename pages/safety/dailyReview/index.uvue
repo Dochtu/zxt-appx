@@ -1,21 +1,11 @@
 <template>
   <!--
-    下级表单汇总（日检汇总）· 迁移自 pages/safety/dailyReview/index.vue（876 行）
-
-    迁移点：
-    1. 选项式 → <script setup>；AppHeader → app-header、TimeFilterBar → app-time-filter-bar
-    2. uni-icons up/down/right → 文本符号
-    3. scoped + 外置样式 → 内联平铺
-
-    保留的四处关键设计（原注释标注过）：
-    - formTabs 由「链上所有下级提交哪张表」**推导**，不写死角色
-    - 失败 ≠ 空：取数失败显示「点击重试」，绝不显示「所选时间段内暂无」
-    - 翻页终止只按「这一页是否装满」判：total 含被本地过滤掉的草稿行，
-      用 list.length < total 会永久判定「还有更多」
-    - 分组粒度跟着表走：日检按天 / 周巡按周 / 月调度按月
+    下级提交表单汇总 · 按提交人分类展示
+    - 顶部展示对应的下级人员概览/筛选条（全部 + 各下级提交人及张数）
+    - 主体按提交人栏目折叠分组，将提交的表格分给对应提交人栏目
+    - 预留 GET /inspectionForm/subordinate/users（未部署时静默回退到从已提交记录提取下级）
   -->
   <view class="dr">
-    <!-- inset-status-bar：本页 navigationStyle 是 custom，页面从 y=0 开始画，必须自己让出状态栏 -->
     <app-header :inset-status-bar="true" :refreshing="pullRefreshing" />
 
     <view v-if="formTabs.length > 1" class="dr__tabs">
@@ -39,58 +29,110 @@
       />
     </view>
 
-    <!-- 当前身份在链上没有下级 → 说清「为什么空」，不要留空白页 -->
     <view v-if="!formTabs.length" class="dr__state">
       <text class="dr__state-title">当前身份没有可查看的下级表单</text>
       <text class="dr__state-desc">下级交上来的表只在「有下级的身份」下可见（安全员 / 安全总监看日检表，第一责任人看日检表 + 周巡表）。</text>
     </view>
 
-    <!-- 取数失败 → 「点击重试」，绝不显示「所选时间段内暂无」 -->
-    <view v-else-if="loadError" class="dr__state" @click="reload({})">
+    <view v-else-if="loadError" class="dr__state" @click="retryLoad">
       <text class="dr__state-title dr__state-title--error">加载失败，点击重试</text>
     </view>
 
-    <view v-else-if="loading && !list.length" class="dr__state">
+    <view v-else-if="loading && !hasContent" class="dr__state">
       <text class="dr__state-desc">加载中...</text>
     </view>
 
-    <view v-else-if="!list.length" class="dr__state">
+    <view v-else-if="!hasContent" class="dr__state">
       <text class="dr__state-title">所选时间段内暂无{{ activeTableName }}</text>
       <text class="dr__state-desc">{{ emptyDesc }}</text>
     </view>
 
     <view v-else>
-      <view class="dr__overview">
-        <text class="dr__overview-text">{{ overviewText }}</text>
+      <view class="dr__roster">
+        <view class="dr__roster-head">
+          <text class="dr__roster-title">下级列表</text>
+          <text class="dr__overview-text">{{ overviewText }}</text>
+        </view>
+
+        <scroll-view direction="horizontal" :show-scrollbar="false" class="dr__chips-scroll">
+          <view class="dr__chips">
+            <view
+              class="dr__sub-chip"
+              :class="!effectiveSelectedKey ? 'dr__sub-chip--on' : ''"
+              @click="selectSubmitter('')"
+            >
+              <text class="dr__sub-chip-name" :class="!effectiveSelectedKey ? 'dr__sub-chip-name--on' : ''">全部</text>
+              <text class="dr__sub-chip-num" :class="!effectiveSelectedKey ? 'dr__sub-chip-num--on' : ''">{{ list.length }}</text>
+            </view>
+
+            <view
+              v-for="group in submitterGroups"
+              :key="group.key"
+              class="dr__sub-chip"
+              :class="(effectiveSelectedKey === group.key ? 'dr__sub-chip--on' : '') + (group.count === 0 ? ' dr__sub-chip--empty' : '')"
+              @click="selectSubmitter(group.key)"
+            >
+              <text
+                class="dr__sub-chip-name"
+                :class="(effectiveSelectedKey === group.key ? 'dr__sub-chip-name--on' : '') + (group.count === 0 ? ' dr__sub-chip-name--empty' : '')"
+              >{{ group.displayName }}</text>
+              <text
+                class="dr__sub-chip-num"
+                :class="(effectiveSelectedKey === group.key ? 'dr__sub-chip-num--on' : '') + (group.count === 0 ? ' dr__sub-chip-num--empty' : '')"
+              >{{ group.count > 0 ? group.count : '未交' }}</text>
+            </view>
+          </view>
+        </scroll-view>
       </view>
 
       <view class="dr__groups">
-        <view v-for="group in renderGroups" :key="group.key" class="dr__group">
-          <view class="dr__group-head" :class="isGroupOpen(group.key) ? 'dr__group-head--open' : ''" @click="toggleGroup(group.key)">
+        <view v-for="group in visibleGroups" :key="group.key" class="dr__group">
+          <view
+            class="dr__group-head"
+            :class="isGroupOpen(group.key) ? 'dr__group-head--open' : ''"
+            @click="toggleGroup(group.key)"
+          >
+            <view class="dr__avatar" :class="group.count === 0 ? 'dr__avatar--empty' : ''">
+              <text class="dr__avatar-text" :class="group.count === 0 ? 'dr__avatar-text--empty' : ''">{{ group.avatarText }}</text>
+            </view>
+
             <view class="dr__group-main">
               <view class="dr__group-title-row">
-                <text v-if="group.chip" class="dr__chip" :class="group.chip === '今天' ? 'dr__chip--today' : ''">{{ group.chip }}</text>
-                <text class="dr__group-title" :class="group.chip === '今天' ? 'dr__group-title--today' : ''">{{ group.label }}</text>
+                <text class="dr__group-title">{{ group.displayName }}</text>
+                <text v-if="group.roleName" class="dr__role-tag">{{ group.roleName }}</text>
+                <text v-if="group.count === 0" class="dr__chip">未提交</text>
               </view>
-              <text class="dr__group-sub">{{ group.subText }}</text>
+              <text class="dr__group-sub">{{ groupSubTextOf(group) }}</text>
             </view>
 
             <view class="dr__group-count">
-              <text class="dr__group-count-num">{{ group.items.length }}</text>
+              <text class="dr__group-count-num" :class="group.count === 0 ? 'dr__group-count-num--zero' : ''">{{ group.count }}</text>
               <text class="dr__group-count-unit">张</text>
             </view>
             <text class="dr__group-arrow">{{ isGroupOpen(group.key) ? '⌃' : '⌄' }}</text>
           </view>
 
           <view v-if="isGroupOpen(group.key)" class="dr__group-body">
-            <view v-for="item in group.items" :key="keyOf(item)" class="dr__card" @click="openDetail(item)">
+            <view v-if="group.items.length === 0" class="dr__group-empty">
+              <text class="dr__group-empty-text">所选时间段内暂未提交{{ activeTableName }}</text>
+            </view>
+
+            <view
+              v-for="item in group.items"
+              :key="keyOf(item)"
+              class="dr__card"
+              @click="openDetail(item)"
+            >
               <view class="dr__card-head">
-                <text class="dr__card-day">{{ titleOf(item) }}</text>
+                <view class="dr__card-title-row">
+                  <text v-if="cardChipOf(item)" class="dr__chip" :class="cardChipOf(item) === '今天' ? 'dr__chip--today' : ''">{{ cardChipOf(item) }}</text>
+                  <text class="dr__card-day">{{ cardTitleOf(item) }}</text>
+                </view>
                 <text class="dr__card-status" :class="'dr__card-status--' + statusTone(item)">{{ statusOf(item) }}</text>
               </view>
               <view class="dr__card-row">
-                <text class="dr__card-label">提交人</text>
-                <text class="dr__card-value">{{ whoOf(item) }}</text>
+                <text class="dr__card-label">所属周期</text>
+                <text class="dr__card-value">{{ periodLabelOf(item) }}</text>
               </view>
               <view class="dr__card-row">
                 <text class="dr__card-label">提交时间</text>
@@ -114,10 +156,12 @@
 
 <script setup>
   import { ref, computed } from 'vue'
+  import { getSubordinateUsers } from '@/api/inspectionForm'
   import {
     FORM_KEY,
     FORM_KEY_TABS,
     UNAVAILABLE,
+    formatDateTime,
     formatPeriod,
     getFormStatusMetaOf,
     isValidFormKey
@@ -125,29 +169,25 @@
   import { getAllSubordinateRoleKeys, resolveSafetyPermissionState } from '@/utils/safety-role'
   import { getSafetyForm } from '@/utils/safety-forms'
   import { dayKey, weekKey, monthKey } from '@/utils/safety-form-period'
-  import { fetchSubordinateForms, readFormId, submitterNameOf } from '@/utils/safety-daily-summary'
+  import { fetchSubordinateForms, readFormId } from '@/utils/safety-daily-summary'
+  import { groupFormsBySubmitter, appendUniqueForms } from '@/utils/subordinate-form-groups'
   import { useUserStore } from '@/store'
 
-  /** 各表类型的默认时间窗（天） */
   const DEFAULT_DAYS = {
     [FORM_KEY.DAILY]: 7,
     [FORM_KEY.WEEKLY]: 90,
     [FORM_KEY.MONTHLY]: 365
   }
 
-  /** 单页条数：日检表一天可能多张，30 条够一屏半 */
   const PAGE_SIZE = 30
-
   const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
-  /** 'YYYY-MM-DD' → 当日本地零点（不用 new Date(key)：会按 UTC 解析，跨时区差一天） */
   function parseDayKey(key) {
     const matched = String(key || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
     if (!matched) return null
     return new Date(Number(matched[1]), Number(matched[2]) - 1, Number(matched[3]))
   }
 
-  /** 默认时间窗：最近 N 天（含今天） */
   function defaultRange(formKey) {
     const days = DEFAULT_DAYS[formKey] || 7
     const end = new Date()
@@ -156,7 +196,6 @@
   }
 
   const activeFormKey = ref(FORM_KEY.DAILY)
-  /** 每张表各自的时间窗：切 tab 不互相污染 */
   const ranges = ref({
     [FORM_KEY.DAILY]: defaultRange(FORM_KEY.DAILY),
     [FORM_KEY.WEEKLY]: defaultRange(FORM_KEY.WEEKLY),
@@ -164,17 +203,18 @@
   })
 
   const list = ref([])
+  const roster = ref([])
+  const rosterFromServer = ref(false)
+  const selectedSubmitterKey = ref('')
   const pageNum = ref(1)
   const pageSize = PAGE_SIZE
-  /** 后端总数（null = 未给，拿不到就不显示数字） */
   const total = ref(null)
   const hasMore = ref(false)
   const loading = ref(false)
   const loadError = ref(false)
-  /** 分组展开态：默认全空 = 全部收起 */
   const openGroups = ref({})
-  /** 请求序号：切 tab / 换时间窗后旧请求回来不再覆盖新结果 */
   let loadSeq = 0
+  let rosterSeq = 0
 
   const permission = computed(() => {
     try {
@@ -185,10 +225,6 @@
     }
   })
 
-  /**
-   * 可查看的表类型 —— 由「链上所有下级提交哪张表」推出来，不写死角色。
-   * 判据：该表的 roleKeys 里只要有一个角色在我的下级集合里，就该有一张 tab。
-   */
   const formTabs = computed(() => {
     if (permission.value.isAdmin) return FORM_KEY_TABS.slice()
     const roleKey = permission.value.topRole ? permission.value.topRole.key : ''
@@ -211,7 +247,6 @@
     return tab ? tab.label : '表单'
   })
 
-  /** 本次查询的时间窗（全部时间 → 不传时间参数） */
   const queryRange = computed(() => {
     const range = activeRange.value
     if (!range || range.isAllTime || !range.startDate || !range.endDate) return { allTime: true }
@@ -221,67 +256,52 @@
     }
   })
 
+  const submitterGroups = computed(() => groupFormsBySubmitter(list.value, roster.value))
+
+  const effectiveSelectedKey = computed(() => {
+    const target = selectedSubmitterKey.value
+    if (!target) return ''
+    return submitterGroups.value.some(group => group.key === target) ? target : ''
+  })
+
+  const visibleGroups = computed(() => {
+    if (!effectiveSelectedKey.value) return submitterGroups.value
+    return submitterGroups.value.filter(group => group.key === effectiveSelectedKey.value)
+  })
+
+  const hasContent = computed(() => submitterGroups.value.length > 0)
+
+  const submittedPeopleCount = computed(() => {
+    return submitterGroups.value.filter(group => group.count > 0).length
+  })
+
   const overviewText = computed(() => {
     const loaded = list.value.length
-    // ★ 后端 total 含草稿/驳回行，与本地过滤后的列表天然对不上：
-    //   还能翻页就诚实写「已显示 X / 共 Y 张」，到底后只报真实可见张数
-    if (hasMore.value && total.value !== null && total.value > loaded) {
-      return '已显示 ' + loaded + ' / 共 ' + total.value + ' 张'
+    const formCountText = (hasMore.value && total.value !== null && total.value > loaded)
+      ? '已显示 ' + loaded + ' / 共 ' + total.value + ' 张'
+      : '共 ' + loaded + ' 张'
+
+    if (rosterFromServer.value && submitterGroups.value.length) {
+      return '已交 ' + submittedPeopleCount.value + ' / 共 ' + submitterGroups.value.length + ' 人 · ' + formCountText
     }
-    return '共 ' + loaded + ' 张'
+    return '共 ' + submitterGroups.value.length + ' 位下级 · ' + formCountText
   })
 
   const emptyDesc = computed(() => {
-    if (activeFormKey.value === FORM_KEY.DAILY) return '默认看最近 7 天（每天一组，点箭头展开）；可调时间范围或点「全部时间」。'
-    if (activeFormKey.value === FORM_KEY.WEEKLY) return '周巡表按周收纳（默认收起），调整时间范围可看到更早的周。'
-    return '月调度表按月收纳（默认收起），调整时间范围可看到更早的月。'
+    if (activeFormKey.value === FORM_KEY.DAILY) {
+      return '默认看最近 7 天，按提交人栏目分类展示；可调时间范围或点「全部时间」。'
+    }
+    if (activeFormKey.value === FORM_KEY.WEEKLY) {
+      return '周巡表按提交人栏目分类展示，调整时间范围可看到更早的周。'
+    }
+    return '月调度表按提交人栏目分类展示，调整时间范围可看到更早的月。'
   })
 
-  /**
-   * 渲染用的分组：按各自周期折叠，全部默认收起。
-   * 日检按天 / 周巡按周 / 月调度按月 —— 粒度跟表走：
-   * 周巡一张表覆盖一周，按天分组会把同一张表拆到 7 个日期里。
-   */
-  const renderGroups = computed(() => {
-    if (!list.value.length) return []
-    const formKey = activeFormKey.value
-    const buckets = {}
-    const order = []
-
-    list.value.forEach(item => {
-      const key = groupKeyOf(formKey, item)
-      if (!buckets[key]) {
-        buckets[key] = { key, items: [] }
-        order.push(key)
-      }
-      buckets[key].items.push(item)
-    })
-
-    // 新的周期在前；'unknown' 永远沉底
-    const sorted = order.sort((a, b) => {
-      if (a === 'unknown') return 1
-      if (b === 'unknown') return -1
-      return String(b).localeCompare(String(a))
-    })
-
-    return sorted.map(key => {
-      const items = buckets[key].items
-      return {
-        key,
-        items,
-        chip: groupChipOf(formKey, key),
-        label: groupLabelOf(formKey, key),
-        subText: groupSubTextOf(items, formKey === FORM_KEY.DAILY)
-      }
-    })
-  })
-
-  // ---------------- 展示 ----------------
+  // ---------------- 展示辅助 ----------------
   function keyOf(item) {
-    return readFormId(item) || (titleOf(item) + '-' + whoOf(item) + '-' + timeOf(item))
+    return readFormId(item) || (periodLabelOf(item) + '-' + timeOf(item))
   }
 
-  /** 表的归属日：优先后端下发的周期起始日，其次提交时间 */
   function dayOf(item) {
     const candidates = [
       item && item.periodStart,
@@ -298,24 +318,6 @@
     return UNAVAILABLE
   }
 
-  function titleOf(item) {
-    if (activeFormKey.value === FORM_KEY.DAILY) return dayOf(item)
-    const period = formatPeriod(item && item.periodStart, item && item.periodEnd)
-    if (period && period !== UNAVAILABLE) return period
-    const fallback = (item && (item.periodText || item.formTitle)) || ''
-    return fallback || activeTableName.value
-  }
-
-  function whoOf(item) {
-    return submitterNameOf(item)
-  }
-
-  function timeOf(item) {
-    const value = (item && (item.submitTime || item.updateTime || item.createTime)) || ''
-    return value ? String(value) : UNAVAILABLE
-  }
-
-  /** 周期基准日：周期起始日优先，其次周期文本前 10 位，最后提交时间（都按 YYYY-MM-DD 校验） */
   function baseDateOf(item) {
     const candidates = [
       item && item.periodStart,
@@ -331,38 +333,10 @@
     return null
   }
 
-  /** 分组的键（跟表类型走）；取不到给 'unknown'，宁可单列一组也不硬凑 */
-  function groupKeyOf(formKey, item) {
-    if (formKey === FORM_KEY.DAILY) {
-      const day = dayOf(item)
-      return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : 'unknown'
-    }
-    if (formKey === FORM_KEY.WEEKLY) {
-      const date = baseDateOf(item)
-      return date ? weekKey(date) : 'unknown'
-    }
-    const period = (item && item.periodStart) || (item && item.periodText) || ''
-    const fromPeriod = String(period).trim().slice(0, 7)
-    if (/^\d{4}-\d{2}$/.test(fromPeriod)) return fromPeriod
-    const date = baseDateOf(item)
-    return date ? monthKey(date) : 'unknown'
-  }
-
-  function groupLabelOf(formKey, key) {
-    if (key === 'unknown') {
-      if (formKey === FORM_KEY.WEEKLY) return '周期未知'
-      if (formKey === FORM_KEY.MONTHLY) return '月份未知'
-      return '日期未知'
-    }
-    if (formKey === FORM_KEY.DAILY) return dayLabelOf(key)
-    if (formKey === FORM_KEY.WEEKLY) return weekLabelOf(key)
-    return monthLabelOf(key)
-  }
-
-  /** 组头小标签：只在「今天 / 昨天」出现 */
-  function groupChipOf(formKey, key) {
-    if (formKey !== FORM_KEY.DAILY || key === 'unknown') return ''
-    const date = parseDayKey(key)
+  function cardChipOf(item) {
+    if (activeFormKey.value !== FORM_KEY.DAILY) return ''
+    const day = dayOf(item)
+    const date = parseDayKey(day)
     if (!date) return ''
     const today = new Date()
     const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate())
@@ -372,67 +346,78 @@
     return ''
   }
 
-  /** 日检组头：'10-29 周三'（本年省略年份）；今天/昨天只留日期 */
-  function dayLabelOf(key) {
-    const date = parseDayKey(key)
-    if (!date) return String(key)
-    const today = new Date()
-    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate())
-    const diffDays = Math.round((todayStart.getTime() - date.getTime()) / 86400000)
-    const dayText = date.getFullYear() === today.getFullYear() ? key.slice(5) : key
-    if (diffDays === 0 || diffDays === 1) return dayText
-    return dayText + ' ' + WEEKDAY_NAMES[date.getDay()]
+  function cardTitleOf(item) {
+    if (activeFormKey.value === FORM_KEY.DAILY) {
+      const day = dayOf(item)
+      const date = parseDayKey(day)
+      if (!date) return (item && item.formTitle) || activeTableName.value
+      const today = new Date()
+      const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate())
+      const diffDays = Math.round((todayStart.getTime() - date.getTime()) / 86400000)
+      const dayText = date.getFullYear() === today.getFullYear() ? day.slice(5) : day
+      if (diffDays === 0 || diffDays === 1) return dayText
+      return dayText + ' ' + WEEKDAY_NAMES[date.getDay()]
+    }
+
+    if (activeFormKey.value === FORM_KEY.WEEKLY) {
+      const date = baseDateOf(item)
+      if (date) {
+        const startKey = weekKey(date)
+        const start = parseDayKey(startKey)
+        if (start) {
+          const endKey = dayKey(new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6))
+          const isSameYear = start.getFullYear() === Number(endKey.slice(0, 4))
+          return (isSameYear ? startKey.slice(5) : startKey) + ' ~ ' + (isSameYear ? endKey.slice(5) : endKey)
+        }
+      }
+    }
+
+    if (activeFormKey.value === FORM_KEY.MONTHLY) {
+      const rawPeriod = (item && (item.periodStart || item.periodText)) || ''
+      const fromPeriod = String(rawPeriod).trim().slice(0, 7)
+      const key = /^\d{4}-\d{2}$/.test(fromPeriod) ? fromPeriod : (baseDateOf(item) ? monthKey(baseDateOf(item)) : '')
+      if (key) {
+        const parts = key.split('-')
+        return parts[0] + ' 年 ' + Number(parts[1]) + ' 月'
+      }
+    }
+
+    const period = formatPeriod(item && item.periodStart, item && item.periodEnd)
+    if (period && period !== UNAVAILABLE) return period
+    return (item && (item.periodText || item.formTitle)) || activeTableName.value
   }
 
-  /** 周巡组头：'10-26 ~ 11-01'（跨年才补年份） */
-  function weekLabelOf(key) {
-    const start = parseDayKey(key)
-    if (!start) return String(key)
-    const endKey = dayKey(new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6))
-    const isSameYear = start.getFullYear() === Number(endKey.slice(0, 4))
-    return (isSameYear ? key.slice(5) : key) + ' ~ ' + (isSameYear ? endKey.slice(5) : endKey)
+  function periodLabelOf(item) {
+    if (activeFormKey.value === FORM_KEY.DAILY) return dayOf(item)
+    const period = formatPeriod(item && item.periodStart, item && item.periodEnd)
+    if (period && period !== UNAVAILABLE) return period
+    const fallback = (item && (item.periodText || item.formTitle)) || ''
+    return fallback || activeTableName.value
   }
 
-  function monthLabelOf(key) {
-    const parts = String(key).split('-')
-    return parts[0] + ' 年 ' + Number(parts[1]) + ' 月'
+  function timeOf(item) {
+    const value = (item && (item.submitTime || item.updateTime || item.createTime)) || ''
+    const formatted = formatDateTime(value)
+    return formatted || UNAVAILABLE
   }
 
-  /** 组头副标题：谁交的 + 最近一次提交时间（收起状态就够判断要不要展开） */
-  function groupSubTextOf(items, omitDate) {
-    const names = []
-    items.forEach(item => {
-      const who = whoOf(item)
-      if (who && who !== UNAVAILABLE && names.indexOf(who) === -1) names.push(who)
-    })
-
-    const times = items
-      .map(item => String((item && (item.submitTime || item.updateTime || item.createTime)) || '').trim())
-      .filter(Boolean)
-      .sort()
-
+  function groupSubTextOf(group) {
     const parts = []
-    if (names.length) {
-      parts.push(names.length > 3 ? names.slice(0, 3).join('、') + ' 等 ' + names.length + ' 人' : names.join('、'))
+    if (group.deptName) parts.push(group.deptName)
+    if (group.count === 0) {
+      parts.push('所选时间段内暂未提交' + activeTableName.value)
+    } else if (group.latestTime) {
+      const shortTime = formatDateTime(group.latestTime)
+      parts.push('最近提交 ' + (shortTime || group.latestTime))
+    } else {
+      parts.push('已提交 ' + group.count + ' 张')
     }
-    if (times.length) {
-      const last = times[times.length - 1]
-      parts.push('最近提交 ' + (omitDate ? timeShortOf(last) : last.slice(0, 16)))
-    }
-    return parts.join(' · ') || '提交人与时间未记录'
-  }
-
-  /** 'YYYY-MM-DD HH:mm(:ss)' → 'HH:mm'（非法值原样透出） */
-  function timeShortOf(value) {
-    const text = value === undefined || value === null ? '' : String(value).trim()
-    const matched = text.match(/^\d{4}-\d{2}-\d{2}[ T](\d{2}):(\d{2})/)
-    return matched ? matched[1] + ':' + matched[2] : text
+    return parts.join(' · ')
   }
 
   function statusOf(item) {
     const status = item && item.formStatus !== undefined && item.formStatus !== null ? String(item.formStatus) : ''
     if (!status) return (item && item.formStatusName) || UNAVAILABLE
-    // 三张表统一走 getFormStatusMetaOf：状态口径只允许在 inspection-constant 定义一次
     return getFormStatusMetaOf(activeFormKey.value, status).name || UNAVAILABLE
   }
 
@@ -457,11 +442,26 @@
   }
 
   // ---------------- 交互 ----------------
+  function selectSubmitter(key) {
+    if (!key || key === effectiveSelectedKey.value) {
+      selectedSubmitterKey.value = ''
+      return
+    }
+    selectedSubmitterKey.value = key
+    const next = Object.assign({}, openGroups.value)
+    next[key] = true
+    openGroups.value = next
+  }
+
   function switchForm(key) {
     if (!isValidFormKey(key) || key === activeFormKey.value) return Promise.resolve()
     activeFormKey.value = key
+    selectedSubmitterKey.value = ''
     openGroups.value = {}
-    return reload({})
+    roster.value = []
+    rosterFromServer.value = false
+    rosterSeq += 1
+    return reload({ refreshRoster: true })
   }
 
   function handleTimeFilterChange(payload) {
@@ -478,33 +478,58 @@
   }
 
   function toggleGroup(key) {
+    const current = isGroupOpen(key)
     const next = Object.assign({}, openGroups.value)
-    next[key] = !next[key]
+    next[key] = !current
     openGroups.value = next
   }
 
   function isGroupOpen(key) {
-    return !!openGroups.value[key]
+    const explicit = openGroups.value[key]
+    if (explicit !== undefined) return !!explicit
+    if (effectiveSelectedKey.value && effectiveSelectedKey.value === key) return true
+    if (submitterGroups.value.length === 1 && submitterGroups.value[0].key === key && submitterGroups.value[0].count > 0) {
+      return true
+    }
+    return false
   }
 
   // ---------------- 取数 ----------------
-  /**
-   * 回到第 1 页重新取数。
-   * keepList=true 时先留着旧列表再覆盖（返回本页 / 下拉刷新用，清空会闪一下「加载中」）
-   */
+  function loadRoster(formKey) {
+    if (!formTabs.value.length) {
+      roster.value = []
+      rosterFromServer.value = false
+      return Promise.resolve()
+    }
+    const seq = ++rosterSeq
+    const targetFormKey = formKey || activeFormKey.value
+
+    return getSubordinateUsers({ formKey: targetFormKey }, { silent: true }).then(rows => {
+      if (seq !== rosterSeq) return
+      roster.value = Array.isArray(rows) ? rows : []
+      rosterFromServer.value = true
+    }).catch(() => {
+      if (seq !== rosterSeq) return
+      roster.value = []
+      rosterFromServer.value = false
+    })
+  }
+
+  function retryLoad() {
+    return reload({ refreshRoster: true })
+  }
+
   function reload(options) {
     const opts = options || {}
     pageNum.value = 1
     if (opts.keepList !== true) list.value = []
     total.value = null
     hasMore.value = false
-    // ★ 必须显式作废在途请求（审计 P1-5）：
-    //   load() 开头有 `if (loading) return` 早退，早退时不会 ++loadSeq，
-    //   在途的旧请求返回后 seq 仍相等 → 会把**旧表/旧时间窗**的行写进刚清空的列表，
-    //   表现为「切了 tab 还是上一张表的数据」，且不会自动纠正。
-    //   这里先推进序号并释放闸门，保证新一轮一定发出、旧响应一定被丢弃。
     loadSeq += 1
     loading.value = false
+    if (opts.refreshRoster === true) {
+      return Promise.all([load(), loadRoster(activeFormKey.value)])
+    }
     return load()
   }
 
@@ -533,17 +558,15 @@
     }, queryRange.value)
 
     return fetchSubordinateForms(params).then(res => {
-      // 切过 tab / 换过时间窗 → 这次结果已过期，丢弃（否则列表会串表）
       if (seq !== loadSeq) return
       const rows = Array.isArray(res.rows) ? res.rows : []
-      list.value = targetPage === 1 ? rows : list.value.concat(rows)
+      list.value = targetPage === 1 ? rows : appendUniqueForms(list.value, rows)
       total.value = typeof res.total === 'number' ? res.total : null
-      // ★ 翻页终止只按「这一页是否装满」判：total 含被本地过滤掉的草稿行
-      hasMore.value = rows.length >= pageSize
+      const pageCount = typeof res.pageCount === 'number' ? res.pageCount : rows.length
+      hasMore.value = pageCount >= pageSize
     }).catch(error => {
       if (seq !== loadSeq) return
       console.error('[dailyReview] 读取下级表单失败:', error)
-      // 失败必须清空列表：留着上一次的数据会让人以为「这段时间也有这么多份」
       list.value = []
       total.value = null
       hasMore.value = false
@@ -555,37 +578,30 @@
 
   onLoad((options) => {
     const opts = options || {}
-    // 兼容旧入口带的 ?formKey=xxx：只在确实可见时采纳
     const wanted = opts.formKey
     if (isValidFormKey(wanted) && formTabs.value.some(tab => tab.key === wanted)) {
       activeFormKey.value = wanted
+    } else if (formTabs.value.length && !formTabs.value.some(tab => tab.key === activeFormKey.value)) {
+      activeFormKey.value = formTabs.value[0].key
     }
-    load()
+    reload({ refreshRoster: true })
   })
 
-  /** 首次 onShow 与 onLoad 的首次加载重复，跳过一帧 */
   let firstShow = true
 
-  /** 从详情页返回 → 列表状态必须立刻反映最新 */
   onShow(() => {
     if (firstShow) {
       firstShow = false
       return
     }
-    // ★ 无条件刷新（列表为空时也要刷）：首次加载失败/筛选后为空时，
-    //   旧写法 `if (list.value.length)` 会直接跳过，用户从详情返回看到的还是空态（审计 P2-8）。
-    reload({ keepList: true })
+    reload({ keepList: true, refreshRoster: true })
   })
 
-  /** 下拉刷新进行中：传给 app-header 显示进度线 */
   const pullRefreshing = ref(false)
 
   onPullDownRefresh(() => {
-    // 头部吸顶后原生转圈控件被挡住，用头部下沿的进度线补上反馈
     pullRefreshing.value = true
-    // Promise.resolve 兜一手：reload 若因门禁提前 return 而没给 Promise，
-    // 直接调 .finally 会抛异常，进度线就再也收不回去
-    Promise.resolve(reload({ keepList: true })).finally(() => {
+    Promise.resolve(reload({ keepList: true, refreshRoster: true })).finally(() => {
       pullRefreshing.value = false
       uni.stopPullDownRefresh()
     })
@@ -595,9 +611,6 @@
 <style lang="scss">
   .dr {
     flex-grow: 1;
-    /* 不能用 flex: 1 简写 —— 它等价于 flex: 1 1 0%，basis 为 0 时
-       高度只等于视口高度，内容超出一屏既不撑高页面也不可滚动，
-       表现为「滑不动 + 底部被切」。basis auto 才能让页面随内容变高 */
     flex-shrink: 0;
     background-color: #f5f6fa;
     padding-bottom: 40rpx;
@@ -664,8 +677,25 @@
     text-align: center;
   }
 
-  .dr__overview {
+  .dr__roster {
     margin: 16rpx 24rpx 0;
+    padding: 20rpx 20rpx 16rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
+  }
+
+  .dr__roster-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .dr__roster-title {
+    font-size: 26rpx;
+    color: #1f2533;
+    font-weight: 500;
   }
 
   .dr__overview-text {
@@ -673,8 +703,72 @@
     color: #9aa3b1;
   }
 
+  .dr__chips-scroll {
+    margin-top: 16rpx;
+    width: 100%;
+  }
+
+  .dr__chips {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding-bottom: 4rpx;
+  }
+
+  .dr__sub-chip {
+    margin-right: 12rpx;
+    padding: 10rpx 18rpx;
+    border-radius: 999rpx;
+    background-color: #f4f6fa;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .dr__sub-chip--on {
+    background-color: #1d6df2;
+  }
+
+  .dr__sub-chip--empty {
+    background-color: #f7f8fb;
+  }
+
+  .dr__sub-chip-name {
+    font-size: 24rpx;
+    color: #364152;
+  }
+
+  .dr__sub-chip-name--on {
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .dr__sub-chip-name--empty {
+    color: #9aa3b1;
+  }
+
+  .dr__sub-chip-num {
+    margin-left: 8rpx;
+    padding: 2rpx 10rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+    font-size: 20rpx;
+    color: #1d6df2;
+  }
+
+  .dr__sub-chip-num--on {
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+
+  .dr__sub-chip-num--empty {
+    background-color: #eef0f4;
+    color: #9aa3b1;
+  }
+
   .dr__groups {
-    margin: 12rpx 24rpx 0;
+    margin: 16rpx 24rpx 0;
   }
 
   .dr__group {
@@ -696,6 +790,33 @@
     border-bottom: 1rpx solid #eef0f4;
   }
 
+  .dr__avatar {
+    width: 68rpx;
+    height: 68rpx;
+    margin-right: 18rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .dr__avatar--empty {
+    background-color: #f2f4f7;
+  }
+
+  .dr__avatar-text {
+    font-size: 26rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .dr__avatar-text--empty {
+    color: #9aa3b1;
+  }
+
   .dr__group-main {
     flex: 1;
     display: flex;
@@ -706,6 +827,16 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .dr__role-tag {
+    margin-left: 10rpx;
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    color: #1d6df2;
+    font-size: 20rpx;
   }
 
   .dr__chip {
@@ -728,10 +859,6 @@
     font-weight: 500;
   }
 
-  .dr__group-title--today {
-    color: #1d6df2;
-  }
-
   .dr__group-sub {
     margin-top: 6rpx;
     font-size: 22rpx;
@@ -751,6 +878,10 @@
     font-weight: 500;
   }
 
+  .dr__group-count-num--zero {
+    color: #9aa3b1;
+  }
+
   .dr__group-count-unit {
     margin-left: 2rpx;
     font-size: 20rpx;
@@ -767,6 +898,18 @@
     background-color: #fafbfd;
   }
 
+  .dr__group-empty {
+    padding: 28rpx 16rpx;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .dr__group-empty-text {
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
   .dr__card {
     margin-top: 12rpx;
     padding: 20rpx;
@@ -781,6 +924,13 @@
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
+  }
+
+  .dr__card-title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex: 1;
   }
 
   .dr__card-day {

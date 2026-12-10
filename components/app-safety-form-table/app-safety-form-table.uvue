@@ -377,8 +377,12 @@
     isRecordBlock,
     normalizeCheckRecordStatus,
     visibleTableColumns,
-    CHECK_RECORD_STATUS
+    CHECK_RECORD_STATUS,
+    ZERO_REPORT_CONFIRM_TITLE,
+    ZERO_REPORT_CONFIRM_CONTENT,
+    checkZeroReportEligibility
   } from '@/utils/safety-forms'
+  import { alertDialog, confirmDialog } from '@/utils/app-dialog'
   import {
     CHECK_ROWS_REFRESH_EVENT,
     fetchCheckRows,
@@ -543,6 +547,12 @@
     })
   }
 
+  function syncZeroReportValidity() {
+    if (props.formKey === 'daily' && props.model && props.model.zeroReport && !checkZeroReportEligibility(props.model).ok) {
+      props.model.zeroReport = false
+    }
+  }
+
   function emitChange() {
     emit('change', { formKey: props.formKey, model: props.model })
   }
@@ -564,6 +574,7 @@
       const merged = mergeCheckRows(current, result.rows, { preserveMissing: props.preserveRecords || checkError.value })
       if (!Array.isArray(current) || merged.changed) {
         props.model[block.key] = merged.rows
+        syncZeroReportValidity()
         emitChange()
       }
     }).catch(error => {
@@ -592,6 +603,7 @@
       if (merged.added > 0 || merged.updated > 0) {
         props.model[block.key] = merged.rows
         flashRows(merged.addedRows, merged.updatedRows)
+        syncZeroReportValidity()
         // ★ 必须落草稿：填充结果是用户的操作成果，不落盘则切页后凭空消失
         emitChange()
         checkError.value = false
@@ -767,6 +779,7 @@
     const row = rows && rows[rowIndex]
     if (!row) return
     row[colKey] = readEventValue(event)
+    syncZeroReportValidity()
     emitChange()
   }
 
@@ -778,12 +791,36 @@
     const row = rows && rows[rowIndex]
     if (!row || !option) return
     row[colKey] = option.key
+    syncZeroReportValidity()
     emitChange()
   }
 
   function onToggleCheck(key) {
     if (props.readonly) return
-    props.model[key] = !props.model[key]
+    const next = !props.model[key]
+    if (key === 'zeroReport' && next) {
+      const targetModel = props.model
+      return confirmDialog({
+        title: ZERO_REPORT_CONFIRM_TITLE,
+        content: ZERO_REPORT_CONFIRM_CONTENT,
+        cancelText: '取消',
+        confirmText: '确认'
+      }).then(confirmed => {
+        if (!confirmed || props.readonly || targetModel !== props.model) return
+        const check = checkZeroReportEligibility(props.model)
+        if (!check.ok) {
+          return alertDialog({
+            title: check.title || '提示',
+            content: check.message,
+            confirmText: '知道了',
+            tone: 'warning'
+          })
+        }
+        props.model[key] = true
+        emitChange()
+      })
+    }
+    props.model[key] = next
     emitChange()
   }
 
@@ -815,6 +852,7 @@
       uni.showToast({ title: result.reason === 'last-row' ? '至少保留一行' : '无法删除该行', icon: 'none' })
       return
     }
+    syncZeroReportValidity()
     emitChange()
   }
 

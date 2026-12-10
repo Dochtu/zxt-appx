@@ -281,6 +281,7 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
       copyKeys.forEach(key => {
         row[key] = text(item[key])
       })
+      if (item.noHazard === true) row.noHazard = true
       const taskId = dailyTaskId(item)
       if (taskId) row.sourceRecordId = taskId
       else row.sourceRowId = text(item.sourceRowId) || `${readFormId(entry.row)}:${index}`

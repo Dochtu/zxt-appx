@@ -695,6 +695,57 @@ export function isTableRowEmpty(row) {
   })
 }
 
+/** 零报告确认及校验文案（UI 勾选弹窗与提交校验共用同一套口径） */
+export const ZERO_REPORT_CONFIRM_TITLE = '零报告确认'
+export const ZERO_REPORT_CONFIRM_CONTENT = '请确认本次检查记录中的检查点均无安全隐患。'
+export const ZERO_REPORT_NO_RECORD_TITLE = '暂无检查记录'
+export const ZERO_REPORT_NO_RECORD_MESSAGE = '请先添加至少一条检查记录，再勾选零报告。'
+export const ZERO_REPORT_HAS_HAZARD_TITLE = '无法提交零报告'
+export const ZERO_REPORT_HAS_HAZARD_MESSAGE = '检查记录中存在隐患（或问题描述未填写“无”），不符合零报告条件，无法提交零报告。请先核对检查记录。'
+
+/** 判断单条检查记录是否属于「无隐患」记录（隐患等级为空，且问题描述为「无」或明确的无隐患自动记录） */
+export function isNoHazardCheckRow(row) {
+  if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+  if (String(row.level || '').trim() !== '') return false
+  if (row.noHazard === true || String(row.issueCategory || '').trim() === '无隐患') return true
+  return String(row.problem || '').trim() === '无'
+}
+
+/** 校验当前日检表是否满足勾选/提交「零报告」的条件：至少一条有效检查记录，且全部非占位记录隐患为「无」 */
+export function checkZeroReportEligibility(model) {
+  const allRows = Array.isArray(model && model.items) ? model.items : []
+  const nonEmptyRows = allRows.filter(row => !isTableRowEmpty(row))
+  const validRows = nonEmptyRows.filter(
+    row => String(row.recordId || '').trim() !== '' || String(row.point || '').trim() !== ''
+  )
+  if (validRows.length === 0) {
+    return {
+      ok: false,
+      reason: 'no-records',
+      title: ZERO_REPORT_NO_RECORD_TITLE,
+      message: ZERO_REPORT_NO_RECORD_MESSAGE
+    }
+  }
+  const hasHazard = nonEmptyRows.some(row => {
+    const isPlaceholder =
+      String(row.recordId || '').trim() === '' &&
+      String(row.point || '').trim() === '' &&
+      String(row.problem || '').trim() === '' &&
+      String(row.level || '').trim() === ''
+    if (isPlaceholder) return false
+    return !isNoHazardCheckRow(row)
+  })
+  if (hasHazard) {
+    return {
+      ok: false,
+      reason: 'has-hazard',
+      title: ZERO_REPORT_HAS_HAZARD_TITLE,
+      message: ZERO_REPORT_HAS_HAZARD_MESSAGE
+    }
+  }
+  return { ok: true, reason: '', title: '', message: '' }
+}
+
 /**
  * 提交前校验。
  * @returns {Array<{key, message}>} 空数组 = 通过
@@ -711,8 +762,11 @@ export function validateSafetyForm(formKey, model) {
     if (!model.zeroReport && rows.length === 0) {
       errors.push({ key: 'items', message: '请至少完成一次安全检查，或勾选零报告' })
     }
-    if (model.zeroReport && rows.some(row => text(row.level))) {
-      errors.push({ key: 'zeroReport', message: '已勾选零报告，检查记录不应再填写隐患等级' })
+    if (model.zeroReport) {
+      const zeroCheck = checkZeroReportEligibility(model)
+      if (!zeroCheck.ok) {
+        errors.push({ key: 'zeroReport', message: zeroCheck.message })
+      }
     }
     // ★ 2026-10-25 移除「待审核记录不允许交表」的阻断。
     //   交表不是审核动作，不该被下级的办理/审核进度卡住 —— 记录行的状态

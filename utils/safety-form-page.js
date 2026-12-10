@@ -10,7 +10,8 @@ import {
   getSafetyForm,
   getFormByRoleKey,
   normalizeHazardLevel,
-  normalizeIssueStatus
+  normalizeIssueStatus,
+  checkZeroReportEligibility
 } from '@/utils/safety-forms'
 import { serializeSafetyForm, parseSafetyForm, collectIssueReport } from '@/utils/inspection-serialize'
 import { FORM_KEY, FORM_STATUS, isFormReadonly, needsUpperConfirm, submitsAsConfirmed } from '@/utils/inspection-constant'
@@ -1052,8 +1053,10 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const changed = merged.added + merged.updated
         if (changed) {
           this.model[key] = merged.rows
-          // 有记录行就不可能同时是"零报告"：不清掉这个勾，提交时会被校验直接拦下
-          if (this.model.zeroReport === true) this.model.zeroReport = false
+          // 有记录行且不满足无隐患零报告条件时，清掉零报告勾选
+          if (this.model.zeroReport === true && !checkZeroReportEligibility(this.model).ok) {
+            this.model.zeroReport = false
+          }
         }
 
         const formCount = Number(data && data.formCount) || 0
