@@ -1,0 +1,561 @@
+import { tag, nfcController } from '@kit.ConnectivityKit'
+import { bundleManager, common, Want } from '@kit.AbilityKit'
+import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
+
+const MIME_TYPE: string = 'application/vnd.zxt.cp'
+const COOLDOWN_MS: number = 2000
+
+const URI_PREFIXES: string[] = [
+  '',
+  'http://www.',
+  'https://www.',
+  'http://',
+  'https://',
+  'tel:',
+  'mailto:',
+  'ftp://anonymous:anonymous@',
+  'ftp://ftp.',
+  'ftps://',
+  'sftp://',
+  'smb://',
+  'nfs://',
+  'ftp://',
+  'dav://',
+  'news:',
+  'telnet://',
+  'imap:',
+  'rtsp://',
+  'urn:',
+  'pop:',
+  'sip:',
+  'sips:',
+  'tftp:',
+  'btspp://',
+  'btl2cap://',
+  'btgoep://',
+  'tcpobex://',
+  'irdaobex://',
+  'file://',
+  'urn:epc:id:',
+  'urn:epc:tag:',
+  'urn:epc:pat:',
+  'urn:epc:raw:',
+  'urn:epc:',
+  'urn:nfc:'
+]
+
+type NfcResultCallback = (resJson: string) => void
+
+let foregroundGuard: boolean = false
+let readerModeActive: boolean = false
+let registeredElement: bundleManager.ElementName | null = null
+let pendingSessionId: number = 0
+let pendingIsWrite: boolean = false
+let pendingWriteText: string = ''
+let pendingLockReadOnly: boolean = false
+let pendingCallback: NfcResultCallback | null = null
+let isHandlingTag: boolean = false
+let cooldownTimer: number = -1
+
+function buildStatusJson(supported: boolean, enabled: boolean, canWrite: boolean, reason: string): string {
+  const payload: Record<string, Object> = {
+    'supported': supported,
+    'enabled': enabled,
+    'canWrite': canWrite,
+    'platform': 'harmony',
+    'reason': reason
+  }
+  return JSON.stringify(payload)
+}
+
+function buildResultJson(
+  ok: boolean,
+  text: string,
+  uid: string,
+  verified: boolean,
+  locked: boolean,
+  code: string,
+  message: string
+): string {
+  const payload: Record<string, Object> = {
+    'ok': ok,
+    'text': text,
+    'uid': uid,
+    'verified': verified,
+    'locked': locked,
+    'code': code,
+    'message': message
+  }
+  return JSON.stringify(payload)
+}
+
+function isNfcHardwareSupported(): boolean {
+  try {
+    return canIUse('SystemCapability.Communication.NFC.Core') &&
+      canIUse('SystemCapability.Communication.NFC.Tag')
+  } catch (e) {
+    return false
+  }
+}
+
+function getElementName(): bundleManager.ElementName | null {
+  try {
+    const context = UTSHarmony.getUIAbilityContext() as common.UIAbilityContext
+    if (!context || !context.abilityInfo) {
+      return null
+    }
+    const element: bundleManager.ElementName = {
+      bundleName: context.abilityInfo.bundleName,
+      moduleName: context.abilityInfo.moduleName,
+      abilityName: context.abilityInfo.name
+    }
+    return element
+  } catch (e) {
+    return null
+  }
+}
+
+function isSameElement(a: bundleManager.ElementName | null, b: bundleManager.ElementName | null): boolean {
+  if (!a || !b) return false
+  return a.bundleName === b.bundleName && a.moduleName === b.moduleName && a.abilityName === b.abilityName
+}
+
+function bytesToHex(uid: number[]): string {
+  if (!uid || uid.length === 0) {
+    return ''
+  }
+  let hex = ''
+  for (let i = 0; i < uid.length; i++) {
+    const val = uid[i] & 0xFF
+    const part = val.toString(16).toUpperCase()
+    hex += part.length < 2 ? '0' + part : part
+  }
+  return hex
+}
+
+function encodeUtf8Bytes(text: string): number[] {
+  const encoded: Uint8Array = new util.TextEncoder().encodeInto(text)
+  const out: number[] = []
+  for (let i = 0; i < encoded.length; i++) {
+    out.push(encoded[i])
+  }
+  return out
+}
+
+function decodeUtf8(bytes: number[]): string {
+  if (!bytes || bytes.length === 0) {
+    return ''
+  }
+  try {
+    const arr = new Uint8Array(bytes)
+    return util.TextDecoder.create('utf-8').decodeToString(arr)
+  } catch (e) {
+    return ''
+  }
+}
+
+function decodeUtf16(bytes: number[]): string {
+  if (!bytes || bytes.length === 0) {
+    return ''
+  }
+  try {
+    const arr = new Uint8Array(bytes)
+    return util.TextDecoder.create('utf-16be').decodeToString(arr)
+  } catch (e) {
+    return decodeUtf8(bytes)
+  }
+}
+
+function decodeNdefRecords(records: tag.NdefRecord[]): string {
+  if (!records || records.length === 0) {
+    return ''
+  }
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]
+    const payload = record.payload
+    if (!payload || payload.length === 0) {
+      continue
+    }
+    // TNF_MIME_MEDIA: tnf = 2
+    if (record.tnf === 2) {
+      const mimeText = decodeUtf8(payload)
+      if (mimeText.length > 0) {
+        return mimeText
+      }
+    }
+    // Well-Known Text: tnf = 1 (TNF_WELL_KNOWN), rtdType = [0x54] ('T')
+    if (record.tnf === 1 && record.rtdType && record.rtdType.length === 1 && record.rtdType[0] === 0x54) {
+      const status = payload[0] & 0xFF
+      const isUtf16 = (status & 0x80) !== 0
+      const langLen = status & 0x3F
+      const textStart = 1 + langLen
+      if (textStart <= payload.length) {
+        const textBytes = payload.slice(textStart)
+        const text = isUtf16 ? decodeUtf16(textBytes) : decodeUtf8(textBytes)
+        if (text.length > 0) {
+          return text
+        }
+      }
+    }
+    // Well-Known URI: tnf = 1 (TNF_WELL_KNOWN), rtdType = [0x55] ('U')
+    if (record.tnf === 1 && record.rtdType && record.rtdType.length === 1 && record.rtdType[0] === 0x55) {
+      const prefixIdx = payload[0] & 0xFF
+      const prefix = prefixIdx >= 0 && prefixIdx < URI_PREFIXES.length ? URI_PREFIXES[prefixIdx] : ''
+      const body = decodeUtf8(payload.slice(1))
+      const fullUri = prefix + body
+      if (fullUri.length > 0) {
+        return fullUri
+      }
+    }
+    const raw = decodeUtf8(payload)
+    if (raw.length > 0) {
+      return raw
+    }
+  }
+  return ''
+}
+
+function clearCooldownTimer(): void {
+  if (cooldownTimer !== -1) {
+    clearTimeout(cooldownTimer)
+    cooldownTimer = -1
+  }
+}
+
+function unregisterReaderMode(): void {
+  const el = registeredElement
+  readerModeActive = false
+  registeredElement = null
+  if (!el) {
+    return
+  }
+  try {
+    tag.off('readerMode', el)
+  } catch (e) {
+    // 忽略未注册或已销毁的解绑异常
+  }
+}
+
+function scheduleCooldownDisable(): void {
+  clearCooldownTimer()
+  cooldownTimer = setTimeout(() => {
+    cooldownTimer = -1
+    if (!foregroundGuard && !pendingCallback && !isHandlingTag) {
+      unregisterReaderMode()
+    }
+  }, COOLDOWN_MS)
+}
+
+function onReaderTag(err: BusinessError, tagInfo: tag.TagInfo): void {
+  const cb = pendingCallback
+  if (!cb || isHandlingTag) {
+    // 前台守卫或冷却期静默吞掉贴纸，避免拉起系统应用选择器
+    return
+  }
+
+  const sessId = pendingSessionId
+  const isWrite = pendingIsWrite
+  const writeText = pendingWriteText
+  const lockReadOnly = pendingLockReadOnly
+
+  pendingCallback = null
+  isHandlingTag = true
+
+  const finish = (json: string): void => {
+    isHandlingTag = false
+    if (!foregroundGuard && !pendingCallback) {
+      scheduleCooldownDisable()
+    }
+    cb(json)
+  }
+
+  if (err) {
+    finish(buildResultJson(false, '', '', false, false, 'ERROR', err.message || 'NFC 感应异常'))
+    return
+  }
+  if (!tagInfo) {
+    finish(buildResultJson(false, '', '', false, false, 'ERROR', '未获取到 NFC 标签信息'))
+    return
+  }
+
+  const task = isWrite
+    ? handleWriteTag(tagInfo, writeText, lockReadOnly)
+    : handleReadTag(tagInfo)
+  task.then((json: string) => {
+    if (sessId === pendingSessionId || true) {
+      finish(json)
+    }
+  }).catch((taskErr: BusinessError) => {
+    finish(buildResultJson(false, '', '', false, false, 'ERROR', taskErr.message || 'NFC 操作失败'))
+  })
+}
+
+function ensureReaderMode(element: bundleManager.ElementName): boolean {
+  if (readerModeActive && isSameElement(registeredElement, element)) {
+    return true
+  }
+  if (readerModeActive) {
+    unregisterReaderMode()
+  }
+  const discTech: number[] = [tag.NFC_A, tag.NFC_B, tag.NFC_F, tag.NFC_V]
+  try {
+    tag.on('readerMode', element, discTech, onReaderTag)
+    readerModeActive = true
+    registeredElement = element
+    return true
+  } catch (e) {
+    readerModeActive = false
+    registeredElement = null
+    return false
+  }
+}
+
+async function handleReadTag(tagInfo: tag.TagInfo): Promise<string> {
+  const uid = bytesToHex(tagInfo.uid)
+  let ndefTag: tag.NdefTag | null = null
+  try {
+    ndefTag = tag.getNdef(tagInfo)
+  } catch (e) {
+    ndefTag = null
+  }
+  if (!ndefTag) {
+    return buildResultJson(false, '', uid, false, false, 'UNREADABLE', '该标签不是标准 NDEF 格式，无法读取')
+  }
+
+  try {
+    await ndefTag.connect()
+    const msg = await ndefTag.readNdef()
+    const records = msg ? msg.getNdefRecords() : []
+    const text = decodeNdefRecords(records).trim()
+    if (!text) {
+      return buildResultJson(false, '', uid, false, false, 'EMPTY', '该 NFC 标签内容为空')
+    }
+    return buildResultJson(true, text, uid, false, false, 'OK', '')
+  } catch (error) {
+    const err = error as BusinessError
+    return buildResultJson(false, '', uid, false, false, 'UNREADABLE', err.message || '读取 NFC 标签失败')
+  } finally {
+    try {
+      await ndefTag.close()
+    } catch (e) {
+    }
+  }
+}
+
+async function handleWriteTag(tagInfo: tag.TagInfo, text: string, lockReadOnly: boolean): Promise<string> {
+  const uid = bytesToHex(tagInfo.uid)
+  const expected = text.trim()
+  const mimeBytes: number[] = encodeUtf8Bytes(text)
+  const record = tag.ndef.makeMimeRecord(MIME_TYPE, mimeBytes)
+  const msg = tag.ndef.createNdefMessage([record])
+
+  let ndefTag: tag.NdefTag | null = null
+  try {
+    ndefTag = tag.getNdef(tagInfo)
+  } catch (e) {
+    ndefTag = null
+  }
+
+  if (ndefTag) {
+    try {
+      await ndefTag.connect()
+      if (!ndefTag.isNdefWritable()) {
+        return buildResultJson(false, '', uid, false, true, 'READ_ONLY', '该 NFC 标签已锁定为只读，无法写入')
+      }
+      await ndefTag.writeNdef(msg)
+
+      const readBackMsg = await ndefTag.readNdef()
+      const readBackRecords = readBackMsg ? readBackMsg.getNdefRecords() : []
+      const readBackText = decodeNdefRecords(readBackRecords).trim()
+      if (readBackText !== expected) {
+        return buildResultJson(false, readBackText, uid, false, false, 'VERIFY_FAILED', '写入后回读校验不一致，请贴紧标签重试')
+      }
+
+      let locked = false
+      if (lockReadOnly) {
+        try {
+          locked = ndefTag.setReadOnly()
+        } catch (e) {
+          locked = false
+        }
+      }
+      return buildResultJson(
+        true,
+        text,
+        uid,
+        true,
+        locked,
+        'OK',
+        lockReadOnly && !locked ? '写入成功，但该标签不支持只读锁定' : ''
+      )
+    } catch (error) {
+      const err = error as BusinessError
+      return buildResultJson(false, '', uid, false, false, 'ERROR', err.message || '写入 NFC 标签失败')
+    } finally {
+      try {
+        await ndefTag.close()
+      } catch (e) {
+      }
+    }
+  }
+
+  let formatableTag: tag.NdefFormatableTag | null = null
+  try {
+    formatableTag = tag.getNdefFormatable(tagInfo)
+  } catch (e) {
+    formatableTag = null
+  }
+  if (formatableTag) {
+    try {
+      await formatableTag.connect()
+      if (lockReadOnly) {
+        await formatableTag.formatReadOnly(msg)
+      } else {
+        await formatableTag.format(msg)
+      }
+      return buildResultJson(true, text, uid, true, lockReadOnly, 'OK', '')
+    } catch (error) {
+      const err = error as BusinessError
+      return buildResultJson(false, '', uid, false, false, 'ERROR', err.message || '格式化并写入 NFC 标签失败')
+    } finally {
+      try {
+        await formatableTag.close()
+      } catch (e) {
+      }
+    }
+  }
+
+  return buildResultJson(false, '', uid, false, false, 'NOT_NDEF', '该卡片不支持 NDEF 写入')
+}
+
+function startSession(isWrite: boolean, writeText: string, lockReadOnly: boolean, callback: NfcResultCallback): void {
+  if (!isNfcHardwareSupported()) {
+    callback(buildResultJson(false, '', '', false, false, 'UNSUPPORTED', '当前设备不支持 NFC'))
+    return
+  }
+
+  let isOpen = false
+  try {
+    isOpen = nfcController.isNfcOpen()
+  } catch (e) {
+    isOpen = false
+  }
+  if (!isOpen) {
+    callback(buildResultJson(false, '', '', false, false, 'DISABLED', '请先在系统设置中开启 NFC'))
+    return
+  }
+
+  const element = getElementName()
+  if (!element) {
+    callback(buildResultJson(false, '', '', false, false, 'ERROR', '未能获取当前页面上下文'))
+    return
+  }
+
+  clearCooldownTimer()
+  const prevCb = pendingCallback
+  pendingSessionId += 1
+  pendingIsWrite = isWrite
+  pendingWriteText = writeText
+  pendingLockReadOnly = lockReadOnly
+  pendingCallback = callback
+
+  if (!ensureReaderMode(element)) {
+    pendingCallback = null
+    callback(buildResultJson(false, '', '', false, false, 'ERROR', '开启 NFC 前台读卡模式失败'))
+  }
+
+  if (prevCb) {
+    prevCb(buildResultJson(false, '', '', false, false, 'CANCELLED', '已取消上一次 NFC 感应'))
+  }
+}
+
+export function getNfcStatus(): string {
+  if (!isNfcHardwareSupported()) {
+    return buildStatusJson(false, false, false, '当前设备不支持 NFC')
+  }
+  let enabled = false
+  try {
+    enabled = nfcController.isNfcOpen()
+  } catch (e) {
+    enabled = false
+  }
+  return buildStatusJson(true, enabled, enabled, enabled ? '' : '系统 NFC 开关未开启')
+}
+
+export function openNfcSettings(): boolean {
+  try {
+    const context = UTSHarmony.getUIAbilityContext() as common.UIAbilityContext
+    const want: Want = {
+      bundleName: 'com.huawei.hmos.settings',
+      abilityName: 'com.huawei.hmos.settings.MainAbility',
+      uri: 'nfc_settings'
+    }
+    context.startAbility(want)
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+export function setNfcForegroundGuard(enabled: boolean): boolean {
+  if (!enabled) {
+    foregroundGuard = false
+    clearCooldownTimer()
+    if (!pendingCallback && !isHandlingTag) {
+      unregisterReaderMode()
+    }
+    return true
+  }
+
+  if (!isNfcHardwareSupported()) {
+    return false
+  }
+  let isOpen = false
+  try {
+    isOpen = nfcController.isNfcOpen()
+  } catch (e) {
+    isOpen = false
+  }
+  if (!isOpen) {
+    return false
+  }
+
+  const element = getElementName()
+  if (!element) {
+    return false
+  }
+
+  foregroundGuard = true
+  clearCooldownTimer()
+  return ensureReaderMode(element)
+}
+
+export function startNfcRead(alertMessage: string, callback: NfcResultCallback): void {
+  startSession(false, '', false, callback)
+}
+
+export function startNfcWrite(
+  text: string,
+  lockReadOnly: boolean,
+  alertMessage: string,
+  callback: NfcResultCallback
+): void {
+  if (!text) {
+    callback(buildResultJson(false, '', '', false, false, 'ERROR', '写入内容不能为空'))
+    return
+  }
+  startSession(true, text, lockReadOnly, callback)
+}
+
+export function stopNfcSession(): void {
+  clearCooldownTimer()
+  const prevCb = pendingCallback
+  pendingCallback = null
+  if (!foregroundGuard && !isHandlingTag) {
+    unregisterReaderMode()
+  }
+  if (prevCb) {
+    prevCb(buildResultJson(false, '', '', false, false, 'CANCELLED', '已取消 NFC 感应'))
+  }
+}

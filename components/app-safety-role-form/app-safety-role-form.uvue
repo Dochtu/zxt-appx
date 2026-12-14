@@ -52,6 +52,7 @@
         :readonly="page.formReadonly"
         :editable-rows="!page.formReadonly"
         :preserve-records="page.draftRestored"
+        :hidden-field-keys="hiddenFieldKeys"
         @change="page.onFormChange"
       />
     </view>
@@ -90,6 +91,7 @@
 <script setup>
   import { computed, watch } from 'vue'
   import { SAFETY_ROLES, getPermissionLevel } from '@/utils/safety-role'
+  import { isZeroReportHiddenForRole } from '@/utils/safety-forms'
   import { isTaskCardOnlyRole } from '@/utils/task-form-linkage'
   import { useSafetyFormPage } from '@/utils/use-safety-form-page'
   import {
@@ -209,6 +211,14 @@
 
   const isDailyForm = computed(() => page.formKey === 'daily')
 
+  const hideZeroReport = computed(() => isDailyForm.value && isZeroReportHiddenForRole(props.roleKey))
+
+  const hiddenFieldKeys = computed(() => {
+    if (!hideZeroReport.value) return []
+    if (page.formReadonly && page.model && page.model.zeroReport) return []
+    return ['zeroReport']
+  })
+
   const showRoleBanner = computed(() => !props.identityShown)
 
   const role = computed(() => {
@@ -288,14 +298,14 @@
   }
 
   function buttonClass(button) {
-    if (button && button.action === 'submit' && isDailyForm.value && page.model.zeroReport) return 'srf__btn--success'
+    if (button && button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return 'srf__btn--success'
     const style = (button && button.style) || 'ghost'
     return style === 'primary' ? 'srf__btn--primary' : 'srf__btn--ghost'
   }
 
   function buttonLabel(button) {
     if (isButtonLoading(button)) return button.loadingLabel || '处理中...'
-    if (button.action === 'submit' && isDailyForm.value && page.model.zeroReport) return '提交零报告'
+    if (button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return '提交零报告'
     return button.label
   }
 

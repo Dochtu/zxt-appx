@@ -1,0 +1,346 @@
+<template>
+  <view v-if="visible" class="usm" @touchmove.stop.prevent="noop">
+    <view class="usm__mask" @click="onCancel"></view>
+
+    <view class="usm__card" @click.stop>
+      <view class="usm__accent"></view>
+
+      <view class="usm__head">
+        <text class="usm__title">选择登录身份</text>
+        <text class="usm__subtitle">检测到该账号关联多个所属单位，请选择本次进入 APP 的身份</text>
+      </view>
+
+      <scroll-view class="usm__list" direction="vertical">
+        <view
+          v-for="(unit, idx) in units"
+          :key="unit.deptId"
+          class="usm__item"
+          :class="[
+            idx > 0 ? 'usm__item--gap' : '',
+            selectedDeptId === unit.deptId ? 'usm__item--active' : ''
+          ]"
+          @click="selectDept(unit.deptId)"
+        >
+          <view class="usm__item-top">
+            <text
+              class="usm__dept"
+              :class="selectedDeptId === unit.deptId ? 'usm__dept--active' : ''"
+            >{{ unit.deptName }}</text>
+            <view class="usm__radio" :class="selectedDeptId === unit.deptId ? 'usm__radio--active' : ''">
+              <text v-if="selectedDeptId === unit.deptId" class="usm__radio-tick">✓</text>
+            </view>
+          </view>
+
+          <view v-if="unit.positions && unit.positions.length" class="usm__tags">
+            <text
+              v-for="(pos, pIdx) in unit.positions"
+              :key="'p-' + pIdx"
+              class="usm__tag usm__tag--position"
+            >{{ pos }}</text>
+          </view>
+
+          <view v-if="unit.roleNames && unit.roleNames.length" class="usm__tags">
+            <text
+              v-for="(roleName, rIdx) in unit.roleNames"
+              :key="'r-' + rIdx"
+              class="usm__tag usm__tag--role"
+            >{{ roleName }}</text>
+          </view>
+
+          <text
+            v-if="(!unit.positions || !unit.positions.length) && (!unit.roleNames || !unit.roleNames.length)"
+            class="usm__empty-meta"
+          >默认单位身份</text>
+        </view>
+      </scroll-view>
+
+      <view class="usm__actions">
+        <view
+          class="usm__btn usm__btn--cancel"
+          :class="submitting ? 'usm__btn--disabled' : ''"
+          @click="onCancel"
+        >
+          <text class="usm__btn-text usm__btn-text--cancel">返回登录</text>
+        </view>
+        <view
+          class="usm__btn usm__btn--confirm"
+          :class="confirmDisabled ? 'usm__btn--disabled' : ''"
+          @click="onConfirm"
+        >
+          <text class="usm__btn-text usm__btn-text--confirm">{{ submitting ? '进入中...' : '确认进入' }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch } from 'vue'
+
+  const props = defineProps({
+    visible: {
+      type: Boolean,
+      default: false
+    },
+    units: {
+      type: Array,
+      default: () => []
+    },
+    submitting: {
+      type: Boolean,
+      default: false
+    }
+  })
+
+  const emit = defineEmits(['confirm', 'cancel'])
+
+  const selectedDeptId = ref('')
+
+  function initSelection() {
+    const list = Array.isArray(props.units) ? props.units : []
+    if (!list.length) {
+      selectedDeptId.value = ''
+      return
+    }
+    const exists = list.some(item => item && item.deptId === selectedDeptId.value)
+    if (!exists) {
+      selectedDeptId.value = list[0].deptId || ''
+    }
+  }
+
+  watch(() => props.visible, (val) => {
+    if (val) initSelection()
+  }, { immediate: true })
+
+  watch(() => props.units, () => {
+    if (props.visible) initSelection()
+  })
+
+  const confirmDisabled = computed(() => props.submitting || !selectedDeptId.value)
+
+  function selectDept(deptId) {
+    if (props.submitting) return
+    selectedDeptId.value = deptId
+  }
+
+  function onCancel() {
+    if (props.submitting) return
+    emit('cancel')
+  }
+
+  function onConfirm() {
+    if (confirmDisabled.value) return
+    emit('confirm', selectedDeptId.value)
+  }
+
+  function noop() {}
+</script>
+
+<style lang="scss">
+  .usm {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9980;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .usm__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.55);
+  }
+
+  .usm__card {
+    position: relative;
+    width: 640rpx;
+    padding: 36rpx 24rpx 28rpx;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 24rpx 68rpx rgba(17, 24, 39, 0.24);
+    overflow: hidden;
+  }
+
+  .usm__accent {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 8rpx;
+    background-color: #1d6df2;
+  }
+
+  .usm__head {
+    margin-top: 8rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .usm__title {
+    font-size: 34rpx;
+    font-weight: 600;
+    color: #1f2533;
+    line-height: 46rpx;
+    text-align: center;
+  }
+
+  .usm__subtitle {
+    margin-top: 8rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    line-height: 36rpx;
+    text-align: center;
+  }
+
+  .usm__list {
+    margin-top: 24rpx;
+    height: 520rpx;
+  }
+
+  .usm__item {
+    padding: 22rpx 20rpx;
+    border-radius: 16rpx;
+    border: 2rpx solid #e5eaf3;
+    background-color: #f8faff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .usm__item--gap {
+    margin-top: 16rpx;
+  }
+
+  .usm__item--active {
+    border-color: #1d6df2;
+    background-color: #eef5ff;
+  }
+
+  .usm__item-top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .usm__dept {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 30rpx;
+    font-weight: 600;
+    color: #1f2533;
+    line-height: 42rpx;
+  }
+
+  .usm__dept--active {
+    color: #1d6df2;
+  }
+
+  .usm__radio {
+    width: 36rpx;
+    height: 36rpx;
+    border-radius: 999rpx;
+    border: 2rpx solid #c3ccd9;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .usm__radio--active {
+    border-color: #1d6df2;
+    background-color: #1d6df2;
+  }
+
+  .usm__radio-tick {
+    font-size: 22rpx;
+    color: #ffffff;
+    line-height: 22rpx;
+  }
+
+  .usm__tags {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .usm__tag {
+    margin-right: 10rpx;
+    margin-bottom: 6rpx;
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+  }
+
+  .usm__tag--position {
+    background-color: #dcebff;
+    color: #1d6df2;
+  }
+
+  .usm__tag--role {
+    background-color: #eef1f6;
+    color: #5f6b7d;
+  }
+
+  .usm__empty-meta {
+    margin-top: 10rpx;
+    font-size: 22rpx;
+    color: #8a94a6;
+    line-height: 32rpx;
+  }
+
+  .usm__actions {
+    margin-top: 24rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .usm__btn {
+    flex: 1;
+    height: 84rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .usm__btn--cancel {
+    margin-right: 18rpx;
+    background-color: #f1f3f8;
+  }
+
+  .usm__btn--confirm {
+    background-color: #1d6df2;
+  }
+
+  .usm__btn--disabled {
+    opacity: 0.5;
+  }
+
+  .usm__btn-text {
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .usm__btn-text--cancel {
+    color: #5f6b7d;
+  }
+
+  .usm__btn-text--confirm {
+    color: #ffffff;
+  }
+</style>

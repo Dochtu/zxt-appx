@@ -1,0 +1,13 @@
+{
+  "id": "zxt-external-url",
+  "displayName": "系统外部链接跳转",
+  "version": "1.0.0",
+  "description": "在 iOS 端调用系统原生能力打开内部分发链接与 OTA 安装链接",
+  "dcloudext": {
+    "type": "uts"
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": []
+  }
+}

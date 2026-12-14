@@ -1,0 +1,28 @@
+export function getNfcStatus(): string {
+  return NfcNative.getStatus()
+}
+
+export function openNfcSettings(): boolean {
+  return NfcNative.openSettings()
+}
+
+export function setNfcForegroundGuard(enabled: boolean): boolean {
+  return NfcNative.setForegroundGuard(enabled)
+}
+
+export function startNfcRead(alertMessage: string, callback: (resJson: string) => void): void {
+  NfcNative.startRead(alertMessage, callback)
+}
+
+export function startNfcWrite(
+  text: string,
+  lockReadOnly: boolean,
+  alertMessage: string,
+  callback: (resJson: string) => void
+): void {
+  NfcNative.startWrite(text, lockReadOnly, alertMessage, callback)
+}
+
+export function stopNfcSession(): void {
+  NfcNative.stopSession()
+}

@@ -29,6 +29,10 @@
 
       <view class="profile__card">
         <text class="profile__title">{{ editing ? '编辑基本资料' : '基本资料' }}</text>
+        <view v-if="deptName" class="profile__row">
+          <text class="profile__label">所属单位</text>
+          <text class="profile__value">{{ deptName }}</text>
+        </view>
         <view v-if="identityText" class="profile__row">
           <text class="profile__label">角色</text>
           <text class="profile__value">{{ identityText }}</text>
@@ -98,7 +102,8 @@
   import { getAccountRoleTitle } from '@/utils/safety-role'
 
   const userStore = useUserStore()
-  const identityText = computed(() => getAccountRoleTitle(userStore.roles || []))
+  const identityText = computed(() => userStore.activeIdentityLabel || getAccountRoleTitle(userStore.roles || []))
+  const deptName = computed(() => userStore.deptName || '')
   const sexOptions = [
     { value: '0', label: '男' },
     { value: '1', label: '女' }

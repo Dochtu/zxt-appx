@@ -26,6 +26,9 @@ export const HOME_PAGE = '/pages/home/index'
  */
 export const SPLASH_PAGE = '/pages/splash/index'
 
+/** App 版本更新弹窗页（uni-app x dialogPage） */
+export const UPDATE_DIALOG_PAGE = '/pages/common/update-dialog/index'
+
 /**
  * 跳登录页：reLaunch 失败时退化为 redirectTo，并打日志。
  * 不吞错误 —— 登录页打不开等于用户无路可走，必须能在 logcat 里看到。

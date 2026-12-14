@@ -39,6 +39,15 @@
             }
         },
         {
+            "path": "pages/common/update-dialog/index",
+            "style": {
+                "navigationStyle": "custom",
+                "backgroundColor": "transparent",
+                "disableScroll": true,
+                "disableSwipeBack": true
+            }
+        },
+        {
             "path": "pages/mine/pwd/index",
             "style": {
                 "navigationBarTitleText": "修改密码",
@@ -70,6 +79,13 @@
             "path": "pages/mine/watermark/index",
             "style": {
                 "navigationBarTitleText": "水印设置",
+                "backgroundColor": "#f5f6fa"
+            }
+        },
+        {
+            "path": "pages/mine/nfc/index",
+            "style": {
+                "navigationBarTitleText": "NFC 标签录入",
                 "backgroundColor": "#f5f6fa"
             }
         },

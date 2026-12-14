@@ -62,8 +62,9 @@
   import { ref, computed, onMounted, onUnmounted } from 'vue'
   import { useUserStore } from '@/store'
   import { getAccountRoleTitle } from '@/utils/safety-role'
-  import { getNoticeStats, invalidateNoticeStats } from '@/utils/notice-stats'
-  import { NOTICE_READ_STATUS_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
+  import { getNoticeStats, invalidateNoticeStats, NOTICE_GLOBAL_STATS_EVENT } from '@/utils/notice-stats'
+  import { NOTICE_READ_STATUS_EVENT, NOTICE_DIRTY_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
+  import { APP_VISIBILITY_EVENT, isAppActive } from '@/utils/app-visibility'
   import { getStatusBarHeight, buildStatusBarPaddingTop } from '@/utils/status-bar'
   import { rpx2px } from '@/utils/rpx'
 
@@ -118,23 +119,48 @@
     return buildStatusBarPaddingTop(24)
   })
 
-  const deptName = ref('')
+  const loadedDeptName = ref('')
+  const deptName = computed(() => userStore.deptName || loadedDeptName.value)
   const noticeCount = ref(0)
   /** 'idle'（还没取到）/ 'ok'（取到，0 也不显示）/ 'fail'（取数失败，显示 --） */
   const noticeCountState = ref('idle')
 
   let slowTimer = null
-  let dirtyTimer = null
   let resumeTimer = null
   /** 最近一次处理过的脏序号 */
   let lastDirtySeq = 0
+  const hostRoute = (() => {
+    try {
+      if (typeof getCurrentPages !== 'function') return ''
+      const pages = getCurrentPages()
+      if (!pages || !pages.length) return ''
+      const top = pages[pages.length - 1]
+      return String((top && (top.route || top.__route__)) || '')
+    } catch (e) {
+      return ''
+    }
+  })()
+
+  function isTopHostPage() {
+    if (!hostRoute) return true
+    try {
+      if (typeof getCurrentPages !== 'function') return true
+      const pages = getCurrentPages()
+      if (!pages || !pages.length) return true
+      const top = pages[pages.length - 1]
+      const topRoute = String((top && (top.route || top.__route__)) || '')
+      return !topRoute || topRoute === hostRoute
+    } catch (e) {
+      return true
+    }
+  }
 
   const userStore = useUserStore()
   const displayName = computed(() => userStore.name || '未登录')
   const displayAvatar = computed(() => userStore.avatarPreview || userStore.avatar || '')
 
   /** 左上角职称（账号唯一身份）；非三类负责人身份为空串 → 模板整行不渲染 */
-  const identityText = computed(() => getAccountRoleTitle(userStore.roles || []))
+  const identityText = computed(() => userStore.activeIdentityLabel || getAccountRoleTitle(userStore.roles || []))
 
   const noticeCountText = computed(() => {
     if (noticeCountState.value === 'fail') return '--'
@@ -152,11 +178,15 @@
   }
 
   function loadHeaderInfo() {
-    userStore.getInfo().then(res => {
+    if (userStore.deptName) {
+      loadedDeptName.value = userStore.deptName
+      return
+    }
+    userStore.getInfo({ maxAgeMs: 15000 }).then(res => {
       const user = getUserInfo(res)
-      deptName.value = (user && user.dept && user.dept.deptName) || (user && user.deptName) || ''
+      loadedDeptName.value = (user && user.dept && user.dept.deptName) || (user && user.deptName) || ''
     }).catch(() => {
-      deptName.value = ''
+      loadedDeptName.value = ''
     })
   }
 
@@ -179,7 +209,9 @@
 
   function startPoll() {
     stopPoll()
+    if (!isAppActive()) return
     slowTimer = setInterval(() => {
+      if (!isAppActive() || !isTopHostPage()) return
       loadNoticeCount()
     }, 30000)
   }
@@ -200,7 +232,7 @@
     resumeTimer = setTimeout(() => {
       resumeTimer = null
       startPoll()
-      loadNoticeCount()
+      if (isAppActive() && isTopHostPage()) loadNoticeCount()
     }, 60 * 1000)
   }
 
@@ -211,27 +243,12 @@
     }
   }
 
-  function startDirtyCheck() {
-    stopDirtyCheck()
-    const check = () => {
-      // 脏序号：只处理「比自己处理过的更新」的那一次，且不删除 key —— 同一 key 还有别的消费者
-      const seq = readNoticeDirtySeq()
-      if (seq && seq !== lastDirtySeq) {
-        lastDirtySeq = seq
-        // 脏序号只代表「未读可能变了」，统计缓存必须一起作废
-        invalidateNoticeStats()
-        loadNoticeCount()
-      }
-      // 每 3s 一次：1s 一次的唤醒会频繁抢主线程，表现为切换 tab / 滚动掉帧
-      dirtyTimer = setTimeout(check, 3000)
-    }
-    check()
-  }
-
-  function stopDirtyCheck() {
-    if (dirtyTimer) {
-      clearTimeout(dirtyTimer)
-      dirtyTimer = null
+  function syncDirtyIfNeeded() {
+    const seq = readNoticeDirtySeq()
+    if (seq && seq !== lastDirtySeq) {
+      lastDirtySeq = seq
+      invalidateNoticeStats()
+      loadNoticeCount()
     }
   }
 
@@ -241,26 +258,51 @@
 
   /** 具名引用注册/注销，避免匿名函数无法 off 导致监听器泄漏 */
   function noticeReadHandler() {
+    lastDirtySeq = readNoticeDirtySeq() || lastDirtySeq
     loadNoticeCount()
+  }
+
+  function noticeDirtyHandler() {
+    syncDirtyIfNeeded()
+  }
+
+  function noticeGlobalStatsHandler(stats) {
+    if (!stats) return
+    noticeCount.value = Number(stats.unread) || 0
+    noticeCountState.value = 'ok'
+  }
+
+  function appVisibilityHandler(active) {
+    if (!active) {
+      stopPoll()
+      return
+    }
+    startPoll()
+    if (isTopHostPage()) syncDirtyIfNeeded()
   }
 
   onMounted(() => {
     loadHeaderInfo()
+    lastDirtySeq = readNoticeDirtySeq() || 0
     loadNoticeCount()
     if (typeof uni.$on === 'function') {
       uni.$on(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+      uni.$on(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
+      uni.$on(NOTICE_GLOBAL_STATS_EVENT, noticeGlobalStatsHandler)
+      uni.$on(APP_VISIBILITY_EVENT, appVisibilityHandler)
     }
     startPoll()
-    startDirtyCheck()
   })
 
   onUnmounted(() => {
     if (typeof uni.$off === 'function') {
       uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+      uni.$off(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
+      uni.$off(NOTICE_GLOBAL_STATS_EVENT, noticeGlobalStatsHandler)
+      uni.$off(APP_VISIBILITY_EVENT, appVisibilityHandler)
     }
     stopPoll()
     clearPollResume()
-    stopDirtyCheck()
   })
 
   defineExpose({

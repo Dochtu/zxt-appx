@@ -1,0 +1,30 @@
+import { UTSAndroid } from 'io.dcloud.uts'
+
+export function getNfcStatus(): string {
+  return NfcNative.getStatus(UTSAndroid.getAppContext())
+}
+
+export function openNfcSettings(): boolean {
+  return NfcNative.openSettings(UTSAndroid.getAppContext())
+}
+
+export function setNfcForegroundGuard(enabled: boolean): boolean {
+  return NfcNative.setForegroundGuard(UTSAndroid.getUniActivity(), enabled)
+}
+
+export function startNfcRead(alertMessage: string, callback: (resJson: string) => void): void {
+  NfcNative.startRead(UTSAndroid.getUniActivity(), alertMessage, callback)
+}
+
+export function startNfcWrite(
+  text: string,
+  lockReadOnly: boolean,
+  alertMessage: string,
+  callback: (resJson: string) => void
+): void {
+  NfcNative.startWrite(UTSAndroid.getUniActivity(), text, lockReadOnly, alertMessage, callback)
+}
+
+export function stopNfcSession(): void {
+  NfcNative.stopSession()
+}

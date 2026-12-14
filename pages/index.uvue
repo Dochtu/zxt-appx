@@ -122,7 +122,7 @@
   import { ref, computed, onMounted, onUnmounted } from 'vue'
   import { getInfo } from '@/api/login'
   import { getNoticeStats, invalidateNoticeStats } from '@/utils/notice-stats'
-  import { NOTICE_READ_STATUS_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
+  import { NOTICE_READ_STATUS_EVENT, NOTICE_DIRTY_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
   import { PAGE_SIZE, TASK_STATUS_TABS, appendUniqueTasks, fetchTaskPage, resolveHasMore } from '@/utils/task-list'
   import {
     WORK_TASK_TAB,
@@ -157,7 +157,7 @@
   /** 'idle'（还没取到）/ 'ok'（取到，0 不显示）/ 'fail'（取数失败，显示 --） */
   const noticeUnreadState = ref('idle')
   let noticeReadHandler = null
-  let noticeDirtyTimer = null
+  let noticeDirtyHandler = null
   /** 最近一次处理过的脏序号，避免同一次脏标记被反复消费 */
   let lastDirtySeq = 0
   let noticeEventsBound = false
@@ -281,49 +281,44 @@
     })
   }
 
+  function syncNoticeDirtySeq() {
+    const seq = readNoticeDirtySeq()
+    if (seq && seq !== lastDirtySeq) {
+      lastDirtySeq = seq
+      invalidateNoticeStats()
+      loadNoticeTabCount()
+    }
+  }
+
   /** 具名引用注册/注销，避免匿名函数无法 off 导致监听器泄漏 */
   function ensureNoticeEvents() {
-    if (noticeEventsBound) return
+    if (noticeEventsBound) {
+      syncNoticeDirtySeq()
+      return
+    }
     noticeEventsBound = true
     noticeReadHandler = () => {
+      lastDirtySeq = readNoticeDirtySeq() || lastDirtySeq
       loadNoticeTabCount()
+    }
+    noticeDirtyHandler = () => {
+      syncNoticeDirtySeq()
     }
     if (typeof uni.$on === 'function') {
       uni.$on(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+      uni.$on(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
     }
-    startNoticeDirtyCheck()
+    syncNoticeDirtySeq()
   }
 
   function unbindNoticeEvents() {
-    if (noticeReadHandler && typeof uni.$off === 'function') {
-      uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+    if (typeof uni.$off === 'function') {
+      if (noticeReadHandler) uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
+      if (noticeDirtyHandler) uni.$off(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
     }
     noticeReadHandler = null
-    stopNoticeDirtyCheck()
+    noticeDirtyHandler = null
     noticeEventsBound = false
-  }
-
-  function startNoticeDirtyCheck() {
-    stopNoticeDirtyCheck()
-    const check = () => {
-      // 脏序号 + 各自记账，不删 key（同 key 还有 AppHeader 在消费）
-      const seq = readNoticeDirtySeq()
-      if (seq && seq !== lastDirtySeq) {
-        lastDirtySeq = seq
-        // 脏序号只说明「未读可能变了」，统计缓存必须一起作废
-        invalidateNoticeStats()
-        loadNoticeTabCount()
-      }
-      noticeDirtyTimer = setTimeout(check, 2000)
-    }
-    check()
-  }
-
-  function stopNoticeDirtyCheck() {
-    if (noticeDirtyTimer) {
-      clearTimeout(noticeDirtyTimer)
-      noticeDirtyTimer = null
-    }
   }
 
   // ---- 跳转目标 ----
@@ -656,6 +651,10 @@
     loadDeptName()
     refreshPageTasks()
     loadPointStats()
+  })
+
+  onHide(() => {
+    if (!props.hideHeader) unbindNoticeEvents()
   })
 </script>
 

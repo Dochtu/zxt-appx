@@ -112,6 +112,7 @@
   import { updateBadgeCount } from '@/utils/badge'
   import { VERIFY_MODE, resolveVerifyMode } from '@/utils/task-form-linkage'
   import { createSessionChangedError } from '@/utils/auth'
+  import { SAFETY_DRAFT_FLUSH_EVENT } from '@/utils/app-visibility'
 
   const LEGACY_REPLY_FORM_DRAFT_PREFIX = 'task-reply-form-draft:v1:'
 
@@ -122,12 +123,23 @@
   const photos = ref([])
   let draft = null
   let finished = false
+  let persistTimer = null
+  let persistPending = false
+
+  function cancelPersistTimer() {
+    if (persistTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(persistTimer)
+    }
+    persistTimer = null
+    persistPending = false
+  }
 
   function active() {
     return !!draft && draft.active() && !finished
   }
 
   function persist() {
+    cancelPersistTimer()
     if (!active()) throw createSessionChangedError()
     draft.write({ text: replyText.value, photos: photos.value })
   }
@@ -139,6 +151,29 @@
     } catch (error) {
       uni.showToast({ title: '整改草稿保存失败，请检查设备空间', icon: 'none' })
     }
+  }
+
+  function schedulePersistText() {
+    if (!active()) return
+    persistPending = true
+    if (persistTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(persistTimer)
+    }
+    let fired = false
+    const id = setTimeout(() => {
+      fired = true
+      persistTimer = null
+      if (!persistPending) return
+      persistPending = false
+      persistText()
+    }, 500)
+    if (!fired) persistTimer = id
+  }
+
+  function flushPersistText() {
+    if (!persistPending) return
+    cancelPersistTimer()
+    persistText()
   }
   const quickReplies = ['收到', '已完成']
   const submitting = ref(false)
@@ -163,7 +198,7 @@
 
   function onReplyInput(e) {
     replyText.value = e.detail.value
-    persistText()
+    schedulePersistText()
   }
 
   function useQuickReply(text) {
@@ -211,6 +246,7 @@
     uploading.value = true
     uni.chooseImage({
       count: Math.min(3, remaining),
+      sizeType: ['compressed'],
       sourceType: ['camera'],
       success: async res => {
         try {
@@ -319,6 +355,7 @@
 
   function submitReply() {
     if (finished || submitting.value || uploading.value) return
+    flushPersistText()
 
     if (!String(replyText.value || '').trim()) {
       replyFocused.value = false
@@ -357,6 +394,7 @@
       return handleIssue({ issueId, remark, images: imageUrls.join(',') }).then(() => {
         if (!active()) return
         finished = true
+        cancelPersistTimer()
         try {
           draft.clear(photos.value)
         } catch (error) {
@@ -389,6 +427,9 @@
   }
 
   onLoad((options) => {
+    if (typeof uni.$on === 'function') {
+      uni.$on(SAFETY_DRAFT_FLUSH_EVENT, flushPersistText)
+    }
     const opts = options || {}
     const raw = opts.issueId || opts.taskId || ''
     try {
@@ -418,7 +459,15 @@
     }
   })
 
+  onHide(() => {
+    flushPersistText()
+  })
+
   onUnload(() => {
+    if (typeof uni.$off === 'function') {
+      uni.$off(SAFETY_DRAFT_FLUSH_EVENT, flushPersistText)
+    }
+    flushPersistText()
     if (draft) draft.dispose()
   })
 </script>

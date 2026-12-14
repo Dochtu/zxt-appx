@@ -17,6 +17,8 @@
   import { updateBadgeCount, reapplyBadge, startBadgeAutoRefresh, stopBadgeAutoRefresh } from '@/utils/badge'
   import { hasConfirmedCurrentVersion } from '@/utils/agreement'
   import { handleAuthFailure } from '@/utils/session'
+  import { pauseUpdatePolling, syncAppUpdateOnResume } from '@/utils/app-update'
+  import { setAppActive, flushPendingFormDrafts } from '@/utils/app-visibility'
 
   /**
    * 冷启动的第一次 onAppShow 标记。
@@ -48,6 +50,7 @@
   })
 
   onAppShow((options) => {
+    setAppActive(true)
     const firstShow = pendingFirstShow
     pendingFirstShow = false
 
@@ -86,10 +89,17 @@
       startBadgeAutoRefresh()
     }
 
+    // 回前台同步系统后台下载进度或拉起已完成的安装包；强制更新弹窗若被切走则补回
+    syncAppUpdateOnResume()
+
     console.log('App Show, path =', options.path)
   })
 
   onAppHide(() => {
+    flushPendingFormDrafts()
+    setAppActive(false)
+    // 进后台停止 JS 侧下载进度轮询（Android DownloadManager 仍在系统后台持续下载）
+    pauseUpdatePolling()
     // ★ 进后台必须停掉 60s 的角标轮询：否则后台一直打接口（耗电/流量/后端无效负载），
     //   后台限制下失败还会连环触发静默 401。旧 App.vue:33 有这一步，迁移时漏了。
     stopBadgeAutoRefresh()

@@ -28,6 +28,15 @@ export default {
     refreshTimeout: 10000
   },
   /**
+   * App 自动检查更新配置（仅 Android App 端自动下载安装）。
+   * checkPath 为免登录接口路径，后续后端接口地址调整时只改这里即可。
+   */
+  appUpdate: {
+    enabled: true,
+    checkPath: '/system/app/version/latest',
+    timeout: 8000
+  },
+  /**
    * 图片地址诊断开关（utils/image-url.js）。
    * true  → 控制台/logcat 打印每张图的 `raw -> resolved` 与加载失败原因，
    *         用来区分「地址不对」「地址对但被拒绝」「数据层没拿到 images」三类故障；
@@ -51,7 +60,7 @@ export default {
     name: "campus-safety-app",
     // 应用版本：仅作兜底，运行时以 uni.getAppBaseInfo().appVersion 为准（见 pages/mine/about）
     // 两份硬编码版本号一定会漂移，别再往上加第三份。
-    version: "2.0.0",
+    version: "2.0.5",
     // 应用 logo：直接取打包用的应用图标（static/icons 里替换后的图），
     // 登录页 / 关于页共用这一份，不再单独维护第二张 logo 图
     logo: "/static/icons/192x192.png",

@@ -62,7 +62,7 @@
           <text class="cp-label">检查点名称：</text>
           <view class="cp-value-wrap">
             <text class="cp-value">{{ detailTitle }}</text>
-            <text class="cp-scan-badge">扫码自动填充</text>
+            <text class="cp-scan-badge">{{ nfcEnabled ? 'NFC/扫码自动填充' : '扫码自动填充' }}</text>
           </view>
         </view>
 
@@ -164,6 +164,9 @@
     getCheckpointUnitName
   } from '@/utils/checkpoint-normalizer'
   import { alertDialog, confirmDialog } from '@/utils/app-dialog'
+  import { NFC_ENABLED } from '@/utils/app-nfc'
+
+  const nfcEnabled = NFC_ENABLED
 
   const REMOTE_SEARCH_DEBOUNCE = 300
 
@@ -615,7 +618,7 @@
     if (!detail.value.checkpointId) {
       await alertDialog({
         title: '请先选择检查点',
-        content: '输入名称搜索并点选，或直接扫码。',
+        content: nfcEnabled ? '输入名称搜索并点选，或返回后通过 NFC 碰一碰 / 扫一扫录入。' : '输入名称搜索并点选，或直接扫码。',
         tone: 'warning',
         confirmText: '知道了'
       })

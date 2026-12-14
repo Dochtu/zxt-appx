@@ -301,7 +301,7 @@
       </view>
 
       <view
-        v-else-if="block.type === 'check'"
+        v-else-if="block.type === 'check' && !isFieldHidden(block.key)"
         class="sf-check"
         :class="model[block.key] ? 'sf-check--selected' : (readonly ? 'sf-check--readonly' : '')"
         @click="onToggleCheck(block.key)"
@@ -377,12 +377,8 @@
     isRecordBlock,
     normalizeCheckRecordStatus,
     visibleTableColumns,
-    CHECK_RECORD_STATUS,
-    ZERO_REPORT_CONFIRM_TITLE,
-    ZERO_REPORT_CONFIRM_CONTENT,
-    checkZeroReportEligibility
+    CHECK_RECORD_STATUS
   } from '@/utils/safety-forms'
-  import { alertDialog, confirmDialog } from '@/utils/app-dialog'
   import {
     CHECK_ROWS_REFRESH_EVENT,
     fetchCheckRows,
@@ -547,12 +543,6 @@
     })
   }
 
-  function syncZeroReportValidity() {
-    if (props.formKey === 'daily' && props.model && props.model.zeroReport && !checkZeroReportEligibility(props.model).ok) {
-      props.model.zeroReport = false
-    }
-  }
-
   function emitChange() {
     emit('change', { formKey: props.formKey, model: props.model })
   }
@@ -574,7 +564,6 @@
       const merged = mergeCheckRows(current, result.rows, { preserveMissing: props.preserveRecords || checkError.value })
       if (!Array.isArray(current) || merged.changed) {
         props.model[block.key] = merged.rows
-        syncZeroReportValidity()
         emitChange()
       }
     }).catch(error => {
@@ -603,7 +592,6 @@
       if (merged.added > 0 || merged.updated > 0) {
         props.model[block.key] = merged.rows
         flashRows(merged.addedRows, merged.updatedRows)
-        syncZeroReportValidity()
         // ★ 必须落草稿：填充结果是用户的操作成果，不落盘则切页后凭空消失
         emitChange()
         checkError.value = false
@@ -683,6 +671,13 @@
     updatedIds.value = []
   }
 
+  /** 字段是否在隐藏名单内（宿主按身份控制，如网格员隐藏 zeroReport） */
+  function isFieldHidden(key) {
+    if (!key) return false
+    const hidden = props.hiddenFieldKeys || []
+    return hidden.indexOf(key) !== -1
+  }
+
   /** 签字块字段：剔除宿主声明隐藏的 key */
   function visibleFields(fields) {
     const hidden = props.hiddenFieldKeys || []
@@ -706,7 +701,7 @@
    * 展示用的列顺序：只在 App 展示层把日检表「状态」、周巡表「销号情况」提到序号之后
    * （schema 里它排最后是纸面版式要求，导出仍走 block.columns）。
    */
-  function displayColumns(block) {
+  function computeDisplayColumns(block) {
     // ★ 2026-11-17：先按当前数据过滤条件列 —— 日检表的「来源网格员」只在
     //   安全员汇总过网格员记录之后才出现，未汇总的表仍按附件 1-1 的 9 列展示。
     const cols = visibleTableColumns(block, rowsOf(block))
@@ -724,17 +719,56 @@
     return [statusCol].concat(rest)
   }
 
+  /** 按 block.key 缓存可见列，避免模板 v-for="row" 内每行重复扫描全表 rowsOf(block) */
+  const blockColumnsMap = computed(() => {
+    const map = {}
+    const blocks = form.value.blocks || []
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      if (b && b.type === 'table' && b.key) {
+        map[b.key] = computeDisplayColumns(b)
+      }
+    }
+    return map
+  })
+
+  function displayColumns(block) {
+    if (block && block.key && blockColumnsMap.value[block.key]) {
+      return blockColumnsMap.value[block.key]
+    }
+    return computeDisplayColumns(block)
+  }
+
   /** 列宽（rpx）——表头与数据行共用这一个入口 */
   function columnWidth(col) {
     const width = Number(col && col.width)
     return Number.isFinite(width) && width > 0 ? width : DEFAULT_COL_WIDTH
   }
 
-  /** 表格总宽（rpx 数值）：序号列 + 各列 + 操作列 */
-  function tableWidthRpx(block) {
+  function computeTableWidthRpx(block) {
     // 用 displayColumns 而不是 block.columns：条件列没出现时不能把它的宽度也算进去
     const cols = displayColumns(block).reduce((sum, col) => sum + columnWidth(col), 0)
     return IDX_COL_WIDTH + cols + (canEditRows.value ? OP_COL_WIDTH : 0)
+  }
+
+  const blockWidthRpxMap = computed(() => {
+    const map = {}
+    const blocks = form.value.blocks || []
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      if (b && b.type === 'table' && b.key) {
+        map[b.key] = computeTableWidthRpx(b)
+      }
+    }
+    return map
+  })
+
+  /** 表格总宽（rpx 数值）：序号列 + 各列 + 操作列 */
+  function tableWidthRpx(block) {
+    if (block && block.key && blockWidthRpxMap.value[block.key] !== undefined) {
+      return blockWidthRpxMap.value[block.key]
+    }
+    return computeTableWidthRpx(block)
   }
 
   /** 表格总宽（带单位，供 style 用） */
@@ -779,7 +813,6 @@
     const row = rows && rows[rowIndex]
     if (!row) return
     row[colKey] = readEventValue(event)
-    syncZeroReportValidity()
     emitChange()
   }
 
@@ -791,36 +824,12 @@
     const row = rows && rows[rowIndex]
     if (!row || !option) return
     row[colKey] = option.key
-    syncZeroReportValidity()
     emitChange()
   }
 
   function onToggleCheck(key) {
-    if (props.readonly) return
-    const next = !props.model[key]
-    if (key === 'zeroReport' && next) {
-      const targetModel = props.model
-      return confirmDialog({
-        title: ZERO_REPORT_CONFIRM_TITLE,
-        content: ZERO_REPORT_CONFIRM_CONTENT,
-        cancelText: '取消',
-        confirmText: '确认'
-      }).then(confirmed => {
-        if (!confirmed || props.readonly || targetModel !== props.model) return
-        const check = checkZeroReportEligibility(props.model)
-        if (!check.ok) {
-          return alertDialog({
-            title: check.title || '提示',
-            content: check.message,
-            confirmText: '知道了',
-            tone: 'warning'
-          })
-        }
-        props.model[key] = true
-        emitChange()
-      })
-    }
-    props.model[key] = next
+    if (props.readonly || isFieldHidden(key)) return
+    props.model[key] = !props.model[key]
     emitChange()
   }
 
@@ -852,13 +861,14 @@
       uni.showToast({ title: result.reason === 'last-row' ? '至少保留一行' : '无法删除该行', icon: 'none' })
       return
     }
-    syncZeroReportValidity()
     emitChange()
   }
 
+  const computedMetrics = computed(() => computeFieldMap(props.model))
+
   /** 计算列（整改完成率） */
   function computedValue(key) {
-    return computeFieldMap(props.model)[key]
+    return computedMetrics.value[key]
   }
 
   /** 角色切换 → 换表 → 记录块跟着换，必须按新表重新取数 */

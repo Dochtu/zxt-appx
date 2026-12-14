@@ -12,7 +12,7 @@
  */
 
 import { getToken } from '@/utils/auth'
-import { LOGIN_PAGE, HOME_PAGE, SPLASH_PAGE, reLaunchToLogin } from '@/utils/routes'
+import { LOGIN_PAGE, HOME_PAGE, SPLASH_PAGE, UPDATE_DIALOG_PAGE, reLaunchToLogin } from '@/utils/routes'
 
 /**
  * ★ 迁移期开关：为 true 时，未登录也允许跳转到非白名单页面。
@@ -37,7 +37,8 @@ let migrationWarned = false
 const WHITE_LIST = [
   SPLASH_PAGE,
   LOGIN_PAGE,
-  '/pages/common/agreement/index'
+  '/pages/common/agreement/index',
+  UPDATE_DIALOG_PAGE
 ]
 
 function checkWhite(url) {

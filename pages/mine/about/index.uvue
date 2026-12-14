@@ -48,7 +48,7 @@
 
       <view class="about__card">
         <!-- 长按版本信息行 = 复制角标诊断日志（售后/厂商工单取证用，无可见 UI 改动） -->
-        <view class="about__cell" @longpress="handleCopyBadgeLog">
+        <view class="about__cell about__cell--line" @longpress="handleCopyBadgeLog">
           <view class="about__cell-left">
             <view class="about__icon-box">
               <app-icon name="version" :size="34" color="#1d6df2" />
@@ -56,6 +56,17 @@
             <text class="about__cell-title">版本信息</text>
           </view>
           <text class="about__cell-value">v{{ version }}</text>
+        </view>
+
+        <view class="about__cell" @click="handleCheckUpdate">
+          <view class="about__cell-left">
+            <view class="about__icon-box">
+              <app-icon name="refresh" :size="34" color="#1d6df2" />
+            </view>
+            <text class="about__cell-title">检查更新</text>
+          </view>
+          <text v-if="updateStatusText" class="about__cell-value">{{ updateStatusText }}</text>
+          <app-icon v-else name="right" :size="24" color="#9aa3b1" />
         </view>
       </view>
     </view>
@@ -67,6 +78,7 @@
   import { useConfigStore } from '@/store'
   import { openAgreement, AGREEMENT_TYPE } from '@/utils/agreement'
   import { copyBadgeReport } from '@/utils/badge-diag'
+  import { checkAppUpdate, updateState } from '@/utils/app-update'
 
   /** 应用名称与应用图标同源，与 manifest.json 的 name 保持一致 */
   const appName = '智巡通'
@@ -90,9 +102,26 @@
     return (cfg && cfg.appInfo && cfg.appInfo.version) || '-'
   })
 
+  const updateStatusText = computed(() => {
+    if (updateState.checking) return '检查中...'
+    if (updateState.backgrounded && updateState.status === 'downloading') {
+      return '下载中 ' + updateState.progress + '%'
+    }
+    if (updateState.backgrounded && (updateState.status === 'ready' || updateState.status === 'installing')) {
+      return updateState.platform === 'ios' ? '更新中' : '待安装'
+    }
+    return ''
+  })
+
   /** 打开协议页：与登录页、首次引导弹框走同一入口方法，内容必然一致 */
   function handleOpenAgreement(type) {
     openAgreement(type)
+  }
+
+  /** 手动检查更新 */
+  function handleCheckUpdate() {
+    if (updateState.checking) return
+    checkAppUpdate({ manual: true })
   }
 
   /**

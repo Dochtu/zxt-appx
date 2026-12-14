@@ -1,0 +1,544 @@
+<template>
+  <!--
+    App 版本更新弹窗（uni-app x dialogPage）
+    - 通过 uni.openDialogPage 拉起，可覆盖原生 tabBar 与导航栏
+    - ucss 约束：单 class 平铺、禁用 gap / vw / vh / min() / overflow-y: auto
+  -->
+  <view class="upd" @click="onMaskTap" @touchmove.stop.prevent="noop">
+    <view class="upd__card" @click.stop>
+      <view class="upd__accent" :class="accentClass"></view>
+
+      <view class="upd__head">
+        <view class="upd__badge" :class="badgeClass">
+          <text class="upd__badge-text" :class="badgeTextClass">{{ badgeLabel }}</text>
+        </view>
+        <text class="upd__title">{{ state.title || '发现新版本' }}</text>
+        <view class="upd__versions">
+          <text class="upd__version-chip upd__version-chip--old">{{ localVersionLabel }}</text>
+          <text class="upd__version-arrow">→</text>
+          <text class="upd__version-chip upd__version-chip--new">{{ remoteVersionLabel }}</text>
+        </view>
+        <text v-if="metaLine" class="upd__meta">{{ metaLine }}</text>
+      </view>
+
+      <view class="upd__notes-box">
+        <text class="upd__notes-label">更新详情</text>
+        <scroll-view class="upd__notes-scroll" scroll-y>
+          <view v-for="(item, index) in displayNotes" :key="index" class="upd__note-row">
+            <view class="upd__note-dot"></view>
+            <text class="upd__note-text">{{ item }}</text>
+          </view>
+        </scroll-view>
+      </view>
+
+      <view v-if="isDownloading" class="upd__progress-box">
+        <view class="upd__progress-header">
+          <text class="upd__progress-title">正在下载安装包...</text>
+          <text class="upd__progress-percent">{{ state.progress }}%</text>
+        </view>
+        <view class="upd__progress-track">
+          <view class="upd__progress-fill" :style="progressBarStyle"></view>
+        </view>
+        <text v-if="progressBytesText" class="upd__progress-bytes">{{ progressBytesText }}</text>
+      </view>
+
+      <view v-if="isReadyToInstall" class="upd__info-box">
+        <text class="upd__info-text">{{ readyInfoText }}</text>
+      </view>
+
+      <view v-if="isFailed" class="upd__error-box">
+        <text class="upd__error-text">{{ state.errorMessage || '更新失败，请重试或复制链接到浏览器下载' }}</text>
+      </view>
+
+      <view v-if="isPrompt" class="upd__actions">
+        <view v-if="!state.forceUpdate" class="upd__btn upd__btn--cancel" @click="onDismiss">
+          <text class="upd__btn-text upd__btn-text--cancel">暂不更新</text>
+        </view>
+        <view class="upd__btn upd__btn--confirm" @click="onConfirmUpdate">
+          <text class="upd__btn-text upd__btn-text--confirm">立即更新</text>
+        </view>
+      </view>
+
+      <view v-if="isDownloading" class="upd__actions">
+        <view v-if="!state.forceUpdate" class="upd__btn upd__btn--cancel" @click="onBackgroundDownload">
+          <text class="upd__btn-text upd__btn-text--cancel">后台下载</text>
+        </view>
+        <view class="upd__btn upd__btn--confirm upd__btn--disabled">
+          <text class="upd__btn-text upd__btn-text--confirm">下载中 {{ state.progress }}%</text>
+        </view>
+      </view>
+
+      <view v-if="isReadyToInstall" class="upd__actions">
+        <view v-if="!state.forceUpdate" class="upd__btn upd__btn--cancel" @click="onReadySecondary">
+          <text class="upd__btn-text upd__btn-text--cancel">{{ readySecondaryText }}</text>
+        </view>
+        <view class="upd__btn upd__btn--confirm" @click="onInstallNow">
+          <text class="upd__btn-text upd__btn-text--confirm">{{ readyActionText }}</text>
+        </view>
+      </view>
+
+      <view v-if="isFailed" class="upd__actions">
+        <view class="upd__btn upd__btn--cancel" @click="onCopyUrl">
+          <text class="upd__btn-text upd__btn-text--cancel">复制链接</text>
+        </view>
+        <view class="upd__btn upd__btn--confirm" @click="onRetry">
+          <text class="upd__btn-text upd__btn-text--confirm">{{ retryButtonText }}</text>
+        </view>
+      </view>
+
+      <view v-if="showSecondaryLinks" class="upd__sub-actions">
+        <text v-if="canCancelDownloading" class="upd__sub-link upd__sub-link--muted" @click="onCancelDownload">取消下载</text>
+        <text v-if="canRedownload" class="upd__sub-link" @click="onRedownload">重新下载安装包</text>
+        <text v-if="canDismissFromFailed" class="upd__sub-link upd__sub-link--muted" @click="onDismiss">暂不更新</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+  import {
+    updateState,
+    startUpdateDownload,
+    enterBackgroundDownload,
+    cancelUpdateDownload,
+    retryUpdate,
+    redownloadUpdate,
+    copyUpdateDownloadUrl,
+    dismissUpdate,
+    onUpdateDialogUnloaded
+  } from '@/utils/app-update'
+  import { formatBytes } from '@/utils/app-update-core'
+
+  const state = updateState
+  const isIos = computed(() => state.platform === 'ios')
+
+  const accentClass = computed(() => (state.forceUpdate ? 'upd__accent--danger' : 'upd__accent--primary'))
+  const badgeClass = computed(() => (state.forceUpdate ? 'upd__badge--danger' : 'upd__badge--primary'))
+  const badgeTextClass = computed(() => (state.forceUpdate ? 'upd__badge-text--danger' : 'upd__badge-text--primary'))
+  const badgeLabel = computed(() => (state.forceUpdate ? '重要更新' : '版本更新'))
+
+  const localVersionLabel = computed(() => {
+    if (state.localVersionName) return '当前 v' + state.localVersionName
+    if (state.localVersionCode) return '当前 #' + state.localVersionCode
+    return '当前 -'
+  })
+
+  const remoteVersionLabel = computed(() => {
+    if (state.remoteVersionName) return '最新 v' + state.remoteVersionName
+    if (state.remoteVersionCode) return '最新 #' + state.remoteVersionCode
+    return '最新版本'
+  })
+
+  const metaLine = computed(() => {
+    const parts = []
+    if (state.fileSize) parts.push('安装包 ' + state.fileSize)
+    if (state.publishTime) parts.push('发布于 ' + state.publishTime)
+    return parts.join(' · ')
+  })
+
+  const displayNotes = computed(() => {
+    if (Array.isArray(state.releaseNotes) && state.releaseNotes.length) {
+      return state.releaseNotes
+    }
+    return ['优化应用体验并修复已知问题']
+  })
+
+  const isPrompt = computed(() => state.status === 'prompt' || state.status === 'idle')
+  const isDownloading = computed(() => state.status === 'downloading')
+  const isReadyToInstall = computed(() => state.status === 'installing' || state.status === 'ready')
+  const isFailed = computed(() => state.status === 'failed')
+
+  const progressBarStyle = computed(() => {
+    const pct = Math.max(0, Math.min(100, Number(state.progress) || 0))
+    return { width: pct + '%' }
+  })
+
+  const progressBytesText = computed(() => {
+    const downloaded = formatBytes(state.downloadedBytes)
+    const total = formatBytes(state.totalBytes)
+    if (downloaded && total) return downloaded + ' / ' + total
+    if (downloaded) return '已下载 ' + downloaded
+    return ''
+  })
+
+  const readyInfoText = computed(() => (
+    isIos.value
+      ? '已交由 iOS 系统后台处理，返回桌面可查看下载安装进度；非强制更新也可点「后台继续」正常使用应用。'
+      : '安装包已准备就绪，如从系统权限设置返回可点击下方「立即安装」继续。'
+  ))
+  const readyActionText = computed(() => (isIos.value ? '再次打开' : '立即安装'))
+  const readySecondaryText = computed(() => (isIos.value ? '后台继续' : '稍后安装'))
+  const retryButtonText = computed(() => {
+    if (isIos.value) return '重新打开'
+    return state.downloadedFilePath ? '重试安装' : '重新下载'
+  })
+  const canCancelDownloading = computed(() => isDownloading.value && !state.forceUpdate)
+  const canRedownload = computed(() => !isIos.value && isFailed.value && !!state.downloadedFilePath)
+  const canDismissFromFailed = computed(() => isFailed.value && !state.forceUpdate)
+  const showSecondaryLinks = computed(() => (
+    canCancelDownloading.value || canRedownload.value || canDismissFromFailed.value
+  ))
+
+  function onConfirmUpdate() {
+    startUpdateDownload()
+  }
+
+  function onBackgroundDownload() {
+    enterBackgroundDownload()
+  }
+
+  function onCancelDownload() {
+    cancelUpdateDownload()
+  }
+
+  function onReadySecondary() {
+    if (isIos.value) {
+      enterBackgroundDownload()
+      return
+    }
+    dismissUpdate()
+  }
+
+  function onInstallNow() {
+    retryUpdate()
+  }
+
+  function onRetry() {
+    retryUpdate()
+  }
+
+  function onRedownload() {
+    redownloadUpdate()
+  }
+
+  function onCopyUrl() {
+    copyUpdateDownloadUrl()
+  }
+
+  function onDismiss() {
+    dismissUpdate()
+  }
+
+  function onMaskTap() {
+    if (state.forceUpdate) return
+    if (state.status === 'downloading') {
+      enterBackgroundDownload()
+      return
+    }
+    dismissUpdate()
+  }
+
+  function noop() {}
+
+  onBackPress(() => {
+    if (state.forceUpdate) {
+      return true
+    }
+    if (state.status === 'downloading') {
+      enterBackgroundDownload()
+      return true
+    }
+    dismissUpdate()
+    return true
+  })
+
+  onUnload(() => {
+    onUpdateDialogUnloaded()
+  })
+</script>
+
+<style lang="scss">
+  .upd {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(17, 24, 39, 0.58);
+    padding: 32rpx;
+  }
+
+  .upd__card {
+    position: relative;
+    width: 620rpx;
+    padding: 40rpx 28rpx 32rpx;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 24rpx 68rpx rgba(17, 24, 39, 0.24);
+    overflow: hidden;
+  }
+
+  .upd__accent {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 8rpx;
+  }
+
+  .upd__accent--primary {
+    background-color: #1d6df2;
+  }
+
+  .upd__accent--danger {
+    background-color: #d93b33;
+  }
+
+  .upd__head {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .upd__badge {
+    padding: 6rpx 20rpx;
+    border-radius: 999rpx;
+  }
+
+  .upd__badge--primary {
+    background-color: #eaf1fe;
+  }
+
+  .upd__badge--danger {
+    background-color: #fdeceb;
+  }
+
+  .upd__badge-text {
+    font-size: 22rpx;
+    font-weight: 500;
+  }
+
+  .upd__badge-text--primary {
+    color: #1d6df2;
+  }
+
+  .upd__badge-text--danger {
+    color: #d93b33;
+  }
+
+  .upd__title {
+    margin-top: 16rpx;
+    font-size: 34rpx;
+    font-weight: 500;
+    color: #1f2533;
+    text-align: center;
+  }
+
+  .upd__versions {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .upd__version-chip {
+    padding: 6rpx 16rpx;
+    border-radius: 12rpx;
+    font-size: 24rpx;
+  }
+
+  .upd__version-chip--old {
+    background-color: #f1f3f8;
+    color: #5f6b7d;
+  }
+
+  .upd__version-chip--new {
+    background-color: #eaf1fe;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .upd__version-arrow {
+    margin-left: 12rpx;
+    margin-right: 12rpx;
+    font-size: 24rpx;
+    color: #9aa3b1;
+  }
+
+  .upd__meta {
+    margin-top: 12rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    text-align: center;
+  }
+
+  .upd__notes-box {
+    margin-top: 24rpx;
+    padding: 20rpx 22rpx;
+    border-radius: 16rpx;
+    background-color: #f5f6fa;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .upd__notes-label {
+    font-size: 24rpx;
+    font-weight: 500;
+    color: #1f2533;
+    margin-bottom: 12rpx;
+  }
+
+  .upd__notes-scroll {
+    max-height: 280rpx;
+  }
+
+  .upd__note-row {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    margin-bottom: 10rpx;
+  }
+
+  .upd__note-dot {
+    width: 10rpx;
+    height: 10rpx;
+    border-radius: 5rpx;
+    background-color: #1d6df2;
+    margin-top: 14rpx;
+    margin-right: 14rpx;
+    flex-shrink: 0;
+  }
+
+  .upd__note-text {
+    flex: 1;
+    font-size: 26rpx;
+    line-height: 38rpx;
+    color: #4b5563;
+  }
+
+  .upd__progress-box {
+    margin-top: 22rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .upd__progress-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .upd__progress-title {
+    font-size: 24rpx;
+    color: #1f2533;
+  }
+
+  .upd__progress-percent {
+    font-size: 24rpx;
+    font-weight: 500;
+    color: #1d6df2;
+  }
+
+  .upd__progress-track {
+    margin-top: 12rpx;
+    height: 14rpx;
+    border-radius: 7rpx;
+    background-color: #e8eef9;
+    overflow: hidden;
+  }
+
+  .upd__progress-fill {
+    height: 14rpx;
+    border-radius: 7rpx;
+    background-color: #1d6df2;
+  }
+
+  .upd__progress-bytes {
+    margin-top: 10rpx;
+    font-size: 22rpx;
+    color: #9aa3b1;
+    text-align: right;
+  }
+
+  .upd__info-box {
+    margin-top: 22rpx;
+    padding: 16rpx 20rpx;
+    border-radius: 14rpx;
+    background-color: #eaf1fe;
+  }
+
+  .upd__info-text {
+    font-size: 24rpx;
+    line-height: 36rpx;
+    color: #1d6df2;
+  }
+
+  .upd__error-box {
+    margin-top: 22rpx;
+    padding: 16rpx 20rpx;
+    border-radius: 14rpx;
+    background-color: #fdeceb;
+  }
+
+  .upd__error-text {
+    font-size: 24rpx;
+    line-height: 36rpx;
+    color: #d93b33;
+  }
+
+  .upd__actions {
+    margin-top: 28rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .upd__btn {
+    flex: 1;
+    height: 86rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .upd__btn--cancel {
+    background-color: #f1f3f8;
+    margin-right: 20rpx;
+  }
+
+  .upd__btn--confirm {
+    background-color: #1d6df2;
+  }
+
+  .upd__btn--disabled {
+    opacity: 0.65;
+  }
+
+  .upd__btn-text {
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .upd__btn-text--cancel {
+    color: #5f6b7d;
+  }
+
+  .upd__btn-text--confirm {
+    color: #ffffff;
+  }
+
+  .upd__sub-actions {
+    margin-top: 18rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .upd__sub-link {
+    font-size: 24rpx;
+    color: #1d6df2;
+    margin-left: 18rpx;
+    margin-right: 18rpx;
+  }
+
+  .upd__sub-link--muted {
+    color: #9aa3b1;
+  }
+</style>

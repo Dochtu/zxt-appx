@@ -270,7 +270,22 @@
   }
 
   function updateDatetime() {
-    state.watermarkData.datetime = getNowDatetime()
+    const next = getNowDatetime()
+    if (next !== state.watermarkData.datetime) {
+      state.watermarkData.datetime = next
+    }
+  }
+
+  function startDatetimeTimer() {
+    stopDatetimeTimer()
+    datetimeTimer = setInterval(() => updateDatetime(), 1000)
+  }
+
+  function stopDatetimeTimer() {
+    if (datetimeTimer) {
+      clearInterval(datetimeTimer)
+      datetimeTimer = null
+    }
   }
 
   function loadUserInfo() {
@@ -290,15 +305,20 @@
   onLoad(() => {
     applySettings(getStoredWatermarkSettings())
     updateDatetime()
-    datetimeTimer = setInterval(() => updateDatetime(), 1000)
     loadUserInfo()
   })
 
+  onShow(() => {
+    updateDatetime()
+    startDatetimeTimer()
+  })
+
+  onHide(() => {
+    stopDatetimeTimer()
+  })
+
   onUnload(() => {
-    if (datetimeTimer) {
-      clearInterval(datetimeTimer)
-      datetimeTimer = null
-    }
+    stopDatetimeTimer()
   })
 </script>
 

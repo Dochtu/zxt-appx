@@ -76,18 +76,22 @@ function clampBadgeValue(value) {
   return value > BADGE_MAX ? BADGE_MAX : Math.floor(value)
 }
 
+let cachedOppoFamily = null
+
 /**
  * 是否 OPPO 系机型（OPPO / 一加 / realme，共用 ColorOS 与同一套 launcher）。
  * 放在 JS 侧判断而不是 UTS 里读 Build：少一个原生类绑定，编译面更小。
  */
 function isOppoFamily() {
+  if (cachedOppoFamily !== null) return cachedOppoFamily
   try {
     const info = typeof uni.getDeviceInfo === 'function' ? uni.getDeviceInfo() : null
     if (!info) return false
     const brand = String(info.deviceBrand || info.brand || '').toLowerCase()
     const model = String(info.deviceModel || info.model || '').toLowerCase()
     const text = brand + ' ' + model
-    return text.indexOf('oppo') >= 0 || text.indexOf('oneplus') >= 0 || text.indexOf('realme') >= 0
+    cachedOppoFamily = text.indexOf('oppo') >= 0 || text.indexOf('oneplus') >= 0 || text.indexOf('realme') >= 0
+    return cachedOppoFamily
   } catch (error) {
     return false
   }

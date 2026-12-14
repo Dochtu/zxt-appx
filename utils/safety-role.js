@@ -84,10 +84,20 @@ export const SAFETY_SUPERVISOR_CHAIN = {
   first_responsible: ''
 }
 
-// 归一化单个角色标识：去空格、去 ROLE_ 前缀、转小写
+const SAFETY_ROLE_ALIAS = {
+  primary_responsible: 'first_responsible',
+  grid_member: 'network_inspector',
+  school_primary_responsible: 'first_responsible',
+  school_safety_director: 'safety_director',
+  school_safety_officer: 'safety_officer',
+  school_grid_member: 'network_inspector'
+}
+
+// 归一化单个角色标识：去空格、去 ROLE_ 前缀、转小写，并兼容新标准/校级别名
 export function normalizeRole(value) {
   if (value === undefined || value === null) return ''
-  return String(value).trim().toLowerCase().replace(/^role_/, '')
+  const raw = String(value).trim().toLowerCase().replace(/^role_/, '')
+  return SAFETY_ROLE_ALIAS[raw] || raw
 }
 
 // 按 key 取角色定义

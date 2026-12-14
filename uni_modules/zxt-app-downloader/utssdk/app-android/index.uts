@@ -1,0 +1,26 @@
+import { UTSAndroid } from 'io.dcloud.uts'
+
+export function startBackgroundDownload(
+  url: string,
+  title: string,
+  description: string,
+  fileName: string
+): string {
+  return AppDownloaderNative.start(UTSAndroid.getAppContext(), url, title, description, fileName)
+}
+
+export function queryBackgroundDownload(taskId: string): string {
+  return AppDownloaderNative.query(UTSAndroid.getAppContext(), taskId)
+}
+
+export function cancelBackgroundDownload(taskId: string): boolean {
+  return AppDownloaderNative.cancel(UTSAndroid.getAppContext(), taskId)
+}
+
+export function getSavedBackgroundDownload(): string {
+  return AppDownloaderNative.getSaved(UTSAndroid.getAppContext())
+}
+
+export function clearSavedBackgroundDownload(): boolean {
+  return AppDownloaderNative.clearSaved(UTSAndroid.getAppContext())
+}

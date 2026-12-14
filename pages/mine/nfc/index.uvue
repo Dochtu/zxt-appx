@@ -1,0 +1,1073 @@
+<template>
+  <view class="nfc-page">
+    <!-- 1. 设备 NFC 状态栏 -->
+    <view class="nfc-card">
+      <view class="nfc-status-row">
+        <view class="nfc-status-main">
+          <text class="nfc-card-title">设备 NFC 状态</text>
+          <text class="nfc-status-desc">{{ statusDesc }}</text>
+        </view>
+        <view class="nfc-status-right">
+          <view class="nfc-pill" :class="statusPillClass">
+            <text class="nfc-pill-text" :class="statusPillTextClass">{{ statusPillText }}</text>
+          </view>
+          <view
+            v-if="capability.supported && !capability.enabled"
+            class="nfc-mini-btn"
+            @click="onOpenSettings"
+          >
+            <text class="nfc-mini-btn-text">去开启</text>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <!-- 2. 选择检查点 -->
+    <view class="nfc-card">
+      <view class="nfc-card-head">
+        <text class="nfc-card-title">1. 选择要录入的检查点</text>
+        <text class="nfc-link-btn" @click="browseAllCheckpoints">浏览全部</text>
+      </view>
+
+      <view class="nfc-search-bar">
+        <input
+          v-model="keyword"
+          class="nfc-search-input"
+          placeholder="搜索单位 / 楼宇 / 房间号 / 检查点名称"
+          @input="onKeywordInput"
+          @confirm="searchNow"
+        />
+        <view v-if="keyword" class="nfc-clear-btn" @click="clearSearch">
+          <text class="nfc-clear-btn-text">清空</text>
+        </view>
+      </view>
+
+      <!-- 最近使用快捷列表（未输入搜索且未展开浏览时展示） -->
+      <view v-if="showRecentSection" class="nfc-list-wrap">
+        <text class="nfc-list-label">最近录入 / 使用</text>
+        <view
+          v-for="(item, index) in recentList"
+          :key="optionKey(item, index)"
+          class="nfc-option"
+          :class="isSelected(item) ? 'nfc-option--active' : ''"
+          @click="selectCheckpoint(item)"
+        >
+          <view class="nfc-option-top">
+            <text class="nfc-option-title">{{ formatAddress(item) }}</text>
+            <text v-if="isSelected(item)" class="nfc-option-tag">已选</text>
+          </view>
+          <text v-if="formatRoom(item)" class="nfc-option-sub">{{ formatRoom(item) }}</text>
+        </view>
+      </view>
+
+      <!-- 检索 / 浏览候选列表 -->
+      <view v-if="showSearchList" class="nfc-list-wrap">
+        <view
+          v-for="(item, index) in options"
+          :key="optionKey(item, index)"
+          class="nfc-option"
+          :class="isSelected(item) ? 'nfc-option--active' : ''"
+          @click="selectCheckpoint(item)"
+        >
+          <view class="nfc-option-top">
+            <text class="nfc-option-title">{{ formatAddress(item) }}</text>
+            <text v-if="isSelected(item)" class="nfc-option-tag">已选</text>
+          </view>
+          <text v-if="formatRoom(item)" class="nfc-option-sub">{{ formatRoom(item) }}</text>
+        </view>
+
+        <view v-if="loadingOptions" class="nfc-list-state">
+          <text class="nfc-list-state-text">正在加载检查点…</text>
+        </view>
+        <view v-else-if="loadError" class="nfc-list-state" @click="retryLoad">
+          <text class="nfc-list-retry-text">{{ loadError }} · 点击重试</text>
+        </view>
+        <view v-else-if="hasMore" class="nfc-list-state" @click="loadNextPage">
+          <text class="nfc-list-retry-text">加载更多检查点</text>
+        </view>
+        <view v-else-if="!options.length" class="nfc-list-state">
+          <text class="nfc-list-state-text">{{ keyword.trim() ? '未找到匹配的检查点，请更换关键词' : '暂无可选检查点' }}</text>
+        </view>
+      </view>
+
+      <!-- 已选检查点详情预览 -->
+      <view v-if="selectedCheckpoint" class="nfc-selected-box">
+        <text class="nfc-selected-label">已选检查点</text>
+        <text class="nfc-selected-name">{{ selectedAddress }}</text>
+        <text v-if="selectedRoom" class="nfc-selected-meta">{{ selectedRoom }}</text>
+        <text class="nfc-selected-payload">写入载荷（{{ payloadBytes }} / 144 字节）：{{ selectedPayload }}</text>
+      </view>
+    </view>
+
+    <!-- 3. 写入与校验操作 -->
+    <view class="nfc-card">
+      <text class="nfc-card-title">2. 写入 NFC 贴纸并校验</text>
+
+      <view class="nfc-lock-row" @click="onToggleLock">
+        <view class="nfc-lock-info">
+          <text class="nfc-lock-title">写入后物理只读锁定</text>
+          <text class="nfc-lock-tip">锁定后不可再改写（不可逆），试贴阶段建议关闭</text>
+        </view>
+        <view class="nfc-switch" :class="lockReadOnly ? 'nfc-switch--on' : ''">
+          <view class="nfc-switch-knob" :class="lockReadOnly ? 'nfc-switch-knob--on' : ''"></view>
+        </view>
+      </view>
+
+      <view class="nfc-actions">
+        <view
+          class="nfc-primary-btn"
+          :class="!canStartWrite ? 'nfc-primary-btn--disabled' : ''"
+          @click="onWriteTap"
+        >
+          <text class="nfc-primary-btn-text">{{ nfcBusy ? '感应中…' : '碰一碰写入贴纸' }}</text>
+        </view>
+        <view class="nfc-secondary-btn" @click="onVerifyReadTap">
+          <text class="nfc-secondary-btn-text">读取验证贴纸</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 4. 本次操作结果反馈 -->
+    <view v-if="lastFeedback" class="nfc-card" :class="lastFeedback.ok ? 'nfc-card--ok' : 'nfc-card--warn'">
+      <text class="nfc-feedback-title">{{ lastFeedback.title }}</text>
+      <text class="nfc-feedback-detail">{{ lastFeedback.detail }}</text>
+      <text v-if="lastFeedback.meta" class="nfc-feedback-meta">{{ lastFeedback.meta }}</text>
+    </view>
+
+    <!-- 5. 本次录入记录 -->
+    <view v-if="historyList.length" class="nfc-card">
+      <view class="nfc-card-head">
+        <text class="nfc-card-title">本次录入记录（{{ historyList.length }}）</text>
+      </view>
+      <view
+        v-for="(rec, idx) in historyList"
+        :key="rec.key"
+        class="nfc-history-item"
+        :class="idx === historyList.length - 1 ? 'nfc-history-item--last' : ''"
+      >
+        <view class="nfc-history-top">
+          <text class="nfc-history-name">{{ rec.name }}</text>
+          <text class="nfc-history-badge">{{ rec.locked ? '已锁定' : '可改写' }}</text>
+        </view>
+        <text class="nfc-history-meta">{{ rec.meta }}</text>
+      </view>
+    </view>
+
+    <!-- 6. 贴纸采购与现场粘贴提示 -->
+    <view class="nfc-card nfc-tips-card">
+      <text class="nfc-tips-title">现场贴纸与兼容提示</text>
+      <text class="nfc-tips-line">1. 贴纸请选用出厂已 NDEF 格式化的 NTAG213 / NTAG215 芯片（禁用 MIFARE Classic / S50，iPhone 无法读取）。</text>
+      <text class="nfc-tips-line">2. 贴在配电箱、消防栓铁箱、金属门框或实验室铁柜表面时，必须使用“抗金属 NFC 贴纸”。</text>
+      <text class="nfc-tips-line">3. 本页写入采用私有 MIME 类型 application/vnd.zxt.cp，可避免碰卡时弹出系统“选择打开的应用”；若用第三方写卡软件，也请选 MIME 记录并填入该类型。</text>
+    </view>
+
+    <app-nfc-sheet
+      :visible="nfcSheetVisible"
+      :mode="nfcSheetMode"
+      :title="nfcSheetTitle"
+      :subtitle="nfcSheetSubtitle"
+      @cancel="onNfcCancel"
+    />
+
+    <app-dialog />
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed } from 'vue'
+  import AppNfcSheet from '@/components/app-nfc-sheet/app-nfc-sheet.uvue'
+  import { scanPointQr } from '@/api/checkpoint'
+  import { loadPickerPage, recentCheckpoints, rememberCheckpoint } from '@/utils/checkpoint-pool'
+  import {
+    formatCheckpointAddress,
+    formatCheckpointRoomLabel,
+    normalizeCheckpoint,
+    firstOf
+  } from '@/utils/checkpoint-normalizer'
+  import { parseScanDeptQrResult } from '@/utils/scan-dept-qr'
+  import {
+    getNfcCapability,
+    openSystemNfcSettings,
+    setNfcForegroundGuard,
+    readNfcTag,
+    writeNfcTag,
+    cancelNfcSession,
+    buildCheckpointNfcPayload,
+    utf8ByteLength
+  } from '@/utils/app-nfc'
+  import { confirmDialog, alertDialog } from '@/utils/app-dialog'
+  import { getSessionVersion } from '@/utils/auth'
+
+  const capability = ref({
+    supported: false,
+    enabled: false,
+    canWrite: false,
+    platform: 'unknown',
+    reason: ''
+  })
+
+  const keyword = ref('')
+  const browsingAll = ref(false)
+  const options = ref([])
+  const recentList = ref([])
+  const pageNum = ref(1)
+  const hasMore = ref(false)
+  const loadingOptions = ref(false)
+  const loadError = ref('')
+  let legacyMatchesCache = null
+  let searchSeq = 0
+  let searchTimer = null
+
+  const selectedCheckpoint = ref(null)
+  const lockReadOnly = ref(false)
+  const nfcBusy = ref(false)
+  const nfcSheetVisible = ref(false)
+  const nfcSheetMode = ref('write')
+  const nfcSheetTitle = ref('准备写入 NFC 贴纸')
+  const nfcSheetSubtitle = ref('请将手机背面靠近检查点 NFC 贴纸')
+  const lastFeedback = ref(null)
+  const historyList = ref([])
+
+  let pageUnloaded = false
+
+  function refreshCapability() {
+    capability.value = getNfcCapability()
+    recentList.value = recentCheckpoints()
+  }
+
+  onLoad(() => {
+    refreshCapability()
+    setNfcForegroundGuard(true)
+  })
+
+  onShow(() => {
+    refreshCapability()
+    setNfcForegroundGuard(true)
+  })
+
+  onHide(() => {
+    stopActiveNfc()
+    setNfcForegroundGuard(false)
+  })
+
+  onUnload(() => {
+    pageUnloaded = true
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    stopActiveNfc()
+    setNfcForegroundGuard(false)
+  })
+
+  const statusPillText = computed(() => {
+    if (!capability.value.supported) return '不支持'
+    return capability.value.enabled ? '已就绪' : '未开启'
+  })
+
+  const statusPillClass = computed(() => {
+    if (!capability.value.supported) return 'nfc-pill--bad'
+    return capability.value.enabled ? 'nfc-pill--ok' : 'nfc-pill--warn'
+  })
+
+  const statusPillTextClass = computed(() => {
+    if (!capability.value.supported) return 'nfc-pill-text--bad'
+    return capability.value.enabled ? 'nfc-pill-text--ok' : 'nfc-pill-text--warn'
+  })
+
+  const statusDesc = computed(() => {
+    const p = capability.value.platform
+    const label = p === 'android' ? 'Android' : (p === 'ios' ? 'iOS CoreNFC' : (p === 'harmony' ? 'HarmonyOS' : '当前环境'))
+    if (!capability.value.supported) {
+      return capability.value.reason || `${label} 暂不支持 NFC`
+    }
+    if (!capability.value.enabled) {
+      return `${label} NFC 开关未开启，开启后即可贴卡写入`
+    }
+    return `${label} NFC 已就绪，写入后将自动回读校验`
+  })
+
+  const showRecentSection = computed(() => {
+    return !keyword.value.trim() && !browsingAll.value && recentList.value.length > 0
+  })
+
+  const showSearchList = computed(() => {
+    return !!keyword.value.trim() || browsingAll.value
+  })
+
+  const selectedAddress = computed(() => {
+    return selectedCheckpoint.value ? formatCheckpointAddress(selectedCheckpoint.value) : ''
+  })
+
+  const selectedRoom = computed(() => {
+    return selectedCheckpoint.value ? formatCheckpointRoomLabel(selectedCheckpoint.value) : ''
+  })
+
+  const selectedPayload = computed(() => {
+    if (!selectedCheckpoint.value) return ''
+    return buildCheckpointNfcPayload(selectedCheckpoint.value.checkpointId)
+  })
+
+  const payloadBytes = computed(() => {
+    return utf8ByteLength(selectedPayload.value)
+  })
+
+  const canStartWrite = computed(() => {
+    return !!(selectedCheckpoint.value && selectedPayload.value && !nfcBusy.value)
+  })
+
+  function optionKey(item, index) {
+    return item && item.checkpointId ? String(item.checkpointId) : 'idx_' + String(index)
+  }
+
+  function formatAddress(item) {
+    return formatCheckpointAddress(item || {}) || '未命名检查点'
+  }
+
+  function formatRoom(item) {
+    return formatCheckpointRoomLabel(item || {})
+  }
+
+  function isSelected(item) {
+    if (!selectedCheckpoint.value || !item) return false
+    return String(selectedCheckpoint.value.checkpointId) === String(item.checkpointId)
+  }
+
+  function selectCheckpoint(item) {
+    if (!item || !item.checkpointId) return
+    selectedCheckpoint.value = item
+  }
+
+  function onKeywordInput() {
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    const kw = keyword.value.trim()
+    if (!kw) {
+      browsingAll.value = false
+      options.value = []
+      hasMore.value = false
+      loadError.value = ''
+      return
+    }
+    browsingAll.value = false
+    searchTimer = setTimeout(() => {
+      runSearch(1, false)
+    }, 280)
+  }
+
+  function searchNow() {
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    if (!keyword.value.trim()) return
+    runSearch(1, false)
+  }
+
+  function clearSearch() {
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    keyword.value = ''
+    browsingAll.value = false
+    options.value = []
+    hasMore.value = false
+    loadError.value = ''
+    legacyMatchesCache = null
+  }
+
+  function browseAllCheckpoints() {
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    keyword.value = ''
+    browsingAll.value = true
+    runSearch(1, false)
+  }
+
+  function loadNextPage() {
+    if (loadingOptions.value || !hasMore.value) return
+    runSearch(pageNum.value + 1, true)
+  }
+
+  function retryLoad() {
+    if (loadingOptions.value) return
+    runSearch(pageNum.value, pageNum.value > 1)
+  }
+
+  async function runSearch(targetPage, append) {
+    const seq = ++searchSeq
+    const session = getSessionVersion()
+    const kw = browsingAll.value ? '' : keyword.value.trim()
+    if (!append) {
+      legacyMatchesCache = null
+      options.value = []
+    }
+    pageNum.value = targetPage
+    loadingOptions.value = true
+    loadError.value = ''
+    try {
+      const page = await loadPickerPage(kw, targetPage, append ? legacyMatchesCache : null)
+      if (pageUnloaded || seq !== searchSeq || session !== getSessionVersion()) return
+      legacyMatchesCache = page.legacyMatches
+      const rows = Array.isArray(page.options) ? page.options : []
+      options.value = append ? options.value.concat(rows) : rows
+      hasMore.value = !!page.hasMore
+    } catch (error) {
+      if (pageUnloaded || seq !== searchSeq || session !== getSessionVersion()) return
+      loadError.value = (error && error.message) ? String(error.message) : '检查点加载失败'
+    } finally {
+      if (seq === searchSeq) {
+        loadingOptions.value = false
+      }
+    }
+  }
+
+  async function onToggleLock() {
+    if (lockReadOnly.value) {
+      lockReadOnly.value = false
+      return
+    }
+    const ok = await confirmDialog({
+      title: '确认开启只读锁定？',
+      content: '开启后，贴纸写入校验通过即会执行物理只读锁定。该操作不可逆，锁定后的贴纸将无法再被任何人修改或清空。',
+      confirmText: '确认开启',
+      cancelText: '保持可改写',
+      tone: 'warning'
+    })
+    if (ok) {
+      lockReadOnly.value = true
+    }
+  }
+
+  function onOpenSettings() {
+    if (!openSystemNfcSettings()) {
+      uni.showToast({ title: '请前往系统设置开启 NFC', icon: 'none' })
+    }
+  }
+
+  function stopActiveNfc() {
+    if (nfcBusy.value || nfcSheetVisible.value) {
+      cancelNfcSession()
+    }
+    nfcSheetVisible.value = false
+    nfcBusy.value = false
+  }
+
+  function onNfcCancel() {
+    stopActiveNfc()
+  }
+
+  async function ensureNfcReady() {
+    refreshCapability()
+    const cap = capability.value
+    if (!cap.supported) {
+      await alertDialog({
+        title: '当前设备不支持 NFC',
+        content: cap.reason || '请在支持 NFC 的真机（并使用自定义基座）上操作。',
+        tone: 'warning'
+      })
+      return false
+    }
+    if (!cap.enabled) {
+      const go = await confirmDialog({
+        title: 'NFC 功能未开启',
+        content: '请先在系统设置中开启 NFC 后再贴近标签。',
+        confirmText: '去开启',
+        cancelText: '取消',
+        tone: 'warning'
+      })
+      if (go && !openSystemNfcSettings()) {
+        uni.showToast({ title: '请前往系统设置开启 NFC', icon: 'none' })
+      }
+      return false
+    }
+    return true
+  }
+
+  function nowClockText() {
+    const d = new Date()
+    const hh = String(d.getHours()).padStart(2, '0')
+    const mm = String(d.getMinutes()).padStart(2, '0')
+    const ss = String(d.getSeconds()).padStart(2, '0')
+    return `${hh}:${mm}:${ss}`
+  }
+
+  async function onWriteTap() {
+    if (nfcBusy.value) return
+    if (!selectedCheckpoint.value || !selectedPayload.value) {
+      uni.showToast({ title: '请先选择要录入的检查点', icon: 'none' })
+      return
+    }
+    const ready = await ensureNfcReady()
+    if (!ready) return
+
+    const target = selectedCheckpoint.value
+    const payload = selectedPayload.value
+    const address = formatAddress(target)
+    const shouldLock = lockReadOnly.value
+
+    nfcBusy.value = true
+    if (capability.value.platform !== 'ios') {
+      nfcSheetMode.value = 'write'
+      nfcSheetTitle.value = '准备写入 NFC 贴纸'
+      nfcSheetSubtitle.value = `目标检查点：${address}`
+      nfcSheetVisible.value = true
+    }
+
+    try {
+      const res = await writeNfcTag(payload, {
+        lockReadOnly: shouldLock,
+        alertMessage: `请将手机靠近空白贴纸写入：${address}`
+      })
+      if (pageUnloaded) return
+      if (!res.ok) {
+        if (res.code === 'CANCELLED') return
+        lastFeedback.value = {
+          ok: false,
+          title: '写入未完成',
+          detail: res.message || 'NFC 贴纸写入失败，请重新贴紧后重试',
+          meta: res.uid ? `芯片 UID：${res.uid}` : ''
+        }
+        return
+      }
+
+      rememberCheckpoint(target)
+      recentList.value = recentCheckpoints()
+      const timeStr = nowClockText()
+      const lockLabel = res.locked ? '已物理锁定只读' : '保持可改写'
+      const verifyLabel = res.verified ? '回读校验通过' : '已写入'
+      lastFeedback.value = {
+        ok: true,
+        title: `录入成功（${verifyLabel}）`,
+        detail: `${address} · 检查点 ID：${target.checkpointId}`,
+        meta: `${timeStr} · ${lockLabel}${res.uid ? ' · UID: ' + res.uid : ''}`
+      }
+      historyList.value.unshift({
+        key: `${target.checkpointId}_${Date.now()}`,
+        name: address,
+        locked: !!res.locked,
+        meta: `${timeStr} · ID ${target.checkpointId}${res.uid ? ' · UID ' + res.uid : ''}`
+      })
+      if (historyList.value.length > 20) {
+        historyList.value = historyList.value.slice(0, 20)
+      }
+    } finally {
+      nfcSheetVisible.value = false
+      nfcBusy.value = false
+    }
+  }
+
+  function extractCheckpointIdFromText(text) {
+    const raw = String(text || '').trim()
+    if (!raw) return ''
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const type = String(parsed.type || parsed.qrType || parsed.codeType || '').trim().toLowerCase()
+        if (type === 'dept') return ''
+        return String(firstOf(parsed, ['checkpointId', 'checkpoint_id', 'pointId', 'id'], '')).trim()
+      }
+    } catch (e) {
+    }
+    const matched = raw.match(/\/checkpoint\/scanPointQr\/([^/?#&\s]+)/i)
+    if (matched) return matched[1]
+    return raw
+  }
+
+  async function onVerifyReadTap() {
+    if (nfcBusy.value) return
+    const ready = await ensureNfcReady()
+    if (!ready) return
+
+    nfcBusy.value = true
+    if (capability.value.platform !== 'ios') {
+      nfcSheetMode.value = 'read'
+      nfcSheetTitle.value = '读取验证 NFC 贴纸'
+      nfcSheetSubtitle.value = '请将手机背面靠近待验证的检查点贴纸'
+      nfcSheetVisible.value = true
+    }
+
+    try {
+      const res = await readNfcTag({
+        alertMessage: '请将手机靠近待验证的 NFC 贴纸'
+      })
+      if (pageUnloaded) return
+      if (!res.ok) {
+        if (res.code === 'CANCELLED') return
+        lastFeedback.value = {
+          ok: false,
+          title: '读取失败',
+          detail: res.message || '未能读取贴纸内容',
+          meta: res.uid ? `芯片 UID：${res.uid}` : ''
+        }
+        return
+      }
+
+      const text = String(res.text || '').trim()
+      const dept = parseScanDeptQrResult(text)
+      if (dept && dept.deptId) {
+        lastFeedback.value = {
+          ok: true,
+          title: '读取验证成功（学院/楼栋贴纸）',
+          detail: `部门 ID：${dept.deptId}`,
+          meta: `原始内容：${text}${res.uid ? ' · UID: ' + res.uid : ''}`
+        }
+        return
+      }
+
+      const cpId = extractCheckpointIdFromText(text)
+      if (!cpId) {
+        lastFeedback.value = {
+          ok: false,
+          title: '贴纸内容格式未识别',
+          detail: `原始内容：${text}`,
+          meta: res.uid ? `芯片 UID：${res.uid}` : ''
+        }
+        return
+      }
+
+      uni.showLoading({ title: '核验检查点...', mask: true })
+      try {
+        const apiRes = await scanPointQr(cpId, { silent: true })
+        const data = apiRes && apiRes.data ? apiRes.data : apiRes
+        const cp = normalizeCheckpoint(data, { checkpointId: cpId })
+        const cpName = formatCheckpointAddress(cp) || cp.checkpointName || `检查点 ${cpId}`
+        lastFeedback.value = {
+          ok: true,
+          title: '贴纸验证有效',
+          detail: `${cpName} · 检查点 ID：${cp.checkpointId || cpId}`,
+          meta: `${nowClockText()} · 原始内容：${text}${res.uid ? ' · UID: ' + res.uid : ''}`
+        }
+      } catch (err) {
+        const msg = (err && err.message) ? String(err.message) : '服务端校验失败或无权限访问该检查点'
+        lastFeedback.value = {
+          ok: false,
+          title: '贴纸已读出，但检查点校验未通过',
+          detail: `ID：${cpId} · ${msg}`,
+          meta: res.uid ? `芯片 UID：${res.uid}` : ''
+        }
+      } finally {
+        uni.hideLoading()
+      }
+    } finally {
+      nfcSheetVisible.value = false
+      nfcBusy.value = false
+    }
+  }
+</script>
+
+<style lang="scss">
+  .nfc-page {
+    padding: 24rpx 28rpx 64rpx;
+    background-color: #f5f6fa;
+  }
+
+  .nfc-card {
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    padding: 28rpx;
+    margin-bottom: 24rpx;
+  }
+
+  .nfc-card--ok {
+    background-color: #f0faf5;
+    border: 2rpx solid #b7e4cc;
+  }
+
+  .nfc-card--warn {
+    background-color: #fff6f5;
+    border: 2rpx solid #f5c6c2;
+  }
+
+  .nfc-card-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 20rpx;
+  }
+
+  .nfc-card-title {
+    font-size: 30rpx;
+    font-weight: 700;
+    color: #161e2e;
+  }
+
+  .nfc-link-btn {
+    font-size: 26rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .nfc-status-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nfc-status-main {
+    flex: 1;
+    margin-right: 16rpx;
+  }
+
+  .nfc-status-desc {
+    font-size: 24rpx;
+    color: #667085;
+    margin-top: 8rpx;
+    line-height: 34rpx;
+  }
+
+  .nfc-status-right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .nfc-pill {
+    padding: 8rpx 18rpx;
+    border-radius: 999rpx;
+  }
+
+  .nfc-pill--ok {
+    background-color: #e7f6ee;
+  }
+
+  .nfc-pill--warn {
+    background-color: #fff3dc;
+  }
+
+  .nfc-pill--bad {
+    background-color: #fdecec;
+  }
+
+  .nfc-pill-text {
+    font-size: 24rpx;
+    font-weight: 600;
+  }
+
+  .nfc-pill-text--ok {
+    color: #117a4b;
+  }
+
+  .nfc-pill-text--warn {
+    color: #a86a1f;
+  }
+
+  .nfc-pill-text--bad {
+    color: #c83232;
+  }
+
+  .nfc-mini-btn {
+    margin-left: 12rpx;
+    padding: 8rpx 20rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+  }
+
+  .nfc-mini-btn-text {
+    font-size: 24rpx;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .nfc-search-bar {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #f4f6fa;
+    border-radius: 16rpx;
+    padding: 16rpx 20rpx;
+  }
+
+  .nfc-search-input {
+    flex: 1;
+    font-size: 28rpx;
+    color: #161e2e;
+  }
+
+  .nfc-clear-btn {
+    margin-left: 14rpx;
+    padding: 6rpx 14rpx;
+    border-radius: 10rpx;
+    background-color: #e5eaf3;
+  }
+
+  .nfc-clear-btn-text {
+    font-size: 22rpx;
+    color: #475467;
+  }
+
+  .nfc-list-wrap {
+    margin-top: 20rpx;
+  }
+
+  .nfc-list-label {
+    font-size: 24rpx;
+    color: #667085;
+    margin-bottom: 12rpx;
+  }
+
+  .nfc-option {
+    padding: 20rpx 22rpx;
+    border-radius: 16rpx;
+    background-color: #f8f9fc;
+    border: 2rpx solid #edf0f7;
+    margin-bottom: 14rpx;
+  }
+
+  .nfc-option--active {
+    background-color: #eef4ff;
+    border-color: #1d6df2;
+  }
+
+  .nfc-option-top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nfc-option-title {
+    flex: 1;
+    font-size: 28rpx;
+    font-weight: 600;
+    color: #161e2e;
+    margin-right: 12rpx;
+  }
+
+  .nfc-option-tag {
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .nfc-option-sub {
+    font-size: 24rpx;
+    color: #667085;
+    margin-top: 8rpx;
+  }
+
+  .nfc-list-state {
+    padding: 20rpx 0 4rpx;
+    display: flex;
+    align-items: center;
+  }
+
+  .nfc-list-state-text {
+    font-size: 24rpx;
+    color: #7c8698;
+  }
+
+  .nfc-list-retry-text {
+    font-size: 26rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .nfc-selected-box {
+    margin-top: 20rpx;
+    padding: 22rpx;
+    border-radius: 16rpx;
+    background-color: #eef4ff;
+    border: 2rpx solid #c8dcff;
+  }
+
+  .nfc-selected-label {
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
+    margin-bottom: 8rpx;
+  }
+
+  .nfc-selected-name {
+    font-size: 30rpx;
+    font-weight: 700;
+    color: #161e2e;
+    margin-bottom: 6rpx;
+  }
+
+  .nfc-selected-meta {
+    font-size: 24rpx;
+    color: #475467;
+    margin-bottom: 8rpx;
+  }
+
+  .nfc-selected-payload {
+    font-size: 22rpx;
+    color: #3b5998;
+    line-height: 34rpx;
+  }
+
+  .nfc-lock-row {
+    margin-top: 22rpx;
+    padding: 20rpx 22rpx;
+    border-radius: 16rpx;
+    background-color: #f8f9fc;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nfc-lock-info {
+    flex: 1;
+    margin-right: 18rpx;
+  }
+
+  .nfc-lock-title {
+    font-size: 28rpx;
+    font-weight: 600;
+    color: #161e2e;
+  }
+
+  .nfc-lock-tip {
+    font-size: 22rpx;
+    color: #667085;
+    margin-top: 6rpx;
+    line-height: 32rpx;
+  }
+
+  .nfc-switch {
+    width: 88rpx;
+    height: 48rpx;
+    border-radius: 999rpx;
+    background-color: #d0d7e2;
+    padding: 4rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .nfc-switch--on {
+    background-color: #d93b33;
+  }
+
+  .nfc-switch-knob {
+    width: 40rpx;
+    height: 40rpx;
+    border-radius: 999rpx;
+    background-color: #ffffff;
+  }
+
+  .nfc-switch-knob--on {
+    margin-left: 40rpx;
+  }
+
+  .nfc-actions {
+    margin-top: 24rpx;
+  }
+
+  .nfc-primary-btn {
+    height: 92rpx;
+    border-radius: 20rpx;
+    background-color: #1d6df2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 16rpx;
+  }
+
+  .nfc-primary-btn--disabled {
+    background-color: #9cbcf7;
+  }
+
+  .nfc-primary-btn-text {
+    font-size: 30rpx;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  .nfc-secondary-btn {
+    height: 84rpx;
+    border-radius: 20rpx;
+    background-color: #eef4ff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nfc-secondary-btn-text {
+    font-size: 28rpx;
+    font-weight: 600;
+    color: #1d6df2;
+  }
+
+  .nfc-feedback-title {
+    font-size: 28rpx;
+    font-weight: 700;
+    color: #161e2e;
+    margin-bottom: 8rpx;
+  }
+
+  .nfc-feedback-detail {
+    font-size: 26rpx;
+    color: #344054;
+    line-height: 38rpx;
+  }
+
+  .nfc-feedback-meta {
+    font-size: 22rpx;
+    color: #667085;
+    margin-top: 8rpx;
+  }
+
+  .nfc-history-item {
+    padding: 16rpx 0;
+    border-bottom: 2rpx solid #f0f2f6;
+  }
+
+  .nfc-history-item--last {
+    border-bottom-width: 0;
+  }
+
+  .nfc-history-top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nfc-history-name {
+    flex: 1;
+    font-size: 26rpx;
+    font-weight: 600;
+    color: #161e2e;
+    margin-right: 12rpx;
+  }
+
+  .nfc-history-badge {
+    font-size: 22rpx;
+    color: #0e8a5f;
+    font-weight: 600;
+  }
+
+  .nfc-history-meta {
+    font-size: 22rpx;
+    color: #667085;
+    margin-top: 6rpx;
+  }
+
+  .nfc-tips-card {
+    background-color: #f8fafd;
+  }
+
+  .nfc-tips-title {
+    font-size: 26rpx;
+    font-weight: 700;
+    color: #344054;
+    margin-bottom: 10rpx;
+  }
+
+  .nfc-tips-line {
+    font-size: 24rpx;
+    color: #667085;
+    line-height: 36rpx;
+    margin-bottom: 8rpx;
+  }
+</style>

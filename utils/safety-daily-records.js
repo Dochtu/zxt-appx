@@ -60,6 +60,7 @@ export function latestDailyRecords(items) {
 
 /** 重复点汇总只更新有来源的任务；本人自动行仍由任务接口维护，手工行不按文字合并。 */
 export function mergeDailySummaryRows(existing, incoming, limit) {
+  const cap = Number.isFinite(limit) && limit > 0 ? limit : Infinity
   const rows = (Array.isArray(existing) ? existing : []).slice()
   const positions = new Map()
   rows.forEach((row, index) => {
@@ -85,7 +86,7 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
       } else skipped += 1
       return
     }
-    if (rows.length >= limit) { overflow += 1; return }
+    if (rows.length >= cap) { overflow += 1; return }
     if (key) positions.set(key, rows.length)
     rows.push(row)
     added += 1

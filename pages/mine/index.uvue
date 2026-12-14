@@ -38,7 +38,7 @@
         </view>
 
         <view class="mine__profile-main" @click="signedIn ? handleToInfo() : handleToLogin()">
-          <text v-if="identityText" class="mine__profile-label">{{ identityText }}</text>
+          <text v-if="profileSubtitle" class="mine__profile-label">{{ profileSubtitle }}</text>
           <view class="mine__profile-row">
             <text class="mine__profile-name">{{ name || (signedIn ? '未设置昵称' : '点击登录') }}</text>
             <text class="mine__profile-action">{{ signedIn ? '查看资料' : '立即登录' }}</text>
@@ -48,6 +48,21 @@
 
       <view class="mine__menu">
         <text class="mine__section-title">常用设置</text>
+
+        <view class="mine__cell" @click="handleIdentitySwitch">
+          <view class="mine__cell-left">
+            <view class="mine__icon-box">
+              <app-icon name="people" :size="34" color="#1d6df2" />
+            </view>
+            <text class="mine__cell-title">身份切换</text>
+          </view>
+          <view class="mine__cell-right">
+            <text v-if="identitySwitchSummary" class="mine__cell-value">{{ identitySwitchSummary }}</text>
+            <app-icon name="right" :size="24" color="#9aa3b1" />
+          </view>
+        </view>
+
+        <view class="mine__cell-sep"></view>
 
         <view class="mine__cell" @click="handleToPwd">
           <view class="mine__cell-left">
@@ -69,6 +84,18 @@
               <app-icon name="edit" :size="34" color="#1d6df2" />
             </view>
             <text class="mine__cell-title">水印设置</text>
+          </view>
+          <app-icon name="right" :size="24" color="#9aa3b1" />
+        </view>
+
+        <view v-if="nfcEnabled" class="mine__cell-sep"></view>
+
+        <view v-if="nfcEnabled" class="mine__cell" @click="handleToNfcWrite">
+          <view class="mine__cell-left">
+            <view class="mine__icon-box">
+              <app-icon name="nfc" :size="34" color="#1d6df2" />
+            </view>
+            <text class="mine__cell-title">NFC 标签录入</text>
           </view>
           <app-icon name="right" :size="24" color="#9aa3b1" />
         </view>
@@ -98,19 +125,29 @@
       </view>
     </view>
 
+    <app-identity-switch
+      :visible="identitySwitchVisible"
+      @close="identitySwitchVisible = false"
+    />
+
     <app-dialog />
+    <app-loading />
   </view>
 </template>
 
 <script setup>
   import { ref, computed } from 'vue'
-  // 显式注册：蒸汽模式增量编译可能保留旧 easycom 表，导致头像原生节点为空。
+  // 显式注册：蒸汽模式增量编译可能保留旧 easycom 表，导致原生节点为空。
   import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
+  import AppIdentitySwitch from '@/components/app-identity-switch/app-identity-switch.uvue'
   import { useUserStore } from '@/store'
   import { getAccountRoleTitle } from '@/utils/safety-role'
   import { toast } from '@/utils/common'
   import { confirmDialog, promptDialog, alertDialog } from '@/utils/app-dialog'
   import { buildStatusBarPaddingTop } from '@/utils/status-bar'
+  import { NFC_ENABLED } from '@/utils/app-nfc'
+
+  const nfcEnabled = NFC_ENABLED
 
   /**
    * 本页 navigationStyle 是 custom：页面从屏幕顶端 y=0 开始画，原生不让状态栏。
@@ -131,14 +168,34 @@
 
   onShow(() => {
     const store = useUserStore()
-    if (store.token) store.getInfo().catch(() => {})
+    if (store.token) store.getInfo({ maxAgeMs: 15000 }).catch(() => {})
   })
 
   /** 资料卡职称：与 AppHeader 左上角同口径；非三类负责人身份为空串 → 不渲染 */
   const identityText = computed(() => {
     const store = useUserStore()
-    return getAccountRoleTitle(store.roles || [])
+    return store.activeIdentityLabel || getAccountRoleTitle(store.roles || [])
   })
+
+  const profileSubtitle = computed(() => {
+    const store = useUserStore()
+    return [identityText.value, store.deptName || ''].filter(Boolean).join(' · ')
+  })
+
+  const identitySwitchVisible = ref(false)
+  const identitySwitchSummary = computed(() => {
+    if (!signedIn.value) return '去登录'
+    const store = useUserStore()
+    return store.deptName || (store.canSwitchUnit ? '可切换' : '当前身份')
+  })
+
+  function handleIdentitySwitch() {
+    if (!signedIn.value) {
+      handleToLogin()
+      return
+    }
+    identitySwitchVisible.value = true
+  }
 
   function handleToInfo() {
     uni.navigateTo({ url: '/pages/mine/info/index' })
@@ -154,6 +211,16 @@
 
   function handleWatermark() {
     uni.navigateTo({ url: '/pages/mine/watermark/index' })
+  }
+
+  function handleToNfcWrite() {
+    if (!nfcEnabled) return
+    if (!signedIn.value) {
+      toast('请先登录后再录入 NFC 标签')
+      handleToLogin()
+      return
+    }
+    uni.navigateTo({ url: '/pages/mine/nfc/index' })
   }
 
   function handleToPwd() {
@@ -475,6 +542,23 @@
     color: #1f2533;
     font-size: 28rpx;
     line-height: 40rpx;
+  }
+
+  .mine__cell-right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .mine__cell-value {
+    max-width: 240rpx;
+    margin-right: 10rpx;
+    color: #8a94a6;
+    font-size: 24rpx;
+    line-height: 34rpx;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   /* 行分割线：1rpx 真实节点（App 端不支持伪元素），左缩进对齐图标右侧的文字 */

@@ -140,6 +140,7 @@
   }
 
   const visible = ref(false)
+  const anchorDate = ref('')
   const tempStartDate = ref('')
   const tempEndDate = ref('')
   const scrollIntoMonth = ref('')
@@ -152,7 +153,8 @@
   })
 
   const visibleMonths = computed(() => {
-    const base = parseDate(tempStartDate.value || props.startDate || today)
+    if (!visible.value) return []
+    const base = parseDate(anchorDate.value || props.startDate || today)
     const firstMonth = new Date(base.getFullYear(), base.getMonth(), 1)
     const startMonth = addMonths(firstMonth, -6)
     const list = []
@@ -168,6 +170,7 @@
   })
 
   function open() {
+    anchorDate.value = props.startDate || today
     tempStartDate.value = props.startDate || today
     tempEndDate.value = props.endDate || props.startDate || today
     visible.value = true

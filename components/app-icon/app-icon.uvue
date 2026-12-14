@@ -74,8 +74,9 @@
     // 日期 / 清单 / 归档 → 文档
     calendar: { g: 'version' },
     list: { g: 'version' },
-    // 扫码 / 检索 → 码
+    // 扫码 / 检索 → 码；NFC → 感应分享图标
     scan: { g: 'code' },
+    nfc: { g: 'share' },
     search: { g: 'code' },
     // 关闭 / 删除 → 清理
     closeempty: { g: 'clean' },

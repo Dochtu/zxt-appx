@@ -38,6 +38,13 @@ import {
   handleAuthFailure,
   resolveAuthFailReason
 } from '@/utils/session'
+import {
+  canCompressImage,
+  isImageCompressed,
+  compressImageForUpload,
+  FIELD_PHOTO_COMPRESS_OPTIONS,
+  removeTempImage
+} from '@/utils/image-compress'
 
 /** multipart 的文件字段名 —— 后端固定要求叫 file，改成别的会直接 400 */
 const FILE_FIELD = 'file'
@@ -121,28 +128,45 @@ export function analyzeImage(imagePath) {
       return
     }
 
+    let uploadPath = imagePath
+    let cleanupTemp = null
+    let cleaned = false
+    const runCleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      if (typeof cleanupTemp === 'function') cleanupTemp()
+    }
+    const finishResolve = value => {
+      runCleanup()
+      resolve(value)
+    }
+    const finishReject = error => {
+      runCleanup()
+      reject(error)
+    }
+
     /**
      * 鉴权失效：先静默续期并重放一次；仍失败才按统一链路清态跳登录页。
      * 网络类刷新失败不清态——断网不等于会话失效。
      */
     function failAuth(error, body) {
       if (sessionVersion !== getSessionVersion() || (error && error.sessionChanged)) {
-        reject(createSessionChangedError())
+        finishReject(createSessionChangedError())
         return
       }
       if (error && error.networkError && !error.authFailReason) {
-        resolve({ success: false, msg: '识别服务暂时不可用，请稍后重试' })
+        finishResolve({ success: false, msg: '识别服务暂时不可用，请稍后重试' })
         return
       }
       const raw = (error && error.authFailReason) || resolveAuthFailReason(body || {}, {})
       const reason = AUTH_FAIL_MESSAGE[raw] ? raw : AUTH_FAIL.EXPIRED
       handleAuthFailure(reason, { silent: true })
-      resolve({ success: false, msg: AUTH_FAIL_MESSAGE[reason] })
+      finishResolve({ success: false, msg: AUTH_FAIL_MESSAGE[reason] })
     }
 
     function send(canRefresh, canReplayLatest = true) {
       if (sessionVersion !== getSessionVersion()) {
-        reject(createSessionChangedError())
+        finishReject(createSessionChangedError())
         return
       }
       const sentToken = getToken()
@@ -154,13 +178,13 @@ export function analyzeImage(imagePath) {
 
       uni.uploadFile({
         url: config.baseUrl + DETECT_PATH,
-        filePath: imagePath,
+        filePath: uploadPath,
         name: FILE_FIELD,
         header: header,
         timeout: ANALYZE_TIMEOUT,
         success: res => {
           if (sessionVersion !== getSessionVersion()) {
-            reject(createSessionChangedError())
+            finishReject(createSessionChangedError())
             return
           }
           const statusCode = res && res.statusCode
@@ -181,7 +205,7 @@ export function analyzeImage(imagePath) {
               if (canReplayLatest) {
                 send(canRefresh, false)
               } else {
-                reject(createSessionChangedError())
+                finishReject(createSessionChangedError())
               }
               return
             }
@@ -198,7 +222,7 @@ export function analyzeImage(imagePath) {
           }
 
           if (statusCode && (statusCode < 200 || statusCode >= 300)) {
-            resolve({ success: false, msg: '识别服务异常(' + statusCode + ')' })
+            finishResolve({ success: false, msg: '识别服务异常(' + statusCode + ')' })
             return
           }
           if (!body) {
@@ -206,7 +230,7 @@ export function analyzeImage(imagePath) {
               rawLogged = true
               console.warn('[imageAnalysis] 响应不是 JSON：', text.slice(0, 300))
             }
-            resolve({ success: false, msg: '识别服务返回格式异常' })
+            finishResolve({ success: false, msg: '识别服务返回格式异常' })
             return
           }
 
@@ -217,31 +241,46 @@ export function analyzeImage(imagePath) {
           }
 
           if (code !== 200) {
-            resolve({
+            finishResolve({
               success: false,
               msg: (body && body.msg) || '识别失败，请稍后重试'
             })
             return
           }
 
-          resolve({ success: true, data: normalizeResult(body.data) })
+          finishResolve({ success: true, data: normalizeResult(body.data) })
         },
         fail: err => {
           if (sessionVersion !== getSessionVersion()) {
-            reject(createSessionChangedError())
+            finishReject(createSessionChangedError())
             return
           }
           const message = (err && (err.errMsg || err.message)) || ''
           if (message.indexOf('timeout') > -1) {
-            reject(new Error('识别超时，请检查网络后重试'))
+            finishReject(new Error('识别超时，请检查网络后重试'))
             return
           }
-          reject(new Error('无法连接识别服务，请检查网络'))
+          finishReject(new Error('无法连接识别服务，请检查网络'))
         }
       })
     }
 
-    send(true)
+    if (!canCompressImage() || isImageCompressed(imagePath)) {
+      send(true)
+      return
+    }
+
+    compressImageForUpload(imagePath, FIELD_PHOTO_COMPRESS_OPTIONS).then(prepared => {
+      uploadPath = (prepared && prepared.path) || imagePath
+      if (prepared && prepared.cleanup && uploadPath !== imagePath) {
+        cleanupTemp = () => removeTempImage(uploadPath)
+      }
+      if (sessionVersion !== getSessionVersion()) {
+        finishReject(createSessionChangedError())
+        return
+      }
+      send(true)
+    })
   })
 }
 // #endif

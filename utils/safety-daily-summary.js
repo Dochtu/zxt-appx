@@ -131,15 +131,14 @@ export async function fetchSubordinateForms(options = {}) {
   return { rows: rawRows.filter(filter), total: res ? res.total : null, pageCount: rawRows.length }
 }
 
-/** 汇总必须翻完来源列表；超限/读取失败时停止，不能拿部分数据冒充完整统计。 */
+/** 汇总必须翻完来源列表；读取失败时停止，不能拿部分数据冒充完整统计。 */
 async function fetchAllSummaryDaily(options) {
   const rows = []
   const seen = new Set()
   let received = 0
-  for (let pageNum = 1; received <= MAX_SUMMARY_FORMS; pageNum += 1) {
+  for (let pageNum = 1; ; pageNum += 1) {
     const res = await fetchSubordinateDaily({ ...options, pageNum, pageSize: 50 })
     received += res.pageCount
-    if (received > MAX_SUMMARY_FORMS) throw new Error('日检表超过单次汇总上限，请缩小周期')
     for (const row of res.rows) {
       const id = readFormId(row)
       if (id && seen.has(id)) throw new Error('日检表分页记录重复，请刷新后重试')
@@ -153,7 +152,6 @@ async function fetchAllSummaryDaily(options) {
       return rows
     }
   }
-  throw new Error('未能完整读取日检表')
 }
 
 /**
@@ -173,15 +171,15 @@ export function fetchSubordinateDaily(options = {}) {
  */
 export async function loadDailyModels(rows, options = {}) {
   const list = Array.isArray(rows) ? rows.slice() : []
-  const max = Number(options.max) > 0 ? Number(options.max) : MAX_SUMMARY_FORMS
+  const max = Number(options.max) > 0 ? Number(options.max) : Infinity
   const warnings = []
 
-  if (list.length > max) {
+  if (Number.isFinite(max) && list.length > max) {
     warnings.push(`本周期共 ${list.length} 份日检表，本次只汇总前 ${max} 份，其余请手工核对。`)
   }
 
   const items = []
-  const picked = list.slice(0, max)
+  const picked = Number.isFinite(max) ? list.slice(0, max) : list
 
   for (let i = 0; i < picked.length; i += 1) {
     const row = picked[i]
@@ -281,7 +279,6 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
       copyKeys.forEach(key => {
         row[key] = text(item[key])
       })
-      if (item.noHazard === true) row.noHazard = true
       const taskId = dailyTaskId(item)
       if (taskId) row.sourceRecordId = taskId
       else row.sourceRowId = text(item.sourceRowId) || `${readFormId(entry.row)}:${index}`
@@ -417,7 +414,7 @@ export function buildWeeklyMetrics(items, window) {
  */
 export function buildWeeklyIssues(items, options = {}) {
   const list = latestDailyRecords(items)
-  const limit = Number(options.limit) > 0 ? Number(options.limit) : 50
+  const limit = Number(options.limit) > 0 ? Number(options.limit) : Infinity
   const issues = []
 
   list.forEach(entry => {

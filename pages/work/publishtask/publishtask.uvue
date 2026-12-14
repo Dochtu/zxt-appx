@@ -34,27 +34,31 @@
     - 每张照片独立保存本地路径和上传回执，失败可单独重试
     - loading 必须在「是否 AI 识别」确认框之前关掉（自绘弹窗盖不住系统 loading 遮罩）
     - 责任人未绑定 userId 时不允许提交 —— 那一个字段决定任务派给谁
-    - 「无隐患」豁免 描述/措施/等级/照片 四项校验，但要与标签、上报开关一致
+    - 「无隐患」豁免 描述/措施/等级/照片 四项校验，但要与标签一致
   -->
   <view class="upload-task-container">
-    <!-- 检查点选择（扫码失败或现场无二维码时的兜底入口） -->
+    <!-- 检查点选择（支持 NFC 碰一碰、扫码、手动选择三种方式） -->
     <view id="publish-point" class="checkpoint-fallback-section">
       <view class="section-row">
         <text class="row-label">检查点<text class="field-req">*</text></text>
         <text class="checkpoint-fallback-value">{{ checkpointFallbackText }}</text>
       </view>
       <view class="checkpoint-actions">
-        <view class="checkpoint-action-btn checkpoint-scan-btn" @click="onScanTap">
-          <app-icon name="scan" :size="32" color="#1d6df2" />
+        <view v-if="nfcEnabled" class="checkpoint-action-btn checkpoint-action-btn--gap" @click="onNfcTap">
+          <app-icon name="nfc" :size="28" color="#1d6df2" />
+          <text class="scan-btn-text">NFC 碰一碰</text>
+        </view>
+        <view class="checkpoint-action-btn checkpoint-action-btn--gap" @click="onScanTap">
+          <app-icon name="scan" :size="28" color="#1d6df2" />
           <text class="scan-btn-text">扫一扫</text>
         </view>
         <view class="checkpoint-action-btn" @click="openCheckpointPicker">
-          <app-icon name="search" :size="32" color="#1d6df2" />
+          <app-icon name="search" :size="28" color="#1d6df2" />
           <text class="checkpoint-pick-text">选择检查点</text>
         </view>
       </view>
       <text class="section-tip">
-        扫码或选择检查点后自动带出楼宇、房间用途与人员信息；未选检查点无法提交。
+        {{ nfcEnabled ? '支持 NFC 碰一碰、扫码或手动选择检查点，自动带出楼宇、房间用途与人员信息；未选检查点无法提交。' : '扫码或选择检查点后自动带出楼宇、房间用途与人员信息；未选检查点无法提交。' }}
       </text>
     </view>
 
@@ -295,28 +299,12 @@
         </view>
 
         <text v-if="p.tip" class="section-tip">{{ p.tip }}</text>
-        <text v-if="p.source === 'scan'" class="section-tip assignee-source-tip">已由扫码自动填充，可直接修改</text>
+        <text v-if="p.source === 'scan'" class="section-tip assignee-source-tip">{{ nfcEnabled ? '已由 NFC/扫码自动填充，可直接修改' : '已由扫码自动填充，可直接修改' }}</text>
         <text v-else-if="p.name && p.userId" class="section-tip assignee-matched-tip">已匹配系统账号{{ p.required ? '，任务将派发给该责任人' : '' }}</text>
         <text v-else-if="p.name && p.required" class="section-tip assignee-unmatched-tip">
           未匹配到系统账号，提交前请从下拉列表中选择正确的责任人
         </text>
       </view>
-    </view>
-
-    <!-- 上报安全处 -->
-    <view v-if="!isNoHazard" class="safety-section">
-      <view class="section-row">
-        <view class="field-label">
-          <text class="row-label">上报安全处</text>
-          <text class="field-opt">选填</text>
-        </view>
-        <view class="row-value">
-          <view class="custom-switch" :class="{ 'custom-switch--on': isReported === 1 }" @click="toggleReported">
-            <view class="custom-switch-handle" :class="{ 'custom-switch-handle--on': isReported === 1 }" />
-          </view>
-        </view>
-      </view>
-      <text class="section-tip">默认关闭；隐患类型选「消防设施隐患」时会自动开启。开启后整改任务同步上报至安全处审核</text>
     </view>
 
     <!-- 专项检查入口暂不展示，保留已有草稿的关联信息 -->
@@ -343,35 +331,6 @@
 
     <view v-if="specialCheckId" class="section-row" @click="clearSpecialCheck">
       <text class="checkpoint-pick-text">清除专项检查关联</text>
-    </view>
-
-    <!-- 截止时间 -->
-    <view v-if="!isNoHazard" class="deadline-section">
-      <view class="field-label">
-        <text class="row-label">截止时间</text>
-        <text class="field-req">*</text>
-      </view>
-      <view class="deadline-fields">
-        <view class="deadline-field">
-          <text class="deadline-field-label">日期</text>
-          <picker class="deadline-picker" mode="date" fields="day" :value="deadlineDate" @change="onDeadlineDateChange">
-            <view class="deadline-picker-value">
-              <text class="deadline-time">{{ deadlineDate }}</text>
-              <app-icon name="down" :size="24" color="#5f6b7d" />
-            </view>
-          </picker>
-        </view>
-        <view class="deadline-field deadline-field--time">
-          <text class="deadline-field-label">时间</text>
-          <picker class="deadline-picker" mode="time" :value="deadlineTime" @change="onDeadlineTimeChange">
-            <view class="deadline-picker-value">
-              <text class="deadline-time">{{ deadlineTime }}</text>
-              <app-icon name="down" :size="24" color="#5f6b7d" />
-            </view>
-          </picker>
-        </view>
-      </view>
-      <text class="section-tip">点击日期或时间选择；默认截止时间为北京时间当天 24:00（次日 00:00）。</text>
     </view>
 
     <!-- 滚动内容与固定底栏同步预留系统导航区域 -->
@@ -463,12 +422,22 @@
       </view>
     </view>
 
+    <app-nfc-sheet
+      v-if="nfcEnabled"
+      :visible="nfcSheetVisible"
+      mode="read"
+      title="NFC 碰一碰"
+      :subtitle="nfcSheetSubtitle"
+      @cancel="onNfcCancel"
+    />
+
     <app-dialog />
   </view>
 </template>
 
 <script setup>
   import { ref, computed, reactive, nextTick, watch } from 'vue'
+  import AppNfcSheet from '@/components/app-nfc-sheet/app-nfc-sheet.uvue'
   import { getUserProfile } from '@/api/system/user'
   // #ifndef APP-IOS
   import { analyzeImage } from '@/api/imageAnalysis'
@@ -492,6 +461,13 @@
   import { hazardLevelDisplay, HAZARD_LEVELS, normalizeHazardLevel } from '@/utils/safety-forms'
   import { scanPointQr, getCheckpointTagItems } from '@/api/checkpoint'
   import { openFieldDraft, keepDraftPhoto, sendDraftPhoto, removeDraftPhotoFile } from '@/utils/field-draft'
+  import {
+    NFC_ENABLED,
+    readNfcAndDispatch,
+    openSystemNfcSettings,
+    cancelNfcSession,
+    setNfcForegroundGuard
+  } from '@/utils/app-nfc'
   import { scanAndDispatch } from '@/utils/app-scan'
   import { buildCollegeOverviewUrl, parseScanDeptQrResult } from '@/utils/scan-dept-qr'
   import { normalizeCheckpoint, formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
@@ -502,6 +478,7 @@
   import { useUserStore } from '@/store'
   import { alertDialog, confirmDialog } from '@/utils/app-dialog'
   import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+  import { SAFETY_DRAFT_FLUSH_EVENT } from '@/utils/app-visibility'
   import {
     getStoredWatermarkSettings,
     getNowDatetime,
@@ -781,6 +758,9 @@
   const draftAvailable = ref(false)
   let draft = null
   let draftClosed = false
+  let draftSaveTimer = null
+  let draftDirty = false
+  let tagMatchTimer = null
   const maxPhotoCount = MAX_PHOTO_COUNT
 
   const issueType = ref('')
@@ -807,13 +787,11 @@
   const severityLevel = ref('')
   const showIssueDropdown = ref(false)
 
-  const isReported = ref(0)
   const maintainer = ref('无')
 
-  // 截止时间：拆成日期 + 时间两段（uni-app x 没有 uni-datetime-picker）
+  // 默认截止时间（北京时间当天 24:00 / 次日 00:00），页面不展示选择器，提交时自动带上
   const deadlineDate = ref(getDefaultDeadlineDate())
   const deadlineTime = ref('00:00')
-  let deadlineCustomized = false
 
   const checkpointId = ref(null)
   const unitName = ref('')
@@ -988,7 +966,6 @@
 
   watch(issueType, val => {
     if (val === '消防设施隐患') {
-      isReported.value = 1
       fetchRepairmen()
     } else {
       maintainer.value = '无'
@@ -997,7 +974,7 @@
 
   const draftFields = {
     taskDescription, rectificationMeasures, noHazardSelected, issueType, issueTypeCode,
-    severityLevel, isReported, aiDescGenerated, aiRectGenerated, deadlineDate, deadlineTime,
+    severityLevel, aiDescGenerated, aiRectGenerated,
     checkpointId, unitName, buildingName, buildingId, buildingFloor, roomNum, checkpointName,
     checkpointLocation, pointPurpose, pointPurposeId, pointLevelId, checkInspection, statue,
     selectedTagId, selectedTagName, specialCheckId, specialCheckName
@@ -1007,18 +984,27 @@
     const fields = {}
     Object.keys(draftFields).forEach(key => { fields[key] = draftFields[key].value })
     return {
-      fields, photos: photos.value, deadlineCustomized,
+      fields, photos: photos.value,
       persons: persons.value.map(person => ({ name: person.name, source: person.source, userId: person.userId }))
     }
   }
 
+  function cancelScheduledReportSave() {
+    if (draftSaveTimer !== null) {
+      clearTimeout(draftSaveTimer)
+      draftSaveTimer = null
+    }
+    draftDirty = false
+  }
+
   function saveReport() {
+    cancelScheduledReportSave()
     if (!draft || draftClosed || !draft.active()) return
     const state = reportSnapshot()
     if (!draftAvailable.value && !state.photos.length && !state.persons.some(p => p.name) &&
         !checkpointId.value && !taskDescription.value && !rectificationMeasures.value &&
-        !noHazardSelected.value && !issueType.value && !deadlineCustomized &&
-        !specialCheckId.value && !isReported.value) return
+        !noHazardSelected.value && !issueType.value &&
+        !specialCheckId.value) return
     draft.write(state)
     draftAvailable.value = true
   }
@@ -1029,13 +1015,33 @@
     }
   }
 
+  function scheduleSaveReport() {
+    if (!draft || draftClosed || !draft.active()) return
+    draftDirty = true
+    if (draftSaveTimer !== null) clearTimeout(draftSaveTimer)
+    let fired = false
+    const id = setTimeout(() => {
+      fired = true
+      draftSaveTimer = null
+      if (!draftDirty) return
+      draftDirty = false
+      saveReportQuietly()
+    }, 500)
+    if (!fired) draftSaveTimer = id
+  }
+
+  function flushScheduledReportSave() {
+    if (!draftDirty && draftSaveTimer === null) return
+    cancelScheduledReportSave()
+    saveReportQuietly()
+  }
+
   function restoreReport() {
     const state = draft.read()
     if (!state || !state.fields) return
     Object.keys(draftFields).forEach(key => {
       if (state.fields[key] !== undefined) draftFields[key].value = state.fields[key]
     })
-    deadlineCustomized = !!state.deadlineCustomized
     if (Array.isArray(state.persons)) state.persons.forEach((saved, index) => {
       if (saved && persons.value[index]) {
         persons.value[index].name = saved.name || ''
@@ -1055,14 +1061,18 @@
     if (submitting || photoBusy.value || !draft || !draft.active()) return
     if (!await confirmDialog({ title: '放弃本次草稿？', content: '将清除本次填写内容和照片。', tone: 'danger', confirmText: '放弃草稿' })) return
     if (submitting || photoBusy.value || !draft.active()) return
+    cancelScheduledReportSave()
     draft.clear(photos.value)
     draftClosed = true
     uni.navigateBack()
   }
 
-  watch(reportSnapshot, saveReportQuietly, { deep: true })
+  watch(reportSnapshot, scheduleSaveReport, { deep: true })
 
   onLoad(async () => {
+    if (typeof uni.$on === 'function') {
+      uni.$on(SAFETY_DRAFT_FLUSH_EVENT, flushScheduledReportSave)
+    }
     const session = getSessionVersion()
     if (!useUserStore().id) {
       try { await useUserStore().getInfo() } catch (error) {
@@ -1080,6 +1090,7 @@
     if (specialCheckEnabled || specialCheckId.value) loadSpecialCheckList(false)
     resolvePublishRole()
     consumeStartupPayload()
+    if (nfcEnabled) setNfcForegroundGuard(true)
   })
 
   // 账号身份变化后本页未必会被重新创建（各 tab 有独立页面栈），
@@ -1091,11 +1102,27 @@
     }
     refreshDefaultDeadline()
     resolvePublishRole()
+    if (nfcEnabled) setNfcForegroundGuard(true)
   })
 
-  onHide(saveReportQuietly)
+  onHide(() => {
+    stopNfcListening()
+    if (nfcEnabled) setNfcForegroundGuard(false)
+    cancelScheduledReportSave()
+    saveReportQuietly()
+  })
 
   onUnload(() => {
+    stopNfcListening()
+    if (nfcEnabled) setNfcForegroundGuard(false)
+    if (typeof uni.$off === 'function') {
+      uni.$off(SAFETY_DRAFT_FLUSH_EVENT, flushScheduledReportSave)
+    }
+    if (tagMatchTimer !== null) {
+      clearTimeout(tagMatchTimer)
+      tagMatchTimer = null
+    }
+    cancelScheduledReportSave()
     saveReportQuietly()
     if (draft) draft.dispose()
     pageUnloaded = true
@@ -1160,8 +1187,18 @@
   function onDescInput(event) {
     const value = event && event.detail ? event.detail.value : ''
     taskDescription.value = value === undefined || value === null ? '' : String(value)
-    // 输入检查内容时自动匹配标签项（二级匹配）
-    autoMatchTagByInput(taskDescription.value)
+    // 输入检查内容时自动匹配标签项（二级匹配，防抖 180ms 避免逐字遍历）
+    if (tagMatchTimer !== null) clearTimeout(tagMatchTimer)
+    const targetCheckpointId = checkpointId.value
+    let fired = false
+    const id = setTimeout(() => {
+      fired = true
+      tagMatchTimer = null
+      if (!pageUnloaded && checkpointId.value === targetCheckpointId) {
+        autoMatchTagByInput(taskDescription.value)
+      }
+    }, 180)
+    if (!fired) tagMatchTimer = id
   }
 
   function onRectInput(event) {
@@ -1312,9 +1349,8 @@
     // 而不是被刚选中的名字过滤成一条
     issueKeyword.value = ''
     showIssueDropdown.value = false
-    // 消防设施隐患自动勾选上报安全处，并获取维保人
+    // 消防设施隐患时获取维保人
     if (item.desc === '消防设施隐患') {
-      isReported.value = 1
       fetchRepairmen()
     } else {
       maintainer.value = '无'
@@ -1335,10 +1371,6 @@
       .catch(() => {
         maintainer.value = '无'
       })
-  }
-
-  function toggleReported() {
-    isReported.value = isReported.value === 1 ? 0 : 1
   }
 
   // ---------- 严重等级 ----------
@@ -1371,7 +1403,7 @@
     return option && option.key ? option.key : normalizedLevel
   }
 
-  /** 选项反查：码值 → 字典原文 → 展示文案，三者都要认。 */
+  /** 选项反查：码值 → 字典原文 → 展示文案 → 别名归一兜底，四者都要认。 */
   function findSeverityOption(key, originalValue) {
     const options = severityOptions.value || []
     let hit = options.find(item => item.key === key)
@@ -1379,7 +1411,13 @@
     hit = options.find(item => item.rawLabel === originalValue)
     if (hit) return hit
     hit = options.find(item => item.label === originalValue)
-    return hit || null
+    if (hit) return hit
+    const canonical = normalizeHazardLevel(key) || normalizeHazardLevel(originalValue)
+    if (canonical) {
+      hit = options.find(item => normalizeHazardLevel(item.key) === canonical)
+      if (hit) return hit
+    }
+    return null
   }
 
   // ---------- 照片 ----------
@@ -1443,7 +1481,7 @@
     }
     if (!valid.length) return
 
-    // 先保存全部原图，再发出网络请求，弱网下也可离开页面。
+    // 先压缩并保存全部照片，再发出网络请求，弱网下也可离开页面。
     const watermark = buildWatermarkPayload({ data: watermarkData, location: checkpointLocation.value })
     const added = []
     for (const path of valid) {
@@ -1866,20 +1904,93 @@
     }
   }
 
-  // ---------- 扫码 ----------
+  // ---------- NFC 碰一碰 ----------
+  const nfcEnabled = NFC_ENABLED
+  const nfcSheetVisible = ref(false)
+  const nfcBusy = ref(false)
+  const nfcSheetSubtitle = '请将手机背面靠近检查点 NFC 贴纸，感应成功后自动填入检查点信息'
+
+  function stopNfcListening() {
+    if (nfcBusy.value || nfcSheetVisible.value) {
+      cancelNfcSession()
+    }
+    nfcSheetVisible.value = false
+    nfcBusy.value = false
+  }
+
+  function onNfcCancel() {
+    stopNfcListening()
+  }
+
+  /** 「NFC 碰一碰」按钮：感应 NDEF 贴纸 → 楼栋码直接跳学院总览，其余按检查点回填 */
+  async function onNfcTap() {
+    if (!nfcEnabled || nfcBusy.value) return
+    nfcBusy.value = true
+    try {
+      const res = await readNfcAndDispatch({
+        alertMessage: '请将手机靠近检查点 NFC 贴纸',
+        onListeningChange: (listening, cap) => {
+          nfcSheetVisible.value = !!(listening && cap && cap.platform !== 'ios')
+        }
+      })
+      if (pageUnloaded) return
+      if (res.status === 'ok') {
+        await handleCheckpointScan(res.payload)
+        return
+      }
+      if (res.status === 'dispatched' || res.status === 'cancelled') {
+        return
+      }
+      if (res.status === 'disabled') {
+        const goSettings = await confirmDialog({
+          title: 'NFC 功能未开启',
+          content: '请先在系统设置中开启 NFC 后，再贴近检查点 NFC 贴纸。',
+          confirmText: '去开启',
+          cancelText: '手动选择',
+          tone: 'warning'
+        })
+        if (goSettings) {
+          if (!openSystemNfcSettings()) {
+            uni.showToast({ title: '请前往系统设置开启 NFC', icon: 'none' })
+          }
+        } else {
+          openCheckpointPicker()
+        }
+        return
+      }
+      if (res.status === 'unsupported') {
+        const manual = await confirmDialog({
+          title: '当前设备不支持 NFC',
+          content: res.message || '当前设备未开启或不支持 NFC，请手动选择检查点。',
+          confirmText: '选择检查点',
+          cancelText: '知道了',
+          tone: 'warning'
+        })
+        if (manual) {
+          openCheckpointPicker()
+        }
+        return
+      }
+      uni.showToast({ title: res.message || '读取 NFC 贴纸失败，请重试', icon: 'none' })
+    } finally {
+      nfcSheetVisible.value = false
+      nfcBusy.value = false
+    }
+  }
+
   /** 「扫一扫」按钮：原生扫码 → 楼栋码由 utils/app-scan 直接跳转，其余按检查点码处理 */
   function onScanTap() {
+    stopNfcListening()
     return scanAndDispatch().then(result => {
-      // '' = 用户取消 / 已跳转学院总览
       if (!result) return
       return handleCheckpointScan(result)
     })
   }
 
-  /** 启动载荷里的扫码结果（不走 scanAndDispatch，需要自己判楼栋码） */
+  /** 启动载荷里的检查点信息（不走 NFC 感应，需要自己判楼栋码） */
   function handleScanResultText(result) {
     if (!result) {
-      uni.showToast({ title: '扫码结果为空', icon: 'none' })
+      uni.showToast({ title: '未识别到检查点信息', icon: 'none' })
       return
     }
     const deptQr = parseScanDeptQrResult(result)
@@ -2095,7 +2206,6 @@
         // 程序带入视同"已选定"：清空关键字，面板展开时给全量候选
         issueKeyword.value = ''
         if (matched.desc === '消防设施隐患') {
-          isReported.value = 1
           fetchRepairmen()
         }
       }
@@ -2224,21 +2334,7 @@
 
   // ---------- 截止时间 ----------
   function refreshDefaultDeadline() {
-    if (!deadlineCustomized) deadlineDate.value = getDefaultDeadlineDate()
-  }
-
-  function onDeadlineDateChange(event) {
-    const value = event && event.detail ? event.detail.value : ''
-    if (!value) return
-    deadlineDate.value = String(value)
-    deadlineCustomized = true
-  }
-
-  function onDeadlineTimeChange(event) {
-    const value = event && event.detail ? event.detail.value : ''
-    if (!value) return
-    deadlineTime.value = String(value)
-    deadlineCustomized = true
+    deadlineDate.value = getDefaultDeadlineDate()
   }
 
   // ---------- AI 识别 ----------
@@ -2498,7 +2594,6 @@
       tagName: isNoHazard.value ? null : selectedTagName.value || null,
       imageUrls: photos.value.map(photo => photo.url).join(','),
       deadlineTime: deadline.value,
-      isReported: isNoHazard.value ? '0' : String(isReported.value),
       specialCheckId: specialCheckId.value ? String(specialCheckId.value) : 'null',
       // 人员字段（替代老实现的 `...this.buildPersonPayload()`）
       chargePerson: person.chargePerson,
@@ -2560,7 +2655,7 @@
       scrollToField('point')
       await alertDialog({
         title: '请先选择检查点',
-        content: '可扫码，或在“检查点”一栏手动选择。',
+        content: nfcEnabled ? '可通过 NFC 碰一碰、扫一扫，或在“检查点”一栏手动选择。' : '可扫码，或在“检查点”一栏手动选择。',
         tone: 'warning'
       })
       return
@@ -2643,6 +2738,7 @@
       if (!draft.active()) throw createSessionChangedError()
       await reportIssue(buildIssueReportPayload())
       draftClosed = true
+      cancelScheduledReportSave()
       if (!draft.active()) return
       try { draft.clear(photos.value) } catch (error) {
         console.warn('[publish] 已提交，清理本机草稿失败', error)
@@ -2687,9 +2783,7 @@
   .issue-type-section,
   .severity-section,
   .assignee-section,
-  .deadline-section,
   .checkpoint-extra-section,
-  .safety-section,
   .checkpoint-fallback-section {
     background-color: #ffffff;
     margin-bottom: 24rpx;
@@ -2921,49 +3015,10 @@
   }
 
   .assignee-name,
-  .deadline-time,
   .secretary-name,
   .selected-text {
     font-size: 28rpx;
     color: #5f6b7d;
-  }
-
-  .deadline-fields {
-    display: flex;
-    flex-direction: row;
-    margin-top: 20rpx;
-  }
-
-  .deadline-field {
-    flex: 3;
-    min-width: 0rpx;
-  }
-
-  .deadline-field--time {
-    flex: 2;
-    margin-left: 20rpx;
-  }
-
-  .deadline-field-label {
-    margin-bottom: 10rpx;
-    font-size: 24rpx;
-    color: #5f6b7d;
-  }
-
-  .deadline-picker {
-    width: 100%;
-  }
-
-  .deadline-picker-value {
-    min-height: 88rpx;
-    padding: 16rpx 20rpx;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    background-color: #f5f7fa;
-    border: 1rpx solid #e6eaf0;
-    border-radius: 12rpx;
   }
 
   .section-tip {
@@ -3332,35 +3387,6 @@
     color: #1d6df2;
   }
 
-  /* ========== 自定义开关 ==========
-     `left: calc(100% - 48rpx)` 换成固定值（100rpx 宽 - 44rpx 滑块 - 4rpx 边距 = 52rpx） */
-  .custom-switch {
-    width: 100rpx;
-    height: 52rpx;
-    background-color: #c0c4cc;
-    border-radius: 24rpx;
-    position: relative;
-  }
-
-  .custom-switch--on {
-    background-color: #52c41a;
-  }
-
-  .custom-switch-handle {
-    width: 44rpx;
-    height: 44rpx;
-    background-color: #ffffff;
-    border-radius: 50%;
-    position: absolute;
-    top: 4rpx;
-    left: 4rpx;
-    box-shadow: 0 2rpx 12rpx rgba(34, 44, 70, 0.04);
-  }
-
-  .custom-switch-handle--on {
-    left: 52rpx;
-  }
-
   /* ========== AI标签 ========== */
   .ai-tag {
     margin-top: 12rpx;
@@ -3533,9 +3559,13 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
-    padding: 12rpx;
+    padding: 12rpx 8rpx;
     border-radius: 12rpx;
     background-color: rgba(59, 130, 246, 0.1);
+  }
+
+  .checkpoint-action-btn--gap {
+    margin-right: 14rpx;
   }
 
   .checkpoint-scan-btn {

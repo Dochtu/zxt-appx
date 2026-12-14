@@ -2,8 +2,8 @@
 	"name": "智巡通",
 	"appid": "__UNI__A2BDC73",
 	"description": "校园安全巡检 · uni-app x 蒸汽模式",
-	"versionName": "2.0.",
-	"versionCode": "211",
+	"versionName": "2.0.7",
+	"versionCode": "216",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",
@@ -51,7 +51,10 @@
 				"<uses-feature android:name=\"android.hardware.camera\"/>",
 				"<uses-feature android:name=\"android.hardware.camera.autofocus\"/>",
 				"<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>",
-				"<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>"
+				"<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>",
+				"<uses-permission android:name=\"android.permission.NFC\"/>",
+				"<uses-feature android:name=\"android.hardware.nfc\" android:required=\"false\"/>",
+				"<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\"/>"
 			],
 			"icons": {
 				"hdpi": "static/icons/72x72.png",
@@ -90,7 +93,8 @@
 			"privacyDescription": {
 				"NSPhotoLibraryUsageDescription": "需要访问相册以选择头像与上传问题现场照片",
 				"NSCameraUsageDescription": "需要使用相机拍摄检查点问题现场与头像",
-				"NSPhotoLibraryAddUsageDescription": "需要保存拍摄的照片到相册"
+				"NSPhotoLibraryAddUsageDescription": "需要保存拍摄的照片到相册",
+				"NFCReaderUsageDescription": "需要使用 NFC 功能感应和录入检查点标签"
 			}
 		}
 	},

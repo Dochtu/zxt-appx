@@ -5,6 +5,10 @@ const NOTICE_READ_KEYS_STORAGE = 'notice_read_keys'
 export const NOTICE_READ_STATUS_EVENT = 'notice-read-status-changed'
 /** 未读脏序号：推送到达等「未读可能变了」的场景写它，消费者各记各的已处理序号。 */
 export const NOTICE_DIRTY_SEQ_KEY = 'notice_dirty_seq'
+export const NOTICE_DIRTY_EVENT = 'notice-dirty-seq-changed'
+
+let dirtySeqLoaded = false
+let cachedDirtySeq = 0
 
 import { markNotifyRead } from '@/api/notice'
 
@@ -15,26 +19,45 @@ import { markNotifyRead } from '@/api/notice'
  * 其 2s 检查会退化成永久轮询重拉全量统计。序号方案下所有消费者互不干扰。
  */
 export function bumpNoticeDirty() {
+  const seq = Date.now()
+  cachedDirtySeq = seq
+  dirtySeqLoaded = true
   try {
-    uni.setStorageSync(NOTICE_DIRTY_SEQ_KEY, Date.now())
+    uni.setStorageSync(NOTICE_DIRTY_SEQ_KEY, seq)
   } catch (e) {
     // 存储写入失败不影响主流程
+  }
+  try {
+    if (typeof uni !== 'undefined' && typeof uni.$emit === 'function') {
+      uni.$emit(NOTICE_DIRTY_EVENT, seq)
+    }
+  } catch (e) {
+    // 事件广播失败不影响主流程
   }
 }
 
 /** 读取脏序号；兼容升级前的布尔标记 `notice_dirty`。 */
 export function readNoticeDirtySeq() {
+  if (dirtySeqLoaded) return cachedDirtySeq
   try {
     const seq = Number(uni.getStorageSync(NOTICE_DIRTY_SEQ_KEY))
-    if (Number.isFinite(seq) && seq > 0) return seq
+    if (Number.isFinite(seq) && seq > 0) {
+      cachedDirtySeq = seq
+      dirtySeqLoaded = true
+      return seq
+    }
     if (uni.getStorageSync('notice_dirty')) {
       // 一次性迁移：读到旧标记就删除，并返回一个"立刻处理一次"的序号
       uni.removeStorageSync('notice_dirty')
-      return Date.now()
+      cachedDirtySeq = Date.now()
+      dirtySeqLoaded = true
+      return cachedDirtySeq
     }
   } catch (e) {
     // 读取失败按"无脏标记"处理
   }
+  cachedDirtySeq = 0
+  dirtySeqLoaded = true
   return 0
 }
 
@@ -122,11 +145,28 @@ function currentReadStorageKey() {
   return userId ? `${NOTICE_READ_KEYS_STORAGE}:${userId}` : NOTICE_READ_KEYS_STORAGE
 }
 
+let tickReadKey = ''
+let tickReadSet = null
+let tickClearScheduled = false
+const migratedReadKeys = new Set()
+
+function scheduleTickCacheClear() {
+  if (tickClearScheduled) return
+  tickClearScheduled = true
+  Promise.resolve().then(() => {
+    tickReadKey = ''
+    tickReadSet = null
+    tickClearScheduled = false
+  })
+}
+
 function getStoredReadKeySet() {
   const key = currentReadStorageKey()
+  if (tickReadSet !== null && tickReadKey === key) return tickReadSet
   let keys = uni.getStorageSync(key)
   // 旧版本只有不带账号前缀的 key：首次读到新 key 为空时迁移一次，避免升级后已读记录全部丢失
-  if (!Array.isArray(keys) && key !== NOTICE_READ_KEYS_STORAGE) {
+  if (!Array.isArray(keys) && key !== NOTICE_READ_KEYS_STORAGE && !migratedReadKeys.has(key)) {
+    migratedReadKeys.add(key)
     const legacy = uni.getStorageSync(NOTICE_READ_KEYS_STORAGE)
     if (Array.isArray(legacy) && legacy.length) {
       uni.setStorageSync(key, legacy)
@@ -134,15 +174,25 @@ function getStoredReadKeySet() {
       keys = legacy
     }
   }
-  return new Set(Array.isArray(keys) ? keys.filter(Boolean) : [])
+  const set = new Set(Array.isArray(keys) ? keys.filter(Boolean) : [])
+  tickReadKey = key
+  tickReadSet = set
+  scheduleTickCacheClear()
+  return set
 }
 
 function saveReadKeySet(keySet) {
-  uni.setStorageSync(currentReadStorageKey(), Array.from(keySet))
+  const key = currentReadStorageKey()
+  uni.setStorageSync(key, Array.from(keySet))
+  tickReadKey = key
+  tickReadSet = keySet
+  scheduleTickCacheClear()
 }
 
 /** 清空当前账号的已读缓存（一键全部已读时用）。 */
 export function clearNoticeReadKeys() {
+  tickReadKey = ''
+  tickReadSet = null
   try {
     const key = currentReadStorageKey()
     uni.removeStorageSync(key)
@@ -228,13 +278,13 @@ export function getNoticeReadKeys(notice = {}) {
   ].filter(Boolean)
 }
 
-export function isNoticeRead(notice = {}) {
+export function isNoticeRead(notice = {}, preloadedKeySet = null) {
   const backendRead = extractBackendReadStatus(notice)
   // 后端明确返回 → 以后端为准
   if (backendRead === true) return true   // 后端明确已读
   if (backendRead === false) return false // 后端明确未读，不信任本地缓存
   // 后端无 isRead 字段 → 降级使用本地缓存
-  const readKeySet = getStoredReadKeySet()
+  const readKeySet = preloadedKeySet instanceof Set ? preloadedKeySet : getStoredReadKeySet()
   const keys = getNoticeReadKeys(notice)
   return keys.some(key => readKeySet.has(key))
 }
@@ -275,8 +325,13 @@ export function markNoticeRead(notice = {}) {
 
 export function getUnreadNoticeCount(notices = []) {
   const items = Array.isArray(notices) ? notices : []
+  let sharedSet = null
   return items.filter((item) => {
     const normalized = normalizeNoticeForRead(item)
-    return !isNoticeRead(normalized)
+    const backendRead = extractBackendReadStatus(normalized)
+    if (backendRead === true) return false
+    if (backendRead === false) return true
+    if (!sharedSet) sharedSet = getStoredReadKeySet()
+    return !isNoticeRead(normalized, sharedSet)
   }).length
 }

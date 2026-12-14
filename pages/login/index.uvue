@@ -96,6 +96,15 @@
       @open="handleOpenAgreement"
     />
 
+    <!-- 多单位账号登录时选择进入的单位身份 -->
+    <app-unit-select-modal
+      :visible="unitModalVisible"
+      :units="pendingUnits"
+      :submitting="unitSubmitting"
+      @confirm="handleUnitConfirm"
+      @cancel="handleUnitCancel"
+    />
+
     <!-- 统一弹窗宿主：本页所有提示都走它（启动门禁见 utils/splash-session.js） -->
     <app-dialog />
 
@@ -107,6 +116,7 @@
 
 <script setup>
   import { ref, reactive, computed, watch } from 'vue'
+  import AppUnitSelectModal from '@/components/app-unit-select-modal/app-unit-select-modal.uvue'
   import { getToken } from '@/utils/auth'
   import { completeSplashLanding } from '@/utils/app-bootstrap'
   import { initPush, restorePushRedirect, bindPushClientId } from '@/utils/push'
@@ -183,6 +193,19 @@
   }
 
   const guideVisible = ref(false)
+  const unitModalVisible = ref(false)
+  const pendingPreAuthToken = ref('')
+  const pendingUnits = ref([])
+  const unitSubmitting = ref(false)
+  let pendingCredentials = null
+
+  function clearPendingUnitSelection() {
+    unitModalVisible.value = false
+    pendingPreAuthToken.value = ''
+    pendingUnits.value = []
+    pendingCredentials = null
+    unitSubmitting.value = false
+  }
 
   /** 勾选行文案：片段数组渲染，避免模板换行缩进在文本流里插入多余空格 */
   const agreeSegments = [
@@ -236,7 +259,7 @@
   }
 
   function handleLogin() {
-    if (submitting.value || guideVisible.value) return
+    if (submitting.value || unitSubmitting.value || guideVisible.value || unitModalVisible.value) return
     if (!agreed.value) {
       resetDialog()
       uni.hideKeyboard()
@@ -263,16 +286,27 @@
     pwdLogin(username, password)
   }
 
+  function persistRememberedCredentials(username, password) {
+    if ((rememberUsername.value || rememberPassword.value) &&
+        !saveRememberedLogin(username, password, rememberUsername.value, rememberPassword.value)) {
+      rememberUsername.value = false
+      rememberPassword.value = false
+      uni.showToast({ title: '登录成功，未能保存记住选项', icon: 'none' })
+    }
+  }
+
   async function pwdLogin(username, password) {
     try {
-      await useUserStore().login({ username, password })
+      const result = await useUserStore().login({ username, password })
       hideLoading()
-      if ((rememberUsername.value || rememberPassword.value) &&
-          !saveRememberedLogin(username, password, rememberUsername.value, rememberPassword.value)) {
-        rememberUsername.value = false
-        rememberPassword.value = false
-        uni.showToast({ title: '登录成功，未能保存记住选项', icon: 'none' })
+      if (result && result.requireUnitSelection) {
+        pendingPreAuthToken.value = result.preAuthToken
+        pendingUnits.value = result.unitIdentities || []
+        pendingCredentials = { username, password }
+        unitModalVisible.value = true
+        return
       }
+      persistRememberedCredentials(username, password)
       loginSuccess()
     } catch (e) {
       hideLoading()
@@ -296,6 +330,41 @@
     } finally {
       submitting.value = false
     }
+  }
+
+  async function handleUnitConfirm(deptId) {
+    if (unitSubmitting.value || !pendingPreAuthToken.value || !deptId) return
+    unitSubmitting.value = true
+    showLoading('正在进入...')
+    try {
+      await useUserStore().selectUnit({
+        preAuthToken: pendingPreAuthToken.value,
+        deptId,
+        unitIdentities: pendingUnits.value
+      })
+      hideLoading()
+      const creds = pendingCredentials
+      clearPendingUnitSelection()
+      if (creds) {
+        persistRememberedCredentials(creds.username, creds.password)
+      }
+      loginSuccess()
+    } catch (e) {
+      hideLoading()
+      const raw = (e && e.message) ? e.message : (typeof e === 'string' ? e : '')
+      console.warn('[login] 多单位身份选择失败：', raw || '(无 message)', e)
+      clearPendingUnitSelection()
+      alertDialog({
+        title: '身份确认失败',
+        content: toChineseMessage(raw, '单位选择凭证已失效，请重新登录'),
+        tone: 'warning'
+      })
+    }
+  }
+
+  function handleUnitCancel() {
+    if (unitSubmitting.value) return
+    clearPendingUnitSelection()
   }
 
   function loginSuccess() {
@@ -397,6 +466,7 @@
   })
 
   onUnload(() => {
+    clearPendingUnitSelection()
     // 离开登录页（登录成功 reLaunch / 被其他流程接管）时关掉加载层，
     // 避免状态残留到下一个页面
     hideAllLoading()

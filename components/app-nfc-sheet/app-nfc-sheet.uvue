@@ -1,0 +1,214 @@
+<template>
+  <view v-if="visible" class="nfc-sheet" @touchmove.stop.prevent>
+    <view class="nfc-sheet__mask" @click="onCancel"></view>
+    <view class="nfc-sheet__panel" @click.stop>
+      <view class="nfc-sheet__handle"></view>
+
+      <view class="nfc-sheet__visual">
+        <view class="nfc-sheet__ring-outer">
+          <view class="nfc-sheet__ring-inner">
+            <view class="nfc-sheet__badge" :class="mode === 'write' ? 'nfc-sheet__badge--write' : ''">
+              <text class="nfc-sheet__badge-text">NFC</text>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <text class="nfc-sheet__title">{{ displayTitle }}</text>
+      <text class="nfc-sheet__subtitle">{{ displaySubtitle }}</text>
+
+      <view class="nfc-sheet__tip-box">
+        <text class="nfc-sheet__tip-text">{{ displayHint }}</text>
+      </view>
+
+      <view class="nfc-sheet__cancel" @click="onCancel">
+        <text class="nfc-sheet__cancel-text">取消感应</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { computed } from 'vue'
+
+  const props = defineProps({
+    visible: {
+      type: Boolean,
+      default: false
+    },
+    mode: {
+      type: String,
+      default: 'read'
+    },
+    title: {
+      type: String,
+      default: ''
+    },
+    subtitle: {
+      type: String,
+      default: ''
+    },
+    hint: {
+      type: String,
+      default: ''
+    }
+  })
+
+  const emit = defineEmits(['cancel'])
+
+  const displayTitle = computed(() => {
+    if (props.title) return props.title
+    return props.mode === 'write' ? '准备写入 NFC 贴纸' : '准备感应 NFC 贴纸'
+  })
+
+  const displaySubtitle = computed(() => {
+    if (props.subtitle) return props.subtitle
+    return props.mode === 'write'
+      ? '请将手机背面靠近空白检查点 NFC 贴纸，保持稳定直至提示完成'
+      : '请将手机背面靠近检查点 NFC 贴纸，感应成功后自动填入检查点信息'
+  })
+
+  const displayHint = computed(() => {
+    if (props.hint) return props.hint
+    return '多数手机 NFC 感应区位于背面中上部摄像头附近'
+  })
+
+  function onCancel() {
+    emit('cancel')
+  }
+</script>
+
+<style lang="scss">
+  .nfc-sheet {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 950;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .nfc-sheet__mask {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(15, 23, 42, 0.48);
+  }
+
+  .nfc-sheet__panel {
+    position: relative;
+    z-index: 1;
+    background-color: #ffffff;
+    border-top-left-radius: 36rpx;
+    border-top-right-radius: 36rpx;
+    padding: 24rpx 40rpx 56rpx;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .nfc-sheet__handle {
+    width: 76rpx;
+    height: 8rpx;
+    border-radius: 999rpx;
+    background-color: #dce2ec;
+    margin-bottom: 36rpx;
+  }
+
+  .nfc-sheet__visual {
+    margin-bottom: 28rpx;
+  }
+
+  .nfc-sheet__ring-outer {
+    width: 176rpx;
+    height: 176rpx;
+    border-radius: 999rpx;
+    background-color: #eef4ff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nfc-sheet__ring-inner {
+    width: 132rpx;
+    height: 132rpx;
+    border-radius: 999rpx;
+    background-color: #dce8ff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nfc-sheet__badge {
+    width: 92rpx;
+    height: 92rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nfc-sheet__badge--write {
+    background-color: #0e8a5f;
+  }
+
+  .nfc-sheet__badge-text {
+    font-size: 26rpx;
+    font-weight: 700;
+    color: #ffffff;
+    letter-spacing: 1rpx;
+  }
+
+  .nfc-sheet__title {
+    font-size: 36rpx;
+    font-weight: 700;
+    color: #161e2e;
+    text-align: center;
+    margin-bottom: 14rpx;
+  }
+
+  .nfc-sheet__subtitle {
+    font-size: 26rpx;
+    color: #5b6577;
+    line-height: 40rpx;
+    text-align: center;
+    margin-bottom: 28rpx;
+  }
+
+  .nfc-sheet__tip-box {
+    width: 100%;
+    padding: 18rpx 24rpx;
+    border-radius: 16rpx;
+    background-color: #f5f7fb;
+    margin-bottom: 32rpx;
+  }
+
+  .nfc-sheet__tip-text {
+    font-size: 24rpx;
+    color: #6b7688;
+    line-height: 36rpx;
+    text-align: center;
+  }
+
+  .nfc-sheet__cancel {
+    width: 100%;
+    height: 88rpx;
+    border-radius: 20rpx;
+    background-color: #f2f4f8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nfc-sheet__cancel-text {
+    font-size: 30rpx;
+    font-weight: 600;
+    color: #3a4559;
+  }
+</style>

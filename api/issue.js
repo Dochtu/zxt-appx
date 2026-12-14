@@ -1,5 +1,13 @@
 import request from '@/utils/request'
 import upload from '@/utils/upload'
+import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+import {
+  canCompressImage,
+  isImageCompressed,
+  compressImageForUpload,
+  FIELD_PHOTO_COMPRESS_OPTIONS,
+  removeTempImage
+} from '@/utils/image-compress'
 
 /** 图片上传超时：手机照片压缩后 1–3MB，弱网下也需要十几秒，10 秒的旧默认值不足 */
 const IMAGE_UPLOAD_TIMEOUT = 60000
@@ -100,49 +108,71 @@ export function handleIssue(data) {
  *                 null  = 无信号，判不了（App 端 uni.uploadFile 拿不到响应头，详见 readWatermarkFlag）
  */
 export function uploadIssueImage(filePath, options = {}) {
-  const { watermark = '', ...rest } = options
-  const send = url => upload({
-    url,
-    filePath,
-    // utils/upload 默认只有 10 秒，弱网下传 5MB 照片必然超时，
-    // 用户看到的是「系统接口请求超时」，只会以为功能坏了
-    timeout: IMAGE_UPLOAD_TIMEOUT,
-    // 失败提示交给调用方：上传链路可能带重试，内部先弹一次会让重试时的提示自相矛盾
-    silentFail: true,
-    // multipart 附加字段：后端按此叠加水印（不传即原图入库）
-    formData: watermark ? { watermark } : undefined,
-    ...rest,
-    // 放在 rest 之后：这个开关是本函数的前提，不允许被调用方覆盖掉
-    withMeta: true
-  })
+  const { watermark = '', skipCompress = false, ...rest } = options
+  const sendFile = targetPath => {
+    const send = url => upload({
+      url,
+      filePath: targetPath,
+      // utils/upload 默认只有 10 秒，弱网下传 5MB 照片必然超时，
+      // 用户看到的是「系统接口请求超时」，只会以为功能坏了
+      timeout: IMAGE_UPLOAD_TIMEOUT,
+      // 失败提示交给调用方：上传链路可能带重试，内部先弹一次会让重试时的提示自相矛盾
+      silentFail: true,
+      // multipart 附加字段：后端按此叠加水印（不传即原图入库）
+      formData: watermark ? { watermark } : undefined,
+      ...rest,
+      // 放在 rest 之后：这个开关是本函数的前提，不允许被调用方覆盖掉
+      withMeta: true
+    })
 
-  // ★ 已移除 `/common/upload` 回落（2026-11-03 后端评审结论）。
-  //   回落是早期"不知道 /issue/upload/image 返回什么结构"时的兜底，副作用有两个：
-  //     1) 一张图传两遍，弱网下耗时翻倍；
-  //     2) 后端改造后只有 /issue/upload/image 会叠水印，回落那次存的是**无水印原图** ——
-  //        同一业务出现"这次有水印、下次没有"，比直接报错更难查。
-  //   契约已明确（R.ok(msg, data)，地址在 data，msg 固定"操作成功"），回落失去存在意义：
-  //   解析不到地址就该响亮地失败，而不是悄悄换一个不加水印的接口。
-  return send('/issue/upload/image').then(meta => {
-    // withMeta=true 后回包是 { body, header, statusCode }；
-    // 兜一层 body 缺失的情况，免得以后谁把 withMeta 去掉就整个崩掉
-    const body = meta && meta.body !== undefined ? meta.body : meta
-    const header = meta ? meta.header : undefined
+    // ★ 已移除 `/common/upload` 回落（2026-11-03 后端评审结论）。
+    //   回落是早期"不知道 /issue/upload/image 返回什么结构"时的兜底，副作用有两个：
+    //     1) 一张图传两遍，弱网下耗时翻倍；
+    //     2) 后端改造后只有 /issue/upload/image 会叠水印，回落那次存的是**无水印原图** ——
+    //        同一业务出现"这次有水印、下次没有"，比直接报错更难查。
+    //   契约已明确（R.ok(msg, data)，地址在 data，msg 固定"操作成功"），回落失去存在意义：
+    //   解析不到地址就该响亮地失败，而不是悄悄换一个不加水印的接口。
+    return send('/issue/upload/image').then(meta => {
+      // withMeta=true 后回包是 { body, header, statusCode }；
+      // 兜一层 body 缺失的情况，免得以后谁把 withMeta 去掉就整个崩掉
+      const body = meta && meta.body !== undefined ? meta.body : meta
+      const header = meta ? meta.header : undefined
 
-    const url = extractUploadUrl(body)
-    if (url) {
-      return {
-        url,
-        watermarked: readWatermarkFlag(header, body)
+      const url = extractUploadUrl(body)
+      if (url) {
+        return {
+          url,
+          watermarked: readWatermarkFlag(header, body)
+        }
       }
-    }
 
-    // 传上去了但取不到地址：把原始响应打给开发者，再明确报错
-    console.warn('[uploadIssueImage] /issue/upload/image 未返回可解析的图片地址，原始响应：', body)
-    const error = new Error('上传接口返回异常（未找到图片地址）')
-    // 解析问题重试也没用，别白传两遍
-    error.noRetry = true
-    throw error
+      // 传上去了但取不到地址：把原始响应打给开发者，再明确报错
+      console.warn('[uploadIssueImage] /issue/upload/image 未返回可解析的图片地址，原始响应：', body)
+      const error = new Error('上传接口返回异常（未找到图片地址）')
+      // 解析问题重试也没用，别白传两遍
+      error.noRetry = true
+      throw error
+    })
+  }
+
+  if (skipCompress === true || !filePath || !canCompressImage() || isImageCompressed(filePath)) {
+    return sendFile(filePath)
+  }
+
+  const sessionVersion = getSessionVersion()
+  return compressImageForUpload(filePath, FIELD_PHOTO_COMPRESS_OPTIONS).then(prepared => {
+    const targetPath = (prepared && prepared.path) || filePath
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      if (prepared && prepared.cleanup && targetPath !== filePath) removeTempImage(targetPath)
+    }
+    if (sessionVersion !== getSessionVersion()) {
+      cleanup()
+      throw createSessionChangedError()
+    }
+    return sendFile(targetPath).finally(cleanup)
   })
 }
 

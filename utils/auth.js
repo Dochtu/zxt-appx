@@ -22,6 +22,25 @@ const LEGACY_TokenTimeKey = 'App-Token-Time'
 // 登录与清态都会换代。正常续期沿用同一代，供在途请求判断归属。
 let sessionVersion = 0
 
+// 内存写穿缓存：避免每次请求/路由守卫/角标同步都做 2 次同步 Storage IPC + 逐字 hex 解码
+let cacheLoaded = false
+let cachedServer = ''
+let cachedAccess = ''
+let cachedRefresh = ''
+
+function sanitizeTokenValue(value) {
+  return (!value || value === 'undefined' || value === 'null') ? '' : value
+}
+
+function ensureCredentialCache() {
+  if (cacheLoaded) return
+  const server = uni.getStorageSync(CredentialServerKey)
+  cachedServer = server === undefined || server === null ? '' : String(server)
+  cachedAccess = sanitizeTokenValue(unwrapToken(uni.getStorageSync(TokenKey)))
+  cachedRefresh = sanitizeTokenValue(unwrapToken(uni.getStorageSync(RefreshTokenKey)))
+  cacheLoaded = true
+}
+
 export function getSessionVersion() {
   return sessionVersion
 }
@@ -85,15 +104,15 @@ function unwrapToken(stored) {
 
 /** 读一条落盘凭证，顺带过滤历史脏数据（'undefined' / 'null' 字符串） */
 function readCredential(key) {
-  const server = uni.getStorageSync(CredentialServerKey)
-  if (server !== config.baseUrl) {
+  ensureCredentialCache()
+  if (cachedServer !== config.baseUrl) {
     // 历史凭证没有服务归属，升级后需要重新登录，避免发往其他服务。
-    if (uni.getStorageSync(TokenKey) || uni.getStorageSync(RefreshTokenKey)) removeToken()
+    if (cachedAccess || cachedRefresh || uni.getStorageSync(TokenKey) || uni.getStorageSync(RefreshTokenKey)) {
+      removeToken()
+    }
     return ''
   }
-  const value = unwrapToken(uni.getStorageSync(key))
-  if (!value || value === 'undefined' || value === 'null') return ''
-  return value
+  return key === TokenKey ? cachedAccess : cachedRefresh
 }
 
 /**
@@ -120,20 +139,31 @@ export function setToken(token) {
     removeToken()
     return ''
   }
+  if (!cacheLoaded) ensureCredentialCache()
+  const raw = String(token)
   uni.setStorageSync(CredentialServerKey, config.baseUrl)
-  uni.setStorageSync(TokenKey, wrapToken(String(token)))
+  uni.setStorageSync(TokenKey, wrapToken(raw))
+  cacheLoaded = true
+  cachedServer = config.baseUrl
+  cachedAccess = sanitizeTokenValue(raw)
   sessionVersion += 1
   return token
 }
 
 /** 写入 refresh token；空值即删除，避免跨账号残留旧会话凭证 */
 export function setRefreshToken(token) {
+  if (!cacheLoaded) ensureCredentialCache()
   if (!token) {
     uni.removeStorageSync(RefreshTokenKey)
+    cachedRefresh = ''
     return ''
   }
+  const raw = String(token)
   uni.setStorageSync(CredentialServerKey, config.baseUrl)
-  uni.setStorageSync(RefreshTokenKey, wrapToken(String(token)))
+  uni.setStorageSync(RefreshTokenKey, wrapToken(raw))
+  cacheLoaded = true
+  cachedServer = config.baseUrl
+  cachedRefresh = sanitizeTokenValue(raw)
   return token
 }
 
@@ -164,7 +194,15 @@ export function setCredentials(accessToken, refreshToken = '', expectedSessionVe
     if (refreshToken) uni.setStorageSync(RefreshTokenKey, wrapToken(String(refreshToken)))
     else uni.removeStorageSync(RefreshTokenKey)
     uni.setStorageSync(TokenKey, wrapToken(String(accessToken)))
+    cacheLoaded = true
+    cachedServer = config.baseUrl
+    cachedAccess = sanitizeTokenValue(String(accessToken))
+    cachedRefresh = refreshToken ? sanitizeTokenValue(String(refreshToken)) : ''
   } catch (error) {
+    cacheLoaded = false
+    cachedServer = ''
+    cachedAccess = ''
+    cachedRefresh = ''
     keys.forEach((key, index) => {
       try {
         if (previous[index]) uni.setStorageSync(key, previous[index])
@@ -180,6 +218,10 @@ export function setCredentials(accessToken, refreshToken = '', expectedSessionVe
 /** 清除全部登录凭证（主动登出 / 顶号 / 刷新失败时调用） */
 export function removeToken() {
   sessionVersion += 1
+  cacheLoaded = true
+  cachedServer = ''
+  cachedAccess = ''
+  cachedRefresh = ''
   uni.removeStorageSync(TokenKey)
   uni.removeStorageSync(RefreshTokenKey)
   uni.removeStorageSync(LEGACY_TokenTimeKey)

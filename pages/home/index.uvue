@@ -22,6 +22,8 @@
   import { ref } from 'vue'
   import { markLaunchTiming } from '@/utils/splash-session'
   import { completeSplashLanding } from '@/utils/app-bootstrap'
+  import { hasConfirmedCurrentVersion } from '@/utils/agreement'
+  import { checkAppUpdate } from '@/utils/app-update'
 
   /** onShow 刷新的最小间隔（ms） */
   const SHOW_REFRESH_MIN_INTERVAL = 3000
@@ -89,6 +91,10 @@
   onReady(() => {
     markLaunchTiming('home-ready')
     completeSplashLanding()
+    // 若冷启动时用户停在登录页刚同意隐私协议，landing 阶段跳过了自动检查，这里补查一次（内部有会话级去重）
+    if (hasConfirmedCurrentVersion()) {
+      Promise.resolve().then(() => checkAppUpdate({ manual: false })).catch(() => {})
+    }
   })
 
   onHide(() => {

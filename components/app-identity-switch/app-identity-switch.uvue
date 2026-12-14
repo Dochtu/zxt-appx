@@ -1,0 +1,542 @@
+<template>
+  <view v-if="visible" class="ais" @touchmove.stop.prevent="noop">
+    <view class="ais__mask" @click="onClose"></view>
+
+    <view class="ais__card" @click.stop>
+      <view class="ais__accent"></view>
+
+      <view class="ais__head">
+        <text class="ais__title">切换身份</text>
+        <view class="ais__close" @click="onClose">
+          <app-icon name="closeempty" :size="32" color="#8a94a6" />
+        </view>
+      </view>
+
+      <view class="ais__summary">
+        <view class="ais__summary-row">
+          <text class="ais__summary-label">当前单位</text>
+          <text class="ais__summary-value ais__summary-value--strong">{{ currentDeptText }}</text>
+        </view>
+        <view v-if="currentPositionText" class="ais__summary-row ais__summary-row--gap">
+          <text class="ais__summary-label">当前职位</text>
+          <text class="ais__summary-value">{{ currentPositionText }}</text>
+        </view>
+      </view>
+
+      <view v-if="!canSwitchUnit" class="ais__notice">
+        <app-icon name="info" :size="30" color="#526583" />
+        <text class="ais__notice-text">{{ singleUnitHint }}</text>
+      </view>
+
+      <scroll-view v-if="options.length" class="ais__list" direction="vertical">
+        <view
+          v-for="(unit, idx) in options"
+          :key="unit.deptId"
+          class="ais__item"
+          :class="[
+            idx > 0 ? 'ais__item--gap' : '',
+            selectedDeptId === unit.deptId ? 'ais__item--active' : ''
+          ]"
+          @click="selectDept(unit.deptId)"
+        >
+          <view class="ais__item-top">
+            <view class="ais__item-title-wrap">
+              <text
+                class="ais__dept"
+                :class="selectedDeptId === unit.deptId ? 'ais__dept--active' : ''"
+              >{{ unit.deptName }}</text>
+              <text v-if="unit.isCurrent" class="ais__current-badge">当前</text>
+            </view>
+            <view class="ais__radio" :class="selectedDeptId === unit.deptId ? 'ais__radio--active' : ''">
+              <text v-if="selectedDeptId === unit.deptId" class="ais__radio-tick">✓</text>
+            </view>
+          </view>
+
+          <view v-if="unit.positions && unit.positions.length" class="ais__tags">
+            <text
+              v-for="(pos, pIdx) in unit.positions"
+              :key="'p-' + pIdx"
+              class="ais__tag ais__tag--position"
+            >{{ pos }}</text>
+          </view>
+
+          <view v-if="unit.roleNames && unit.roleNames.length" class="ais__tags">
+            <text
+              v-for="(roleName, rIdx) in unit.roleNames"
+              :key="'r-' + rIdx"
+              class="ais__tag ais__tag--role"
+            >{{ roleName }}</text>
+          </view>
+
+          <text
+            v-if="(!unit.positions || !unit.positions.length) && (!unit.roleNames || !unit.roleNames.length)"
+            class="ais__empty-meta"
+          >默认单位身份</text>
+        </view>
+      </scroll-view>
+
+      <view v-else class="ais__empty">
+        <text class="ais__empty-text">暂未获取到账号关联的单位身份</text>
+      </view>
+
+      <text v-if="errorText" class="ais__error">{{ errorText }}</text>
+
+      <view class="ais__actions">
+        <view
+          class="ais__btn ais__btn--cancel"
+          :class="submitting ? 'ais__btn--disabled' : ''"
+          @click="onClose"
+        >
+          <text class="ais__btn-text ais__btn-text--cancel">取消</text>
+        </view>
+        <view
+          class="ais__btn ais__btn--confirm"
+          :class="submitDisabled ? 'ais__btn--disabled' : ''"
+          @click="onSubmit"
+        >
+          <text class="ais__btn-text ais__btn-text--confirm">{{ submitting ? '切换中...' : '确认切换' }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup>
+  import { ref, computed, watch } from 'vue'
+  import { useUserStore } from '@/store'
+  import {
+    buildUnitSwitchOptions,
+    formatUnitPositions
+  } from '@/utils/safety-identity'
+  import { showLoading, hideLoading } from '@/utils/app-loading'
+  import { invalidateNoticeStats } from '@/utils/notice-stats'
+  import { updateBadgeCount } from '@/utils/badge'
+  import { HOME_PAGE } from '@/utils/routes'
+
+  const props = defineProps({
+    visible: {
+      type: Boolean,
+      default: false
+    }
+  })
+
+  const emit = defineEmits(['close', 'switched'])
+
+  const userStore = useUserStore()
+  const selectedDeptId = ref('')
+  const submitting = ref(false)
+  const errorText = ref('')
+
+  const options = computed(() =>
+    buildUnitSwitchOptions(userStore.unitIdentities, userStore.deptId, userStore.deptName)
+  )
+  const canSwitchUnit = computed(() => userStore.canSwitchUnit || options.value.length > 1)
+  const singleUnitHint = computed(() => {
+    if (options.value.length <= 1) {
+      return '当前账号仅关联 1 个单位身份，无需切换'
+    }
+    return '请选择要切换的所属单位身份'
+  })
+
+  const currentDeptText = computed(() => {
+    if (userStore.deptName) return userStore.deptName
+    const current = userStore.currentUnitIdentity
+    return (current && current.deptName) || '未分配单位'
+  })
+
+  const currentPositionText = computed(() => {
+    const pos = formatUnitPositions(userStore.currentUnitIdentity)
+    if (pos) return pos
+    return userStore.activeIdentityLabel || ''
+  })
+
+  const submitDisabled = computed(() => {
+    if (!canSwitchUnit.value || submitting.value) return true
+    if (!selectedDeptId.value) return true
+    return !!userStore.deptId && selectedDeptId.value === userStore.deptId
+  })
+
+  function syncInitialSelection() {
+    const list = options.value
+    const activeDeptId = userStore.deptId
+    if (activeDeptId && list.some(item => item.deptId === activeDeptId)) {
+      selectedDeptId.value = activeDeptId
+      return
+    }
+    selectedDeptId.value = list.length ? list[0].deptId : ''
+  }
+
+  watch(() => props.visible, (val) => {
+    if (!val) return
+    errorText.value = ''
+    syncInitialSelection()
+    userStore.getInfo().then(() => {
+      if (props.visible) syncInitialSelection()
+    }).catch(() => {})
+  })
+
+  function selectDept(deptId) {
+    if (submitting.value) return
+    errorText.value = ''
+    selectedDeptId.value = deptId
+  }
+
+  function onClose() {
+    if (submitting.value) return
+    emit('close')
+  }
+
+  function resolveErrorMessage(error) {
+    if (error && error.statusCode === 404) {
+      return '身份切换接口尚未上线，请联系管理员'
+    }
+    const raw = (error && error.message) ? String(error.message).trim() : ''
+    if (!raw) return '身份切换失败，请稍后重试'
+    return /[\u4e00-\u9fa5]/.test(raw) ? raw : '身份切换失败，请稍后重试'
+  }
+
+  async function onSubmit() {
+    if (submitDisabled.value) return
+    const targetDeptId = selectedDeptId.value
+    const targetUnit = options.value.find(item => item.deptId === targetDeptId)
+    errorText.value = ''
+    submitting.value = true
+    showLoading('切换身份中...')
+    try {
+      const switched = await userStore.switchUnit(targetDeptId)
+      invalidateNoticeStats()
+      updateBadgeCount(true)
+      hideLoading()
+      submitting.value = false
+      const targetName = (switched && switched.deptName) || (targetUnit && targetUnit.deptName) || ''
+      emit('switched', targetDeptId)
+      emit('close')
+      uni.showToast({
+        title: targetName ? `已切换为「${targetName}」` : '身份切换成功',
+        icon: 'none'
+      })
+      uni.reLaunch({ url: HOME_PAGE })
+    } catch (error) {
+      hideLoading()
+      submitting.value = false
+      errorText.value = resolveErrorMessage(error)
+    }
+  }
+
+  function noop() {}
+</script>
+
+<style lang="scss">
+  .ais {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9980;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ais__mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.55);
+  }
+
+  .ais__card {
+    position: relative;
+    width: 640rpx;
+    padding: 32rpx 24rpx 28rpx;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-radius: 24rpx;
+    box-shadow: 0 24rpx 68rpx rgba(17, 24, 39, 0.24);
+    overflow: hidden;
+  }
+
+  .ais__accent {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 8rpx;
+    background-color: #1d6df2;
+  }
+
+  .ais__head {
+    position: relative;
+    margin-top: 8rpx;
+    height: 48rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ais__title {
+    font-size: 34rpx;
+    font-weight: 600;
+    color: #1f2533;
+    line-height: 46rpx;
+  }
+
+  .ais__close {
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 48rpx;
+    height: 48rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ais__summary {
+    margin-top: 20rpx;
+    padding: 18rpx 20rpx;
+    border-radius: 16rpx;
+    background-color: #f6f8fc;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ais__summary-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ais__summary-row--gap {
+    margin-top: 10rpx;
+  }
+
+  .ais__summary-label {
+    font-size: 24rpx;
+    color: #6b7688;
+    line-height: 34rpx;
+  }
+
+  .ais__summary-value {
+    max-width: 400rpx;
+    font-size: 24rpx;
+    color: #1f2533;
+    line-height: 34rpx;
+    text-align: right;
+  }
+
+  .ais__summary-value--strong {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .ais__notice {
+    margin-top: 16rpx;
+    padding: 14rpx 18rpx;
+    border-radius: 14rpx;
+    background-color: #eef4ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .ais__notice-text {
+    flex: 1;
+    margin-left: 12rpx;
+    font-size: 24rpx;
+    color: #415575;
+    line-height: 34rpx;
+  }
+
+  .ais__list {
+    margin-top: 18rpx;
+    height: 460rpx;
+  }
+
+  .ais__item {
+    padding: 22rpx 20rpx;
+    border-radius: 16rpx;
+    border: 2rpx solid #e5eaf3;
+    background-color: #f8faff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ais__item--gap {
+    margin-top: 16rpx;
+  }
+
+  .ais__item--active {
+    border-color: #1d6df2;
+    background-color: #eef5ff;
+  }
+
+  .ais__item-top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ais__item-title-wrap {
+    flex: 1;
+    margin-right: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .ais__dept {
+    margin-right: 10rpx;
+    font-size: 30rpx;
+    font-weight: 600;
+    color: #1f2533;
+    line-height: 42rpx;
+  }
+
+  .ais__dept--active {
+    color: #1d6df2;
+  }
+
+  .ais__current-badge {
+    padding: 2rpx 12rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    color: #ffffff;
+    font-size: 20rpx;
+    line-height: 28rpx;
+  }
+
+  .ais__radio {
+    width: 36rpx;
+    height: 36rpx;
+    border-radius: 999rpx;
+    border: 2rpx solid #c3ccd9;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .ais__radio--active {
+    border-color: #1d6df2;
+    background-color: #1d6df2;
+  }
+
+  .ais__radio-tick {
+    font-size: 22rpx;
+    color: #ffffff;
+    line-height: 22rpx;
+  }
+
+  .ais__tags {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .ais__tag {
+    margin-right: 10rpx;
+    margin-bottom: 6rpx;
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+  }
+
+  .ais__tag--position {
+    background-color: #dcebff;
+    color: #1d6df2;
+  }
+
+  .ais__tag--role {
+    background-color: #eef1f6;
+    color: #5f6b7d;
+  }
+
+  .ais__empty-meta {
+    margin-top: 10rpx;
+    font-size: 22rpx;
+    color: #8a94a6;
+    line-height: 32rpx;
+  }
+
+  .ais__empty {
+    margin-top: 18rpx;
+    padding: 40rpx 20rpx;
+    border-radius: 16rpx;
+    background-color: #f8f9fc;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ais__empty-text {
+    font-size: 24rpx;
+    color: #8a94a6;
+    line-height: 34rpx;
+  }
+
+  .ais__error {
+    margin-top: 14rpx;
+    font-size: 24rpx;
+    color: #d93b33;
+    line-height: 34rpx;
+    text-align: center;
+  }
+
+  .ais__actions {
+    margin-top: 22rpx;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .ais__btn {
+    flex: 1;
+    height: 84rpx;
+    border-radius: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ais__btn--cancel {
+    margin-right: 18rpx;
+    background-color: #f1f3f8;
+  }
+
+  .ais__btn--confirm {
+    background-color: #1d6df2;
+  }
+
+  .ais__btn--disabled {
+    opacity: 0.5;
+  }
+
+  .ais__btn-text {
+    font-size: 28rpx;
+    font-weight: 500;
+  }
+
+  .ais__btn-text--cancel {
+    color: #5f6b7d;
+  }
+
+  .ais__btn-text--confirm {
+    color: #ffffff;
+  }
+</style>

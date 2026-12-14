@@ -1,5 +1,15 @@
 import upload from '@/utils/upload'
 import request from '@/utils/request'
+import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+import {
+  canCompressImage,
+  isImageCompressed,
+  compressImageForUpload,
+  AVATAR_COMPRESS_OPTIONS,
+  removeTempImage
+} from '@/utils/image-compress'
+
+const AVATAR_UPLOAD_TIMEOUT = 30000
 
 // 用户密码重置
 export function updateUserPwd(oldPassword, newPassword) {
@@ -54,9 +64,31 @@ export function cancelAccount(data) {
 
 // 用户头像上传
 export function uploadAvatar(data) {
-  return upload({
+  const filePath = data && data.filePath
+  const sendFile = targetPath => upload({
     url: '/system/user/profile/avatar',
     name: data.name,
-    filePath: data.filePath
+    filePath: targetPath,
+    timeout: AVATAR_UPLOAD_TIMEOUT
+  })
+
+  if (!filePath || !canCompressImage() || isImageCompressed(filePath)) {
+    return sendFile(filePath)
+  }
+
+  const sessionVersion = getSessionVersion()
+  return compressImageForUpload(filePath, AVATAR_COMPRESS_OPTIONS).then(prepared => {
+    const targetPath = (prepared && prepared.path) || filePath
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      if (prepared && prepared.cleanup && targetPath !== filePath) removeTempImage(targetPath)
+    }
+    if (sessionVersion !== getSessionVersion()) {
+      cleanup()
+      throw createSessionChangedError()
+    }
+    return sendFile(targetPath).finally(cleanup)
   })
 }

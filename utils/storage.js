@@ -6,7 +6,16 @@ let storageKey = 'storage_data'
 // 存储节点变量名
 // 注意：必须把 constant 下所有需要落盘的键列进来，否则 storage.set(key, ...)
 // 会被静默丢弃（set 只认白名单内的 key）。
-let storageNodeKeys = [constant.avatar, constant.id, constant.name, constant.roles, constant.permissions]
+let storageNodeKeys = [
+  constant.avatar,
+  constant.id,
+  constant.name,
+  constant.roles,
+  constant.permissions,
+  constant.deptId,
+  constant.deptName,
+  constant.unitIdentities
+]
 
 const storage = {
   set: function(key, value) {
@@ -14,6 +23,23 @@ const storage = {
       let tmp = uni.getStorageSync(storageKey)
       tmp = tmp ? tmp : {}
       tmp[key] = value
+      uni.setStorageSync(storageKey, tmp)
+    }
+  },
+  setMany: function(entries) {
+    if (!entries || typeof entries !== 'object') return
+    let tmp = uni.getStorageSync(storageKey)
+    tmp = tmp ? tmp : {}
+    let changed = false
+    const keys = Object.keys(entries)
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]
+      if (storageNodeKeys.indexOf(k) != -1) {
+        tmp[k] = entries[k]
+        changed = true
+      }
+    }
+    if (changed) {
       uni.setStorageSync(storageKey, tmp)
     }
   },

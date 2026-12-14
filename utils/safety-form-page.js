@@ -3,15 +3,14 @@
 import {
   createSafetyFormModel,
   createTableRow,
-  MAX_TABLE_ROWS,
   validateSafetyForm,
   isSafetyFormBlank,
   formatSafetyFormText,
   getSafetyForm,
   getFormByRoleKey,
+  isZeroReportHiddenForRole,
   normalizeHazardLevel,
-  normalizeIssueStatus,
-  checkZeroReportEligibility
+  normalizeIssueStatus
 } from '@/utils/safety-forms'
 import { serializeSafetyForm, parseSafetyForm, collectIssueReport } from '@/utils/inspection-serialize'
 import { FORM_KEY, FORM_STATUS, isFormReadonly, needsUpperConfirm, submitsAsConfirmed } from '@/utils/inspection-constant'
@@ -49,9 +48,30 @@ import { CHECK_ROWS_REFRESH_EVENT } from '@/utils/safety-check-rows'
 import { useUserStore } from '@/store'
 import { openDialog } from '@/utils/app-dialog'
 import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+import { SAFETY_DRAFT_FLUSH_EVENT } from '@/utils/app-visibility'
 
 /** 草稿存储键前缀：带版本号，将来模型结构变了可以直接换前缀，不必写迁移 */
 const DRAFT_PREFIX = 'safety-form-draft:v1:'
+
+/** 轻量结构化快照拷贝：避免 JSON.parse(JSON.stringify(...)) 对长签名/大表单造成主线程阻塞 */
+function cloneFormSnapshot(source) {
+  if (source === null || source === undefined || typeof source !== 'object') return source
+  if (Array.isArray(source)) {
+    const copy = new Array(source.length)
+    for (let i = 0; i < source.length; i += 1) {
+      copy[i] = cloneFormSnapshot(source[i])
+    }
+    return copy
+  }
+  const copy = {}
+  const keys = Object.keys(source)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    const value = source[key]
+    if (value !== undefined) copy[key] = cloneFormSnapshot(value)
+  }
+  return copy
+}
 
 /** 跨周期自查间隔（毫秒）。 */
 const FORM_PERIOD_TICK_MS = 60 * 1000
@@ -160,11 +180,23 @@ export function createSafetyPageMixin(defaultRoleKey) {
         // 换表成功 → 顺带广播一次刷新，让「检查记录」按新的一天重取
         if (this.ensurePeriodFresh()) uni.$emit(CHECK_ROWS_REFRESH_EVENT)
       }, FORM_PERIOD_TICK_MS)
+
+      this.onFlushDraftEvent = () => {
+        this.flushDraft()
+      }
+      if (typeof uni !== 'undefined' && typeof uni.$on === 'function') {
+        uni.$on(SAFETY_DRAFT_FLUSH_EVENT, this.onFlushDraftEvent)
+      }
     },
 
     // 与 components/AppHeader 同一口径：本项目 vueVersion=3，只有 beforeUnmount 生效
     beforeUnmount() {
+      this.flushDraft()
       this.hydrateSeq += 1
+      if (this.onFlushDraftEvent && typeof uni !== 'undefined' && typeof uni.$off === 'function') {
+        uni.$off(SAFETY_DRAFT_FLUSH_EVENT, this.onFlushDraftEvent)
+        this.onFlushDraftEvent = null
+      }
       if (this.onSafetyRowsRefresh) {
         uni.$off(CHECK_ROWS_REFRESH_EVENT, this.onSafetyRowsRefresh)
         this.onSafetyRowsRefresh = null
@@ -191,6 +223,8 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const form = getFormByRoleKey(roleKey)
         const key = form ? form.key : ''
         if (key === this.formKey && options.force !== true) return
+        if (this.formKey && this._draftPending) this.flushDraft()
+        this.cancelDraftTimer()
 
         this.hydrateSeq += 1
         this.hydrating = false
@@ -284,6 +318,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
       /** 跨周期重建：清模型 + 清服务端主键/状态/版本 + 清草稿（三者必须同进退）+ 新周期预填 */
       resetPeriodModel(formKey) {
         const target = formKey || this.formKey
+        this.cancelDraftTimer()
         this.hydrateSeq += 1
         this.hydrating = false
         this.remoteContentPending = false
@@ -335,7 +370,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
         try {
           const cached = uni.getStorageSync(this.draftKey())
           if (cached && typeof cached === 'object') {
-            this.model = Object.assign(createSafetyFormModel(this.formKey), JSON.parse(JSON.stringify(cached)))
+            this.model = Object.assign(createSafetyFormModel(this.formKey), cloneFormSnapshot(cached))
             // 服务端主键随草稿一起恢复（它存在 model 里，见 applyWriteResult）。
             // ★ 升级前存的旧草稿**没有 formId 键** → 这里自然得到 ''，
             //   提交时按"新建"处理，不报错、零迁移成本。
@@ -344,6 +379,10 @@ export function createSafetyPageMixin(defaultRoleKey) {
             // ★ 乐观锁版本随草稿恢复。键名用 model.formVersion（**不是** model.version）——
             //   model.version 是 contentJson 的结构版本号，两个 version 不可混用。
             this.remoteVersion = this.readId(this.model.formVersion)
+            if (this.formKey === FORM_KEY.DAILY && isZeroReportHiddenForRole(this.activeFormRoleKey)
+              && (!this.remoteFormStatus || !isFormReadonly(this.remoteFormStatus)) && this.model.zeroReport) {
+              this.model.zeroReport = false
+            }
             this.draftRestored = true
           }
         } catch (error) {
@@ -354,6 +393,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
       /** 新一份不继承已提交件的主键、版本、签名或来源任务。 */
       onNewDailyForm() {
         if (!this.canNewDailyForm || this.submitting || this.preSubmitBusy) return
+        this.cancelDraftTimer()
         this.hydrateSeq += 1
         this.linkTaskId = ''
         this.linkTaskFormKey = ''
@@ -366,15 +406,32 @@ export function createSafetyPageMixin(defaultRoleKey) {
         this.persistDraft(true)
       },
 
-      persistDraft(silent = true) {
+      cancelDraftTimer() {
+        if (this._draftTimer !== undefined && this._draftTimer !== null) {
+          clearTimeout(this._draftTimer)
+          this._draftTimer = null
+        }
+        this._draftPending = false
+      },
+
+      flushDraft() {
+        if (!this._draftPending) return
+        this.cancelDraftTimer()
+        this.persistDraft(true, { skipRevisionBump: true })
+      },
+
+      persistDraft(silent = true, options = {}) {
+        this.cancelDraftTimer()
         if (this.sessionVersion !== getSessionVersion()) return false
         if (!this.formKey) return false
         try {
           this.model.updatedAt = new Date().toISOString()
-          const snapshot = JSON.parse(JSON.stringify(this.model))
+          const snapshot = cloneFormSnapshot(this.model)
           uni.setStorageSync(this.draftKey(), snapshot)
           this.draftRestored = true
-          this.draftRevision += 1
+          if (!(options && options.skipRevisionBump)) {
+            this.draftRevision += 1
+          }
           if (!silent) {
             uni.showToast({ title: '草稿已保存', icon: 'success' })
           }
@@ -387,6 +444,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
       },
 
       clearDraft() {
+        this.cancelDraftTimer()
         try {
           uni.removeStorageSync(this.draftKey())
           this.draftRestored = false
@@ -396,8 +454,22 @@ export function createSafetyPageMixin(defaultRoleKey) {
       },
 
       onFormChange() {
-        // 填写过程中静默落盘，防止误退出丢内容；节流交给 storage 自身开销（体量很小）
-        this.persistDraft(true)
+        // 立即标记本地已改并推高修订号，防止在途 hydrateRemoteForm 覆盖尚未落盘的输入
+        this.draftRestored = true
+        this.draftRevision += 1
+        this._draftPending = true
+        if (this._draftTimer !== undefined && this._draftTimer !== null) {
+          clearTimeout(this._draftTimer)
+        }
+        let fired = false
+        const id = setTimeout(() => {
+          fired = true
+          this._draftTimer = null
+          if (!this._draftPending) return
+          this._draftPending = false
+          this.persistDraft(true, { skipRevisionBump: true })
+        }, 500)
+        if (!fired) this._draftTimer = id
       },
 
       /* ---------------- 服务端状态回显（hydrate） ---------------- */
@@ -421,6 +493,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
        * @param {Object} [options] { force } force=true 时不看令牌、也不看本机已有状态
        */
       async hydrateRemoteForm(options = {}) {
+        this.flushDraft()
         const force = options && options.force === true
         if (!this.formKey || !this.activeFormRoleKey) return
         // 新建/填写的日检草稿不能被当天上一份已提交件锁回去。
@@ -527,6 +600,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
 
 /** 提交并流转：POST /inspectionForm/submit。 */
       async onSubmit() {
+        this.flushDraft()
         if (this.sessionVersion !== getSessionVersion()) return
         if (!this.formKey || this.submitting || this.formReadonly) return
         // 前置检查含**确认弹窗**（周期一致性 / 汇总前置），在途时再点一次会开出第二个弹窗
@@ -560,7 +634,10 @@ export function createSafetyPageMixin(defaultRoleKey) {
         if (this.sessionVersion !== getSessionVersion()) return
 
         // ② 客户端校验：报**全部**问题，不让用户逐轮试错
-        const errors = validateSafetyForm(this.formKey, this.model)
+        if (this.formKey === FORM_KEY.DAILY && isZeroReportHiddenForRole(this.activeFormRoleKey) && this.model.zeroReport) {
+          this.model.zeroReport = false
+        }
+        const errors = validateSafetyForm(this.formKey, this.model, { roleKey: this.activeFormRoleKey })
         if (errors.length) {
           this.showFormErrors(errors)
           return
@@ -1047,16 +1124,14 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const key = block ? block.key : 'items'
         const existing = Array.isArray(this.model[key]) ? this.model[key] : []
 
-        const merged = mergeDailySummaryRows(existing, source, MAX_TABLE_ROWS)
+        const merged = mergeDailySummaryRows(existing, source)
         const added = merged.added
         const skipped = merged.skipped
         const changed = merged.added + merged.updated
         if (changed) {
           this.model[key] = merged.rows
-          // 有记录行且不满足无隐患零报告条件时，清掉零报告勾选
-          if (this.model.zeroReport === true && !checkZeroReportEligibility(this.model).ok) {
-            this.model.zeroReport = false
-          }
+          // 有记录行就不可能同时是"零报告"：不清掉这个勾，提交时会被校验直接拦下
+          if (this.model.zeroReport === true) this.model.zeroReport = false
         }
 
         const formCount = Number(data && data.formCount) || 0
@@ -1160,7 +1235,6 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const targetBlock = tableBlocks.find(block => block.key === 'issues') || tableBlocks[0] || null
         if (targetBlock && sourceRows.length) {
           const mapped = sourceRows
-            .slice(0, MAX_TABLE_ROWS)
             .map(row => this.mapAggregateRow(targetBlock, row))
             .filter(row => row !== null)
           if (mapped.length) {

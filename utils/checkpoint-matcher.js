@@ -93,8 +93,71 @@ function createAbbreviationPattern(keyword) {
   return parts ? new RegExp(`${parts[1]}[^0-9]*${parts[2]}(?![0-9])`) : null
 }
 
+const checkpointBucketCache = new WeakMap()
+
+function checkpointSignature(cp) {
+  return [
+    cp.checkpointName, cp.pointName, cp.point_name, cp.name,
+    cp.unitName, cp.unit_name, cp.deptName, cp.dept_name,
+    cp.buildingName, cp.building_name, cp.bcName, cp.bCName, cp.bCname, cp.bcname,
+    cp.sourceBuildingName, cp.source_building_name, cp.sourceBuilding,
+    cp.buildingFloor, cp.building_floor, cp.floor,
+    cp.roomNum, cp.room_num,
+    cp.checkpointLocation, cp.checkLocation, cp.check_location, cp.location, cp.address
+  ].join('\u0001')
+}
+
+function canCacheCheckpoint(cp) {
+  return (
+    typeof cp.buildingName !== 'object' &&
+    typeof cp.deptName !== 'object' &&
+    typeof cp.dept !== 'object'
+  )
+}
+
+function getPreparedBuckets(checkpoint) {
+  const cacheable = canCacheCheckpoint(checkpoint)
+  const sig = cacheable ? checkpointSignature(checkpoint) : ''
+  if (cacheable) {
+    const cached = checkpointBucketCache.get(checkpoint)
+    if (cached && cached.sig === sig) return cached.buckets
+  }
+
+  // 归一化行自带 checkpointName；原始行（bcName / bCName / pointName）走兜底归一化
+  const cp = checkpoint.checkpointName !== undefined ? checkpoint : normalizeCheckpoint(checkpoint)
+  const addressParts = getAddressMatchParts(cp).map(part => {
+    const text = normalizeKeyword(part.text)
+    return {
+      field: part.field,
+      text,
+      looseText: text.replace(LOOSE_STRIP_RE, '')
+    }
+  })
+  const roomText = normalizeKeyword(String(cp.checkpointName == null ? '' : cp.checkpointName))
+  const buckets = [
+    { tier: MATCH_TIER.ADDRESS, parts: addressParts },
+    {
+      tier: MATCH_TIER.ROOM,
+      parts: [{ field: 'checkpointName', text: roomText, looseText: roomText.replace(LOOSE_STRIP_RE, '') }]
+    }
+  ]
+
+  if (cacheable) {
+    checkpointBucketCache.set(checkpoint, { sig, buckets })
+  }
+  return buckets
+}
+
+function prepareQueryTokens(keyword) {
+  return splitKeywords(keyword).map(token => ({
+    token,
+    looseToken: looseNormalize(token),
+    abbreviation: createAbbreviationPattern(token)
+  }))
+}
+
 /**
- * 给单段文本计算命中方式。
+ * 给单段已归一化文本计算命中方式。
  *
  * 判定顺序：完全 → 前缀 → 包含 → **宽松包含**（去掉空白/标点后再比一次）。
  * 宽松命中一律计为「包含」，不参与完全/前缀层级 ——
@@ -102,15 +165,13 @@ function createAbbreviationPattern(keyword) {
  *
  * @returns {number} MATCH_GRADE 之一；未命中返回 0
  */
-function gradeOfText(value, kw) {
-  if (!value) return 0
-  if (value === kw) return MATCH_GRADE.EXACT
-  if (value.startsWith(kw)) return MATCH_GRADE.PREFIX
-  if (value.includes(kw)) return MATCH_GRADE.CONTAINS
-  const looseValue = looseNormalize(value)
-  if (!looseValue) return 0
-  const looseKw = looseNormalize(kw)
-  if (looseKw && looseValue.includes(looseKw)) return MATCH_GRADE.CONTAINS
+function gradeOfPreparedText(text, looseText, kw, looseKw) {
+  if (!text) return 0
+  if (text === kw) return MATCH_GRADE.EXACT
+  if (text.startsWith(kw)) return MATCH_GRADE.PREFIX
+  if (text.includes(kw)) return MATCH_GRADE.CONTAINS
+  if (!looseText) return 0
+  if (looseKw && looseText.includes(looseKw)) return MATCH_GRADE.CONTAINS
   return 0
 }
 
@@ -120,15 +181,16 @@ function gradeOfText(value, kw) {
  * 若先拼成整串再评，前缀/完全的语义就被稀释了。
  * @returns {{ grade: number, field: string, text: string }}
  */
-function bestPartInTier(parts, kw, abbreviation) {
+function bestPartInTier(parts, tokenEntry) {
+  const { token: kw, looseToken: looseKw, abbreviation } = tokenEntry
   let best = { grade: 0, field: '', text: '' }
   for (const part of parts) {
-    const text = normalizeKeyword(part.text)
-    let grade = gradeOfText(text, kw)
+    const text = part.text
+    let grade = gradeOfPreparedText(text, part.looseText, kw, looseKw)
     if (abbreviation) {
       // 中文加数字的查询要求完整数字，连续写「理30」也不能命中「理3」。
       const numberMatches = abbreviation.test(text)
-      if (!numberMatches && (!grade || !abbreviation.test(looseNormalize(text)))) continue
+      if (!numberMatches && (!grade || !abbreviation.test(part.looseText))) continue
       // 跳字简写只在实际字段内匹配，避免把单位和房间号凑成结果。
       if (!grade && part.field !== 'fullText') grade = MATCH_GRADE.ABBREVIATION
     }
@@ -160,56 +222,30 @@ export function splitKeywords(keyword) {
   return out
 }
 
-/**
- * 给单个检查点打分。
- *
- * 判定顺序严格按层级：先地址（单位/楼宇/楼层/房间号/位置），命中即返回；
- * 地址未命中才轮到房间名（检查点名称）。因此不会出现
- * 「房间名完全匹配压过地址前缀匹配」的越级排序。
- *
- * **组合检索**：关键字含空白时按词拆开，采用 AND 语义 —— 每个词都必须命中
- * （可命中的字段不限，单位/楼宇/房间号/名称任一处即可），任一未命中即整条淘汰。
- * 得分按词累加：同一查询下词数恒定，因此累加不会影响不同检查点之间的可比性。
- *
- * @param {object} checkpoint 已归一化的检查点（见 checkpoint-normalizer）；
- *                            也接受未归一化的原始行（内部会兜底归一化，兼容 bcName/bCName）
- * @param {string} keyword    原始关键字（可含空格，表示组合检索）
- * @returns {{ score: number, tier: number, field: string, grade: number, gradeLabel: string, matchedText: string, tokenCount: number }}
- */
-export function scoreCheckpointMatch(checkpoint, keyword) {
-  const empty = { score: 0, tier: 0, field: '', grade: 0, gradeLabel: '', matchedText: '', tokenCount: 0 }
-  if (!checkpoint || typeof checkpoint !== 'object') return empty
-  const tokens = splitKeywords(keyword)
-  if (!tokens.length) return empty
+const EMPTY_MATCH = { score: 0, tier: 0, field: '', grade: 0, gradeLabel: '', matchedText: '', tokenCount: 0 }
 
-  // 归一化行自带 checkpointName；原始行（bcName / bCName / pointName）走兜底归一化
-  const cp = checkpoint.checkpointName !== undefined ? checkpoint : normalizeCheckpoint(checkpoint)
+function scoreWithPreparedTokens(checkpoint, preparedTokens) {
+  if (!checkpoint || typeof checkpoint !== 'object') return EMPTY_MATCH
+  if (!preparedTokens.length) return EMPTY_MATCH
 
-  const buckets = [
-    { tier: MATCH_TIER.ADDRESS, parts: getAddressMatchParts(cp) },
-    {
-      tier: MATCH_TIER.ROOM,
-      parts: [{ field: 'checkpointName', text: String(cp.checkpointName == null ? '' : cp.checkpointName) }]
-    }
-  ]
+  const buckets = getPreparedBuckets(checkpoint)
 
   let totalScore = 0
   let bestToken = null
   let bestTokenScore = 0
   let matchedTextTotal = ''
 
-  for (const token of tokens) {
-    const abbreviation = createAbbreviationPattern(token)
+  for (const tokenEntry of preparedTokens) {
     let tokenBest = null
     for (const bucket of buckets) {
-      const best = bestPartInTier(bucket.parts, token, abbreviation)
+      const best = bestPartInTier(bucket.parts, tokenEntry)
       if (!best.grade) continue
       // 层级优先：地址层命中即定案，不再看房间层
       tokenBest = { tier: bucket.tier, field: best.field, grade: best.grade, text: best.text }
       break
     }
     // AND 语义：任何一个词没命中，整条不匹配
-    if (!tokenBest) return empty
+    if (!tokenBest) return EMPTY_MATCH
 
     const tokenScore = composeMatchScore(tokenBest.tier, tokenBest.grade)
     totalScore += tokenScore
@@ -228,8 +264,30 @@ export function scoreCheckpointMatch(checkpoint, keyword) {
     grade: bestToken.grade,
     gradeLabel: `${FIELD_LABEL[bestToken.field] || ''}${GRADE_LABEL[bestToken.grade] || ''}`,
     matchedText: matchedTextTotal,
-    tokenCount: tokens.length
+    tokenCount: preparedTokens.length
   }
+}
+
+/**
+ * 给单个检查点打分。
+ *
+ * 判定顺序严格按层级：先地址（单位/楼宇/楼层/房间号/位置），命中即返回；
+ * 地址未命中才轮到房间名（检查点名称）。因此不会出现
+ * 「房间名完全匹配压过地址前缀匹配」的越级排序。
+ *
+ * **组合检索**：关键字含空白时按词拆开，采用 AND 语义 —— 每个词都必须命中
+ * （可命中的字段不限，单位/楼宇/房间号/名称任一处即可），任一未命中即整条淘汰。
+ * 得分按词累加：同一查询下词数恒定，因此累加不会影响不同检查点之间的可比性。
+ *
+ * @param {object} checkpoint 已归一化的检查点（见 checkpoint-normalizer）；
+ *                            也接受未归一化的原始行（内部会兜底归一化，兼容 bcName/bCName）
+ * @param {string} keyword    原始关键字（可含空格，表示组合检索）
+ * @returns {{ score: number, tier: number, field: string, grade: number, gradeLabel: string, matchedText: string, tokenCount: number }}
+ */
+export function scoreCheckpointMatch(checkpoint, keyword) {
+  if (!checkpoint || typeof checkpoint !== 'object') return EMPTY_MATCH
+  const preparedTokens = prepareQueryTokens(keyword)
+  return scoreWithPreparedTokens(checkpoint, preparedTokens)
 }
 
 /** 排序用：命中片段文本；无命中时退回检查点名称（长度升序 = 越贴近关键字越靠前）。 */
@@ -263,9 +321,12 @@ export function matchCheckpoints(list, keyword, options = {}) {
     }))
   }
 
+  const preparedTokens = prepareQueryTokens(kw)
+  if (!preparedTokens.length) return []
+
   const scored = []
   for (const checkpoint of source) {
-    const result = scoreCheckpointMatch(checkpoint, kw)
+    const result = scoreWithPreparedTokens(checkpoint, preparedTokens)
     if (result.score > 0) {
       scored.push({
         checkpoint,

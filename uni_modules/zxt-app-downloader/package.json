@@ -1,0 +1,13 @@
+{
+  "id": "zxt-app-downloader",
+  "displayName": "Android 系统后台下载",
+  "version": "1.0.0",
+  "description": "通过 Android DownloadManager 在系统后台下载 APK 并展示通知栏进度",
+  "dcloudext": {
+    "type": "uts"
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": []
+  }
+}

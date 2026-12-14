@@ -3,6 +3,7 @@ import { hasConfirmedCurrentVersion } from '@/utils/agreement'
 import { initPush, bindPushClientId } from '@/utils/push'
 import { startBadgeAutoRefresh } from '@/utils/badge'
 import { finishSplash } from '@/utils/splash-session'
+import { checkAppUpdate } from '@/utils/app-update'
 
 /** 首页或登录页 onReady 后，释放启动弹窗并补跑冷启动副作用。 */
 export function completeSplashLanding() {
@@ -36,4 +37,8 @@ async function runPostSplashBootstrap() {
     Promise.resolve().then(bindPushClientId).catch(() => {})
     startBadgeAutoRefresh()
   }
+
+  Promise.resolve().then(() => checkAppUpdate({ manual: false })).catch((error) => {
+    console.warn('[splash] 自动检查更新失败:', error)
+  })
 }

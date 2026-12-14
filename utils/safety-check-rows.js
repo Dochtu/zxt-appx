@@ -72,10 +72,7 @@ export function buildCheckRow(task) {
     ? splitDateTime(pickValue(task.verifyTime, task.handleTime, task.finishTime, task.updateTime))
     : { date: '', time: '' }
 
-  const issueCategory = String(pickValue(task.issueCategoryDesc, task.issueCategory, '') || '').trim()
-  const isNoHazard = issueCategory === '无隐患'
-
-  const row = {
+  return {
     // recordId 是**来源任务主键**：既用于合并去重，也是「查看任务」的跳转凭据。
     // 手工补录的行没有它，因此可以据此区分"系统记的"与"人补的"。
     recordId: String(issueId),
@@ -85,7 +82,7 @@ export function buildCheckRow(task) {
     // 检查内容 / 问题描述取用户发布时填的 issueDesc（normalizeTask 已把它
     // 落到 description / issueDesc 两个键上，两个都兜住，避免归一化口径变化时丢内容）。
     problem: String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || ''),
-    level: isNoHazard ? '' : toLevelKey(task),
+    level: toLevelKey(task),
     // ★ 未处理的检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
     //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理留空。
     handle: status === CHECK_RECORD_STATUS.UNPROCESSED
@@ -99,12 +96,41 @@ export function buildCheckRow(task) {
     handleTime: handledAt.date ? `${handledAt.date} ${handledAt.time}`.trim() : '',
     status
   }
-  if (isNoHazard) row.noHazard = true
-  return row
+}
+
+async function fetchAllTasksByStatus(status, params, pageSize) {
+  const collected = []
+  const seen = new Set()
+  for (let pageNum = 1; ; pageNum += 1) {
+    const res = await fetchTaskPage({
+      relation: 'creator',
+      status,
+      params,
+      pageNum,
+      pageSize,
+      startIndex: collected.length
+    })
+    const batch = Array.isArray(res && res.list) ? res.list : []
+    let added = 0
+    batch.forEach(task => {
+      const id = pickValue(task && task.issueId, task && task.taskId)
+      const key = id === undefined || id === null ? '' : String(id).trim()
+      if (key) {
+        if (seen.has(key)) return
+        seen.add(key)
+      }
+      collected.push(task)
+      added += 1
+    })
+    const total = res && res.total != null ? Number(res.total) : null
+    if (!batch.length || batch.length < pageSize || !added) break
+    if (total !== null && Number.isFinite(total) && collected.length >= total) break
+  }
+  return collected
 }
 
 /**
- * 拉取当日的安全检查任务并翻译成表格行（每一次检查都入表）。
+ * 拉取当日的安全检查任务并翻译成表格行（每一次检查都入表，翻完所有分页不设上限）。
  * @param {Object} [options] { pageSize, range: { beginTime, endTime } }
  * @returns {Promise<{ rows: Array<Object>, error: boolean }>}
  */
@@ -117,8 +143,8 @@ export async function fetchCheckRows(options = {}) {
 
   const results = await Promise.all(
     FILLED_STATUS_KEYS.map(status =>
-      fetchTaskPage({ relation: 'creator', status, params, pageNum: 1, pageSize })
-        .then(res => ({ ok: true, list: res.list || [] }))
+      fetchAllTasksByStatus(status, params, pageSize)
+        .then(list => ({ ok: true, list }))
         .catch(error => {
           console.warn(`[safety-check-rows] 取「${status}」任务失败:`, error)
           return { ok: false, list: [] }
@@ -244,7 +270,6 @@ const ROW_COMPARE_KEYS = [
   'checkTime',
   'problem',
   'level',
-  'noHazard',
   'handle',
   'handler',
   'handleTime',

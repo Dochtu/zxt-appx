@@ -36,6 +36,7 @@
 <script setup>
   import { ref, computed, watch, onUnmounted } from 'vue'
   import { loadingState, hideLoading } from '@/utils/app-loading'
+  import { APP_VISIBILITY_EVENT, isAppActive } from '@/utils/app-visibility'
 
   const state = loadingState
 
@@ -50,9 +51,10 @@
 
   function startSpin() {
     stopSpin()
+    if (!isAppActive()) return
     spinTimer = setInterval(() => {
-      deg.value = (deg.value + 12) % 360
-    }, 32)
+      deg.value = (deg.value + 18) % 360
+    }, 48)
   }
 
   function stopSpin() {
@@ -60,6 +62,18 @@
       clearInterval(spinTimer)
       spinTimer = 0
     }
+  }
+
+  function onAppVisibility(active) {
+    if (!active) {
+      stopSpin()
+    } else if (state.visible) {
+      startSpin()
+    }
+  }
+
+  if (typeof uni !== 'undefined' && typeof uni.$on === 'function') {
+    uni.$on(APP_VISIBILITY_EVENT, onAppVisibility)
   }
 
   // 挂载时若已处于显示态（前一个页面 show 后本页才挂载），立即开始转
@@ -77,6 +91,9 @@
   )
 
   onUnmounted(() => {
+    if (typeof uni !== 'undefined' && typeof uni.$off === 'function') {
+      uni.$off(APP_VISIBILITY_EVENT, onAppVisibility)
+    }
     stopSpin()
     // 页面被销毁时兜底关闭：否则 reLaunch 后会留下一个无人能关的加载层
     hideLoading()

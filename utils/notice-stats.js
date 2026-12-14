@@ -1,10 +1,12 @@
 /** 统一「通知未读数」数据来源与统计口径（单入口）。 */
 
 import { getNoticeList, getNoticeUnreadCount } from '@/api/notice'
-import { getUnreadNoticeCount, NOTICE_READ_STATUS_EVENT } from '@/utils/notice-read'
+import { getUnreadNoticeCount, NOTICE_READ_STATUS_EVENT, NOTICE_DIRTY_EVENT } from '@/utils/notice-read'
 import { extractRows, extractTotal, getNoticeKey } from '@/utils/notice-payload'
 import { createSessionChangedError, getSessionVersion } from '@/utils/auth'
 import { registerLoginStateCleanup } from '@/utils/session'
+
+export const NOTICE_GLOBAL_STATS_EVENT = 'notice-global-stats-updated'
 
 const PAGE_SIZE = 100
 const LEGACY_MAX_PAGES = 2
@@ -29,6 +31,7 @@ registerLoginStateCleanup(() => {
 
 if (typeof uni !== 'undefined' && uni.$on) {
   uni.$on(NOTICE_READ_STATUS_EVENT, invalidateNoticeStats)
+  uni.$on(NOTICE_DIRTY_EVENT, invalidateNoticeStats)
 }
 
 function assertSession(sessionVersion) {
@@ -108,6 +111,13 @@ export async function getNoticeStats(range = {}, options = {}) {
       cache.delete(key)
       cache.set(key, { value: result, version, at: Date.now() })
       if (cache.size > 32) cache.delete(cache.keys().next().value)
+      if (!range.beginTime && !range.endTime && typeof uni !== 'undefined' && typeof uni.$emit === 'function') {
+        try {
+          uni.$emit(NOTICE_GLOBAL_STATS_EVENT, result)
+        } catch (e) {
+          // 广播失败不影响主调用方取数
+        }
+      }
     }
     return result
   }).catch(error => {

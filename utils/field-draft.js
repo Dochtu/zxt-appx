@@ -1,5 +1,12 @@
 import { useUserStore } from '@/store'
 import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
+import {
+  compressImageForUpload,
+  FIELD_PHOTO_COMPRESS_OPTIONS,
+  markImageCompressed,
+  unmarkImageCompressed,
+  removeTempImage
+} from '@/utils/image-compress'
 
 const owners = new Map()
 let photoSequence = 0
@@ -54,12 +61,19 @@ function photoPrefix() {
 
 /** Use the app's persistent private directory. Never save a camera temporary URI as a draft. */
 export async function keepDraftPhoto(source, watermark) {
+  const prepared = await compressImageForUpload(source, FIELD_PHOTO_COMPRESS_OPTIONS)
+  const effectiveSource = prepared.path || source
   const id = Date.now().toString(36) + '-' + (++photoSequence).toString(36) + '-' + Math.random().toString(36).slice(2, 9)
-  const suffix = String(source).split(/[?#]/)[0].match(/\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i)
+  const suffix = String(effectiveSource).split(/[?#]/)[0].match(/\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i)
   const path = photoPrefix() + id + (suffix ? suffix[0] : '.jpg')
-  await new Promise((resolve, reject) => {
-    uni.getFileSystemManager().copyFile({ srcPath: source, destPath: path, success: resolve, fail: reject })
-  })
+  try {
+    await new Promise((resolve, reject) => {
+      uni.getFileSystemManager().copyFile({ srcPath: effectiveSource, destPath: path, success: resolve, fail: reject })
+    })
+  } finally {
+    if (prepared.cleanup && effectiveSource !== source) removeTempImage(effectiveSource)
+  }
+  if (prepared.compressed || prepared.skipped) markImageCompressed(path)
   return { id, path, watermark, url: '', status: 'pending' }
 }
 
@@ -67,6 +81,7 @@ export function removeDraftPhotoFile(photo) {
   if (!photo || !photo.id || !/^[a-z0-9-]+$/.test(photo.id)) return
   const prefix = photoPrefix() + photo.id + '.'
   if (!String(photo.path || '').startsWith(prefix) || !/^[a-z0-9]+$/i.test(photo.path.slice(prefix.length))) return
+  unmarkImageCompressed(photo.path)
   try {
     uni.getFileSystemManager().unlink({ filePath: photo.path, fail: () => {} })
   } catch (error) {

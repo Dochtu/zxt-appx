@@ -1,0 +1,13 @@
+{
+  "id": "zxt-nfc",
+  "displayName": "三端 NFC NDEF 读写插件",
+  "version": "1.0.0",
+  "description": "支持 Android、iOS 与 HarmonyOS NEXT 的 NFC NDEF 文本读写、回读校验与只读锁定",
+  "dcloudext": {
+    "type": "uts"
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": []
+  }
+}
