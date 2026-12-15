@@ -31,7 +31,7 @@ export const ITEMS_HAZARD_TRACKED = true
 const ISSUE_FIELDS = ['point', 'problem', 'level', 'rectify', 'owner', 'closed']
 
 /** 进 contentJson 时必须**剔除**的键 —— 它们是本地/流程元信息，不是表格内容。 */
-const MANAGEMENT_KEYS = ['version', 'formStatus', 'clientSubmissionContent']
+const MANAGEMENT_KEYS = ['version', 'formStatus', 'clientSubmissionContent', 'removedRecordIds']
 
 /** 空串安全取值 */
 function text(value) {

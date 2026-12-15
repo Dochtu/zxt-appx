@@ -157,9 +157,13 @@
   const progressBytesText = computed(() => {
     const downloaded = formatBytes(state.downloadedBytes)
     const total = formatBytes(state.totalBytes)
-    if (downloaded && total) return downloaded + ' / ' + total
-    if (downloaded) return '已下载 ' + downloaded
-    return ''
+    const speed = formatBytes(state.speedBytesPerSec)
+    const sizePart = downloaded && total
+      ? (downloaded + ' / ' + total)
+      : (downloaded ? ('已下载 ' + downloaded) : '')
+    const speedPart = speed ? (speed + '/s') : ''
+    if (sizePart && speedPart) return sizePart + ' · ' + speedPart
+    return sizePart || speedPart
   })
 
   const readyInfoText = computed(() => (

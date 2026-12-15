@@ -80,7 +80,7 @@
 | `config.js` | 配置 `appUpdate: { enabled, checkPath, timeout }` |
 | `api/appUpdate.js` | 封装 `fetchLatestAppVersion`，设置 `isToken: false` 与 `clientid` 头 |
 | `utils/app-update-core.js` | 纯函数层：版本归一化、严格不等判定、响应载荷归一化、更新日志解析、字节格式化 |
-| `uni_modules/zxt-app-downloader` | Android 原生 UTS 插件：封装系统 `DownloadManager`（后台持久化下载 + 通知栏进度 + 断点查询/取消） |
+| `uni_modules/zxt-app-downloader` | Android 原生 UTS 插件：4 线程 HTTP Range 分片高速下载（256 KB 缓冲 + `WAKE_LOCK` + 通知栏进度 + 单流自动兜底） |
 | `uni_modules/zxt-external-url` | iOS 原生 UTS 插件：封装 `openExternalUrl(url, callback)` 调用 `UIApplication.shared.open` 打开分发/OTA 链接 |
 | `App.uvue` | 生命周期协同：`onAppHide` 调用 `pauseUpdatePolling()`，`onAppShow` 调用 `syncAppUpdateOnResume()` |
 | `utils/app-update.js` | 状态机与副作用层：冷启动去重、会话内「暂不更新」记录、`dialogPage` 调起与原生 `showModal` 降级、Android 系统后台下载与 `uni.downloadFile` 降级、iOS 外部链接跳转及「后台下载 / 后台继续」管理 |
@@ -90,7 +90,7 @@
 `idle` → `prompt` → `downloading` → `installing` → `ready` / `failed`
 
 - **`prompt`**：展示当前版本与目标版本、元信息（大小/发布日期）、可滚动更新详情。非强制更新显示「暂不更新」与「立即更新」；强制更新仅显示「立即更新」，且屏蔽遮罩关闭与物理返回键。
-- **`downloading`**：展示进度条与已下载字节数。Android 优先交由系统 `DownloadManager` 执行（通知栏同步进度、锁屏/切桌面不断线），无插件基座降级为 `uni.downloadFile`。非强制更新支持点击「后台下载」关闭弹窗继续使用 App（关于页同步显示进度，下载完成后自动弹回安装），或点「取消下载」中止任务。
+- **`downloading`**：展示进度条、已下载字节数与实时速率（`MB/s`）。Android 优先交由原生 4 线程分片下载器执行（通知栏同步进度、切桌面/锁屏不断线），无插件基座降级为节流后的 `uni.downloadFile`。非强制更新支持点击「后台下载」关闭弹窗继续使用 App（关于页同步显示进度，下载完成后自动弹回安装），或点「取消下载」中止任务。
 - **`installing` / `ready`**：保留已下载的 `tempFilePath`。用户从系统「允许安装未知应用」设置页返回后可直接点击「立即安装」继续安装，无需重新下载。
 - **`failed`**：展示具体失败原因，提供「复制链接」（写入剪贴板并提示浏览器下载）和「重试」（有缓存包时重试安装，否则重新下载；有缓存包时另提供「重新下载」入口）。
 

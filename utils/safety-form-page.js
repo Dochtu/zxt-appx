@@ -886,7 +886,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
 /** 组装写接口的请求体。 */
       dailyContentFingerprint(contentJson) {
         const data = JSON.parse(contentJson)
-        for (const key of ['updatedAt', 'formId', 'formVersion', 'clientSubmissionId', 'clientSubmissionContent']) delete data[key]
+        for (const key of ['updatedAt', 'formId', 'formVersion', 'clientSubmissionId', 'clientSubmissionContent', 'removedRecordIds']) delete data[key]
         return JSON.stringify(data)
       },
 
@@ -1130,8 +1130,6 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const changed = merged.added + merged.updated
         if (changed) {
           this.model[key] = merged.rows
-          // 有记录行就不可能同时是"零报告"：不清掉这个勾，提交时会被校验直接拦下
-          if (this.model.zeroReport === true) this.model.zeroReport = false
         }
 
         const formCount = Number(data && data.formCount) || 0

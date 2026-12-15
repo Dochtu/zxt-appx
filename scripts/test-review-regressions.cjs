@@ -2521,22 +2521,258 @@ test('aggregating inspection records into tables has no row or pagination cap', 
   assert.equal(formPageSource.includes('MAX_TABLE_ROWS'), false)
   assert.equal(formPageSource.includes('mergeDailySummaryRows(existing, source)'), true)
 
-  // 4. fetchCheckRows 会翻完所有分页
-  const checkRuntime = createRuntime()
-  const taskPages = {
-    1: Array.from({ length: 2 }, (_, i) => ({ issueId: `P1-${i + 1}`, issueStatus: '0', issueDesc: '隐患', createTime: '2026-12-14 09:00:00' })),
-    2: [{ issueId: 'P2-1', issueStatus: '0', issueDesc: '隐患', createTime: '2026-12-14 09:05:00' }]
+  // 4. addTableRow 不再受原 40 行上限阻断
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const weeklyModel = forms.createSafetyFormModel('weekly')
+  const weeklyIssuesBlock = forms.getSafetyForm('weekly').blocks.find(b => b.type === 'table' && b.key === 'issues')
+  for (let i = 0; i < 55; i += 1) {
+    const added = forms.addTableRow(weeklyModel, 'issues', weeklyIssuesBlock)
+    assert.equal(added.added, true)
   }
+  assert.equal(weeklyModel.issues.length, 56)
+
+  // 5. fetchCheckRows 会翻完所有分页，且后端限制单页条数小于 pageSize 时不会提前在 40 条截断
+  const checkRuntime = createRuntime()
+  const totalItems = 65
+  const clampedServerPageSize = 10
   checkRuntime.mockModule('@/utils/task-list', {
     fetchTaskPage: async ({ status, pageNum }) => {
       if (status !== 'unprocessed') return { list: [], total: 0 }
-      return { list: taskPages[pageNum] || [], total: 3 }
+      const start = (pageNum - 1) * clampedServerPageSize
+      if (start >= totalItems) return { list: [], total: totalItems }
+      const count = Math.min(clampedServerPageSize, totalItems - start)
+      const list = Array.from({ length: count }, (_, i) => ({
+        issueId: `C-${start + i + 1}`,
+        issueStatus: '0',
+        issueDesc: '隐患',
+        createTime: '2026-12-14 09:00:00'
+      }))
+      return { list, total: totalItems }
     },
     formatDateTime: v => String(v || ''),
     pickValue: (...vals) => vals.find(v => v !== undefined && v !== null && v !== '') || ''
   })
   const { fetchCheckRows } = await checkRuntime.moduleOf('@/utils/safety-check-rows')
-  const fetched = await fetchCheckRows({ pageSize: 2 })
+  const fetched = await fetchCheckRows({ pageSize: 50 })
   assert.equal(fetched.error, false)
-  assert.equal(fetched.rows.length, 3)
+  assert.equal(fetched.rows.length, 65)
+
+  // 6. total 缺失且后端限制单页 10 条时也能翻完全部分页并在空页/重复页安全收敛
+  const noTotalRuntime = createRuntime()
+  noTotalRuntime.mockModule('@/utils/task-list', {
+    fetchTaskPage: async ({ status, pageNum }) => {
+      if (status !== 'completed') return { list: [], total: null }
+      const start = (pageNum - 1) * 10
+      if (start >= 48) return { list: [], total: null }
+      const count = Math.min(10, 48 - start)
+      const list = Array.from({ length: count }, (_, i) => ({
+        issueId: `NT-${start + i + 1}`,
+        issueStatus: '2',
+        issueDesc: '无',
+        issueCategory: '无隐患',
+        createTime: '2026-12-14 10:00:00'
+      }))
+      return { list, total: null }
+    },
+    formatDateTime: v => String(v || ''),
+    pickValue: (...vals) => vals.find(v => v !== undefined && v !== null && v !== '') || ''
+  })
+  const { fetchCheckRows: fetchNoTotal } = await noTotalRuntime.moduleOf('@/utils/safety-check-rows')
+  const fetchedNoTotal = await fetchNoTotal({ pageSize: 50 })
+  assert.equal(fetchedNoTotal.error, false)
+  assert.equal(fetchedNoTotal.rows.length, 48)
+  assert.equal(fetchedNoTotal.rows.every(r => r.noHazard === true && r.level === ''), true)
+})
+
+test('daily table removes manual-add button, supports deleting auto check rows without resurrecting on sync, and strips removedRecordIds on serialize', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const checkRows = await runtime.moduleOf('@/utils/safety-check-rows')
+  const serialize = await runtime.moduleOf('@/utils/inspection-serialize')
+
+  const source = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
+  const template = source.match(/^<template>\r?\n([\s\S]*?)<\/template>/m)[1]
+  assert.equal(template.includes('手动补录'), false)
+  assert.equal(template.includes('!isRecordBlock(block)'), true)
+  // 操作列对自动行同时展示「查看」与「删除」
+  assert.equal(template.includes('@click="openSourceTask(row)"'), true)
+  assert.equal(template.includes('@click="onRemoveRow(block, rowIndex)"'), true)
+  assert.equal(template.includes('v-else class="sf-rowbtn sf-rowbtn--danger"'), false)
+
+  const setup = source.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+
+  const remoteRows = [
+    { recordId: 'T-1', point: '一教', problem: '无', level: '', noHazard: true, status: '2' },
+    { recordId: 'T-2', point: '二教', problem: '无', level: '', noHazard: true, status: '2' }
+  ]
+  const model = forms.createSafetyFormModel('daily')
+  model.items = remoteRows.map(r => ({ ...r }))
+  model.zeroReport = true
+
+  const props = { formKey: 'daily', model, readonly: false, editableRows: true, preserveRecords: true, hiddenFieldKeys: [] }
+  const changes = []
+  const toasts = []
+  const ctx = vm.createContext({
+    ...forms,
+    ...checkRows,
+    fetchCheckRows: async () => ({ rows: remoteRows.map(r => ({ ...r })), error: false }),
+    confirmDialog: async () => true,
+    alertDialog: async () => {},
+    dayKey: () => '2026-12-14',
+    dayRange: () => ({}),
+    ref: value => ({ value }),
+    computed: getter => ({ get value() { return getter() } }),
+    defineProps: () => props,
+    defineEmits: () => (_name, payload) => changes.push(payload),
+    watch() {},
+    onUnmounted() {},
+    defineExpose() {},
+    uni: { showToast: opts => toasts.push(opts && opts.title) },
+    setTimeout: () => 1,
+    clearTimeout() {}
+  })
+  const table = vm.runInContext(setup + '\n;({ onAddRow, onRemoveRow, loadCheckRows, onOneKeyFill })', ctx)
+  await flush()
+  const dailyBlock = forms.getSafetyForm('daily').blocks[0]
+
+  // 记录块调用 onAddRow 不允许手动补录
+  table.onAddRow(dailyBlock)
+  assert.equal(model.items.length, 2)
+
+  // 删除一条自动检查记录 -> 从列表移除并写入 removedRecordIds
+  table.onRemoveRow(dailyBlock, 0)
+  assert.deepEqual(Array.from(model.items, r => r.recordId), ['T-2'])
+  assert.deepEqual(Array.from(model.removedRecordIds), ['T-1'])
+  assert.equal(model.zeroReport, true)
+
+  // 后台自动刷新与手动点「同步记录」均不会把已删的 T-1 带回来，但新任务 T-3 可以正常同步进来
+  remoteRows.push({ recordId: 'T-3', point: '三教', problem: '无', level: '', noHazard: true, status: '2' })
+  await table.loadCheckRows()
+  assert.deepEqual(Array.from(model.items, r => r.recordId).sort(), ['T-2', 'T-3'])
+
+  await table.onOneKeyFill()
+  assert.deepEqual(Array.from(model.items, r => r.recordId).sort(), ['T-2', 'T-3'])
+
+  // 删光记录后不自动取消零报告；取消零报告后表单判空不被 removedRecordIds 干扰
+  table.onRemoveRow(dailyBlock, 0)
+  table.onRemoveRow(dailyBlock, 0)
+  assert.equal(model.items.length, 0)
+  assert.equal(model.zeroReport, true)
+  assert.equal(forms.isSafetyFormBlank(model), false)
+  model.zeroReport = false
+  assert.equal(forms.isSafetyFormBlank(model), true)
+
+  // 序列化不把 removedRecordIds 写入后端 contentJson
+  const serialized = JSON.parse(serialize.serializeSafetyForm('daily', model))
+  assert.equal(Object.prototype.hasOwnProperty.call(serialized, 'removedRecordIds'), false)
+})
+
+test('buildCheckRow preserves no-hazard flag and clears fallback level for 无隐患 tasks', async () => {
+  const runtime = createRuntime()
+  const { buildCheckRow } = await runtime.moduleOf('@/utils/safety-check-rows')
+  const noHazardRow = buildCheckRow({
+    issueId: 'nh-1',
+    checkpointName: '图书馆一楼',
+    issueCategory: '无隐患',
+    issueCategoryDesc: '无隐患',
+    issueLevel: 'general',
+    issueLevelDesc: '一般',
+    issueDesc: '无',
+    issueStatus: '2'
+  })
+  assert.equal(noHazardRow.noHazard, true)
+  assert.equal(noHazardRow.level, '')
+
+  const hazardRow = buildCheckRow({
+    issueId: 'hz-1',
+    checkpointName: '实验楼',
+    issueCategory: '消防安全',
+    issueLevel: 'general',
+    issueDesc: '灭火器过期',
+    issueStatus: '0'
+  })
+  assert.equal(hazardRow.noHazard, undefined)
+  assert.equal(hazardRow.level, 'general')
+})
+
+test('safety officer zeroReport has no record or hazard restrictions in validation, toggle, or aggregation', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const rows = await runtime.moduleOf('@/utils/safety-check-rows')
+
+  // 1. Empty items + zeroReport -> allowed for safety_officer; unchecked empty items still rejected
+  const emptyModel = forms.createSafetyFormModel('daily')
+  assert.equal(forms.validateSafetyForm('daily', emptyModel, { roleKey: 'safety_officer' }).length, 1)
+  emptyModel.zeroReport = true
+  assert.equal(forms.validateSafetyForm('daily', emptyModel, { roleKey: 'safety_officer' }).length, 0)
+
+  // 2. Rows with hazard level or non-'无' problem + zeroReport -> allowed without restrictions
+  const hazardByLevel = forms.createSafetyFormModel('daily')
+  hazardByLevel.items = [{ point: '实验楼', problem: '灭火器过期', level: 'general' }]
+  hazardByLevel.zeroReport = true
+  assert.equal(forms.validateSafetyForm('daily', hazardByLevel, { roleKey: 'safety_officer' }).length, 0)
+
+  const hazardByProblem = forms.createSafetyFormModel('daily')
+  hazardByProblem.items = [{ point: '实验楼', problem: '插座松动', level: '' }]
+  hazardByProblem.zeroReport = true
+  assert.equal(forms.validateSafetyForm('daily', hazardByProblem, { roleKey: 'safety_officer' }).length, 0)
+
+  // 3. No-hazard row + zeroReport -> allowed
+  const noHazard = forms.createSafetyFormModel('daily')
+  noHazard.items = [{ recordId: 'nh-1', point: '图书馆', problem: '无', level: '', noHazard: true }]
+  noHazard.zeroReport = true
+  assert.equal(forms.validateSafetyForm('daily', noHazard, { roleKey: 'safety_officer' }).length, 0)
+
+  // 4. app-safety-form-table toggles zeroReport directly without dialogs or restrictions
+  const source = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
+  const setup = source.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+
+  function mountTable(model) {
+    const changes = []
+    const ctx = vm.createContext({
+      ...forms, ...rows,
+      fetchCheckRows: async () => ({ rows: [], error: false }),
+      dayKey: () => '', dayRange: () => ({}),
+      ref: value => ({ value }),
+      computed: getter => ({ get value() { return getter() } }),
+      defineProps: () => ({ formKey: 'daily', model, readonly: false, editableRows: true, preserveRecords: true, hiddenFieldKeys: [] }),
+      defineEmits: () => (_name, payload) => changes.push(payload),
+      watch() {}, onUnmounted() {}, defineExpose() {},
+      uni: {},
+      clearTimeout() {}
+    })
+    vm.runInContext(setup, ctx)
+    return { onToggleCheck: ctx.onToggleCheck, onCellInput: ctx.onCellInput, changes }
+  }
+
+  const toggleEmpty = forms.createSafetyFormModel('daily')
+  const tEmpty = mountTable(toggleEmpty)
+  tEmpty.onToggleCheck('zeroReport')
+  assert.equal(toggleEmpty.zeroReport, true)
+  assert.equal(tEmpty.changes.length, 1)
+  tEmpty.onToggleCheck('zeroReport')
+  assert.equal(toggleEmpty.zeroReport, false)
+  assert.equal(tEmpty.changes.length, 2)
+
+  const toggleHazard = forms.createSafetyFormModel('daily')
+  toggleHazard.items = [{ recordId: 'hz-1', point: '实验楼', problem: '灭火器过期', level: 'general' }]
+  const tHazard = mountTable(toggleHazard)
+  tHazard.onToggleCheck('zeroReport')
+  assert.equal(toggleHazard.zeroReport, true)
+  tHazard.onCellInput('items', 0, 'problem', { detail: { value: '新增隐患描述' } })
+  assert.equal(toggleHazard.zeroReport, true)
+
+  // 5. applyDailyAggregate preserves zeroReport when merging subordinate rows
+  const pageRuntime = await createFormRuntime('0')
+  pageRuntime.page.staticRoleKey = 'safety_officer'
+  pageRuntime.page.alert = () => {}
+  pageRuntime.page.model.zeroReport = true
+  pageRuntime.page.applyDailyAggregate({
+    formCount: 1,
+    rows: [{ sourceRecordId: 'sub-1', point: '实验楼', problem: '插座松动', level: 'general', source: '张网格' }]
+  })
+  assert.equal(pageRuntime.page.model.items.length, 1)
+  assert.equal(pageRuntime.page.model.zeroReport, true)
 })

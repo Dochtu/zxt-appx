@@ -49,78 +49,41 @@
       <view class="mine__menu">
         <text class="mine__section-title">常用设置</text>
 
-        <view class="mine__cell" @click="handleIdentitySwitch">
-          <view class="mine__cell-left">
-            <view class="mine__icon-box">
-              <app-icon name="people" :size="34" color="#1d6df2" />
+        <view v-for="(item, index) in menuItems" :key="item.key" class="mine__cell-group">
+          <!-- 分割线：1rpx 真实节点（App 端不支持伪元素），缩进 94rpx = 图标块 72 + 间距 22，与行内文字对齐。
+               由 v-if="index > 0" 自动衔接，动态显隐任何选项都不会出现多余或缺失的横线 -->
+          <view v-if="index > 0" class="mine__cell-sep"></view>
+
+          <view class="mine__cell" @click="handleMenuClick(item.key)">
+            <view class="mine__cell-left">
+              <view class="mine__icon-box">
+                <app-icon :name="item.icon" :size="34" color="#1d6df2" />
+              </view>
+              <text class="mine__cell-title">{{ item.title }}</text>
             </view>
-            <text class="mine__cell-title">身份切换</text>
-          </view>
-          <view class="mine__cell-right">
-            <text v-if="identitySwitchSummary" class="mine__cell-value">{{ identitySwitchSummary }}</text>
-            <app-icon name="right" :size="24" color="#9aa3b1" />
-          </view>
-        </view>
-
-        <view class="mine__cell-sep"></view>
-
-        <view class="mine__cell" @click="handleToPwd">
-          <view class="mine__cell-left">
-            <view class="mine__icon-box">
-              <app-icon name="password" :size="34" color="#1d6df2" />
+            <view class="mine__cell-right">
+              <view v-if="item.value && item.valueTone === 'badge'" class="mine__cell-badge">
+                <text class="mine__cell-badge-text">{{ item.value }}</text>
+              </view>
+              <text
+                v-else-if="item.value"
+                class="mine__cell-value"
+                :class="item.valueTone === 'accent' ? 'mine__cell-value--accent' : ''"
+              >{{ item.value }}</text>
+              <app-icon name="right" :size="24" color="#9aa3b1" />
             </view>
-            <text class="mine__cell-title">修改密码</text>
           </view>
-          <app-icon name="right" :size="24" color="#9aa3b1" />
-        </view>
-
-        <!-- 分割线：三行 96rpx 的白底格子，只靠左侧图标块区分行，扫视时是连成一片的。
-             缩进 94rpx = 图标块 72 + 间距 22，让线只出现在文字下方，与行内文字对齐 -->
-        <view class="mine__cell-sep"></view>
-
-        <view class="mine__cell" @click="handleWatermark">
-          <view class="mine__cell-left">
-            <view class="mine__icon-box">
-              <app-icon name="edit" :size="34" color="#1d6df2" />
-            </view>
-            <text class="mine__cell-title">水印设置</text>
-          </view>
-          <app-icon name="right" :size="24" color="#9aa3b1" />
-        </view>
-
-        <view v-if="nfcEnabled" class="mine__cell-sep"></view>
-
-        <view v-if="nfcEnabled" class="mine__cell" @click="handleToNfcWrite">
-          <view class="mine__cell-left">
-            <view class="mine__icon-box">
-              <app-icon name="nfc" :size="34" color="#1d6df2" />
-            </view>
-            <text class="mine__cell-title">NFC 标签录入</text>
-          </view>
-          <app-icon name="right" :size="24" color="#9aa3b1" />
-        </view>
-
-        <view class="mine__cell-sep"></view>
-
-        <view class="mine__cell" @click="handleToAbout">
-          <view class="mine__cell-left">
-            <view class="mine__icon-box">
-              <app-icon name="version" :size="34" color="#1d6df2" />
-            </view>
-            <text class="mine__cell-title">关于我们</text>
-          </view>
-          <app-icon name="right" :size="24" color="#9aa3b1" />
         </view>
       </view>
 
-      <view class="mine__logout" @click="handleLogout">
+      <view v-if="signedIn" class="mine__logout" @click="handleLogout">
         <text class="mine__logout-text">退出登录</text>
       </view>
 
-      <view class="mine__cancel" @click="handleCancelAccount">
+      <view v-if="signedIn" class="mine__cancel" @click="handleCancelAccount">
         <text class="mine__cancel-text">注销账号</text>
       </view>
-      <view class="mine__cancel-tip">
+      <view v-if="signedIn" class="mine__cancel-tip">
         <text class="mine__cancel-tip-text">注销后账号将无法登录，且不可恢复</text>
       </view>
     </view>
@@ -140,8 +103,12 @@
   // 显式注册：蒸汽模式增量编译可能保留旧 easycom 表，导致原生节点为空。
   import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
   import AppIdentitySwitch from '@/components/app-identity-switch/app-identity-switch.uvue'
-  import { useUserStore } from '@/store'
+  import { useConfigStore, useUserStore } from '@/store'
   import { getAccountRoleTitle } from '@/utils/safety-role'
+  import { buildUnitSwitchOptions } from '@/utils/safety-identity'
+  import { getStoredWatermarkSettings } from '@/utils/watermark-helper'
+  import { checkAppUpdate, getLocalAppVersion, updateState } from '@/utils/app-update'
+  import { buildMineMenuItems } from '@/utils/mine-menu'
   import { toast } from '@/utils/common'
   import { confirmDialog, promptDialog, alertDialog } from '@/utils/app-dialog'
   import { buildStatusBarPaddingTop } from '@/utils/status-bar'
@@ -165,8 +132,14 @@
     return store.avatarPreview || store.avatar
   })
   const signedIn = computed(() => !!useUserStore().token)
+  const watermarkEnabled = ref(getStoredWatermarkSettings().watermarkEnabled !== false)
+
+  function refreshWatermarkState() {
+    watermarkEnabled.value = getStoredWatermarkSettings().watermarkEnabled !== false
+  }
 
   onShow(() => {
+    refreshWatermarkState()
     const store = useUserStore()
     if (store.token) store.getInfo({ maxAgeMs: 15000 }).catch(() => {})
   })
@@ -183,10 +156,29 @@
   })
 
   const identitySwitchVisible = ref(false)
-  const identitySwitchSummary = computed(() => {
-    if (!signedIn.value) return '去登录'
+  const localVersion = computed(() => {
+    const info = getLocalAppVersion()
+    if (info && info.versionName) return info.versionName
+    const cfg = useConfigStore().config
+    return (cfg && cfg.appInfo && cfg.appInfo.version) || ''
+  })
+
+  const unitCount = computed(() => {
     const store = useUserStore()
-    return store.deptName || (store.canSwitchUnit ? '可切换' : '当前身份')
+    return buildUnitSwitchOptions(store.unitIdentities, store.deptId, store.deptName).length
+  })
+
+  const menuItems = computed(() => {
+    const store = useUserStore()
+    return buildMineMenuItems({
+      signedIn: signedIn.value,
+      unitCount: unitCount.value,
+      canSwitchUnit: store.canSwitchUnit,
+      watermarkEnabled: watermarkEnabled.value,
+      nfcEnabled,
+      localVersion: localVersion.value,
+      updateState
+    })
   })
 
   function handleIdentitySwitch() {
@@ -224,11 +216,47 @@
   }
 
   function handleToPwd() {
+    if (!signedIn.value) {
+      toast('请先登录后再修改密码')
+      handleToLogin()
+      return
+    }
     uni.navigateTo({ url: '/pages/mine/pwd/index' })
+  }
+
+  function handleCheckUpdate() {
+    if (updateState.checking) return
+    checkAppUpdate({ manual: true })
   }
 
   function handleToAbout() {
     uni.navigateTo({ url: '/pages/mine/about/index' })
+  }
+
+  function handleMenuClick(key) {
+    if (key === 'identity') {
+      handleIdentitySwitch()
+      return
+    }
+    if (key === 'watermark') {
+      handleWatermark()
+      return
+    }
+    if (key === 'nfc') {
+      handleToNfcWrite()
+      return
+    }
+    if (key === 'pwd') {
+      handleToPwd()
+      return
+    }
+    if (key === 'update') {
+      handleCheckUpdate()
+      return
+    }
+    if (key === 'about') {
+      handleToAbout()
+    }
   }
 
   /** 注销账号：二次确认（危险确认 + 关键词校验）→ 调后端 → 清登录态 → 回登录页 */
@@ -241,8 +269,8 @@
   }
 
   async function handleCancelAccount() {
-    // 防重入：接口在途时再次点击会重复发起注销
-    if (canceling.value) return
+    // 防重入 + 登录态兜底：未登录或接口在途时不再发起注销
+    if (!signedIn.value || canceling.value) return
 
     const first = await confirmDialog({
       title: '注销账号',
@@ -296,6 +324,7 @@
   }
 
   function handleLogout() {
+    if (!signedIn.value) return
     confirmDialog({
       title: '退出登录',
       content: '退出后需重新登录才能继续使用，确定退出吗？',
@@ -512,6 +541,11 @@
     line-height: 34rpx;
   }
 
+  .mine__cell-group {
+    display: flex;
+    flex-direction: column;
+  }
+
   .mine__cell {
     min-height: 96rpx;
     display: flex;
@@ -551,7 +585,7 @@
   }
 
   .mine__cell-value {
-    max-width: 240rpx;
+    max-width: 260rpx;
     margin-right: 10rpx;
     color: #8a94a6;
     font-size: 24rpx;
@@ -559,6 +593,29 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .mine__cell-value--accent {
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .mine__cell-badge {
+    margin-right: 10rpx;
+    padding: 4rpx 16rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mine__cell-badge-text {
+    color: #1d6df2;
+    font-size: 22rpx;
+    font-weight: 500;
+    line-height: 30rpx;
   }
 
   /* 行分割线：1rpx 真实节点（App 端不支持伪元素），左缩进对齐图标右侧的文字 */

@@ -38,7 +38,8 @@ import {
 } from '@/uni_modules/zxt-app-downloader'
 // #endif
 
-const NATIVE_POLL_INTERVAL_MS = 500
+const NATIVE_POLL_INTERVAL_MS = 350
+const UNI_PROGRESS_THROTTLE_MS = 200
 
 export const updateState = reactive({
   visible: false,
@@ -63,6 +64,7 @@ export const updateState = reactive({
   progress: 0,
   downloadedBytes: 0,
   totalBytes: 0,
+  speedBytesPerSec: 0,
   downloadedFilePath: '',
   errorMessage: ''
 })
@@ -203,11 +205,15 @@ function applyNativeQueryResult(res) {
   if (Number.isFinite(Number(res.totalBytes))) {
     updateState.totalBytes = Math.max(0, Number(res.totalBytes))
   }
+  if (Number.isFinite(Number(res.speedBytesPerSec))) {
+    updateState.speedBytesPerSec = Math.max(0, Number(res.speedBytesPerSec))
+  }
 
   if (status === 'completed' && res.filePath) {
     pauseUpdatePolling()
     updateState.downloadedFilePath = String(res.filePath)
     updateState.progress = 100
+    updateState.speedBytesPerSec = 0
     updateState.backgroundTaskId = ''
     safeClearSavedBackgroundDownload()
     revealDialogFromBackground()
@@ -218,6 +224,7 @@ function applyNativeQueryResult(res) {
   if (status === 'failed' || status === 'missing') {
     pauseUpdatePolling()
     updateState.backgroundTaskId = ''
+    updateState.speedBytesPerSec = 0
     safeClearSavedBackgroundDownload()
     updateState.status = 'failed'
     updateState.errorMessage = res.message || '后台下载失败，请重试或复制链接到浏览器下载'
@@ -291,6 +298,7 @@ function tryRecoverSavedAndroidTask(payload) {
       updateState.progress = Math.max(0, Math.min(100, Math.round(Number(queryRes.progress) || 0)))
       updateState.downloadedBytes = Math.max(0, Number(queryRes.downloadedBytes) || 0)
       updateState.totalBytes = Math.max(0, Number(queryRes.totalBytes) || 0)
+      updateState.speedBytesPerSec = Math.max(0, Number(queryRes.speedBytesPerSec) || 0)
       startNativeProgressPolling()
       return true
     }
@@ -321,6 +329,7 @@ function applyUpdatePayload(local, payload, platform) {
   updateState.progress = 0
   updateState.downloadedBytes = 0
   updateState.totalBytes = 0
+  updateState.speedBytesPerSec = 0
   updateState.errorMessage = ''
   if (!sameVersion) {
     updateState.downloadedFilePath = ''
@@ -626,6 +635,7 @@ export function cancelUpdateDownload() {
   updateState.progress = 0
   updateState.downloadedBytes = 0
   updateState.totalBytes = 0
+  updateState.speedBytesPerSec = 0
   updateState.errorMessage = ''
   return true
 }
@@ -709,14 +719,21 @@ function startUniFallbackDownload() {
   updateState.progress = 0
   updateState.downloadedBytes = 0
   updateState.totalBytes = 0
+  updateState.speedBytesPerSec = 0
   updateState.errorMessage = ''
   downloadAbortedByUser = false
+  console.log('[app-update] download started', { mode: 'uni-fallback', url: updateState.downloadUrl })
+
+  let lastUiUpdateAt = 0
+  let lastUiBytes = 0
+  let lastUiProgress = -1
 
   try {
     const task = uni.downloadFile({
       url: updateState.downloadUrl,
       success: (res) => {
         activeDownloadTask = null
+        updateState.speedBytesPerSec = 0
         if (downloadAbortedByUser) {
           downloadAbortedByUser = false
           return
@@ -735,6 +752,7 @@ function startUniFallbackDownload() {
       },
       fail: (err) => {
         activeDownloadTask = null
+        updateState.speedBytesPerSec = 0
         if (downloadAbortedByUser) {
           downloadAbortedByUser = false
           return
@@ -749,13 +767,36 @@ function startUniFallbackDownload() {
     if (task && typeof task.onProgressUpdate === 'function') {
       task.onProgressUpdate((result = {}) => {
         if (downloadAbortedByUser || updateState.status !== 'downloading') return
+        const now = Date.now()
         const rawProgress = Number(result.progress)
-        if (Number.isFinite(rawProgress)) {
-          updateState.progress = Math.max(0, Math.min(100, Math.round(rawProgress)))
+        const nextProgress = Number.isFinite(rawProgress)
+          ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+          : updateState.progress
+        const nextBytes = Number(result.totalBytesWritten)
+        const hasBytes = Number.isFinite(nextBytes) && nextBytes >= 0
+
+        const elapsed = lastUiUpdateAt > 0 ? (now - lastUiUpdateAt) : UNI_PROGRESS_THROTTLE_MS
+        const progressJump = Math.abs(nextProgress - lastUiProgress)
+        if (
+          lastUiUpdateAt > 0 &&
+          elapsed < UNI_PROGRESS_THROTTLE_MS &&
+          nextProgress < 100 &&
+          progressJump < 2
+        ) {
+          return
         }
-        if (Number.isFinite(Number(result.totalBytesWritten))) {
-          updateState.downloadedBytes = Number(result.totalBytesWritten)
+
+        if (hasBytes && lastUiUpdateAt > 0 && elapsed > 0) {
+          const deltaBytes = Math.max(0, nextBytes - lastUiBytes)
+          updateState.speedBytesPerSec = Math.round((deltaBytes * 1000) / elapsed)
         }
+        lastUiUpdateAt = now
+        if (hasBytes) {
+          lastUiBytes = nextBytes
+          updateState.downloadedBytes = nextBytes
+        }
+        lastUiProgress = nextProgress
+        updateState.progress = nextProgress
         if (Number.isFinite(Number(result.totalBytesExpectedToWrite))) {
           updateState.totalBytes = Number(result.totalBytesExpectedToWrite)
         }
@@ -763,6 +804,7 @@ function startUniFallbackDownload() {
     }
   } catch (error) {
     activeDownloadTask = null
+    updateState.speedBytesPerSec = 0
     console.warn('[app-update] 发起下载异常:', error)
     updateState.status = 'failed'
     updateState.errorMessage = '下载失败，请检查网络后重试或复制链接到浏览器下载'
@@ -771,7 +813,7 @@ function startUniFallbackDownload() {
 }
 
 /**
- * 开始下载 APK（iOS 端走外部链接跳转；Android 端优先走系统 DownloadManager 后台下载，
+ * 开始下载 APK（iOS 端走外部链接跳转；Android 端优先走原生多线程后台下载，
  * 无插件基座自动降级为 uni.downloadFile；已有缓存安装包时直接拉起安装）。
  * 注意：uni.downloadFile 返回 DownloadTask，严禁在其后链 .then()（lint E18）。
  */
@@ -811,13 +853,15 @@ export function startUpdateDownload() {
         updateState.progress = 0
         updateState.downloadedBytes = 0
         updateState.totalBytes = 0
+        updateState.speedBytesPerSec = 0
         updateState.errorMessage = ''
+        console.log('[app-update] download started', { mode: 'native-multithread', url: updateState.downloadUrl })
         startNativeProgressPolling()
         return
       }
-      console.warn('[app-update] 系统后台下载启动失败，降级内置下载:', res && res.message)
+      console.warn('[app-update] 原生多线程后台下载启动失败，降级内置下载:', res && res.message)
     } catch (error) {
-      console.warn('[app-update] 调用系统后台下载异常，降级内置下载:', error)
+      console.warn('[app-update] 调用原生后台下载异常，降级内置下载:', error)
     }
   }
 

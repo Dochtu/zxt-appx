@@ -19,9 +19,9 @@ For full backend endpoint schemas, field normalization, and version-comparison r
 | `manifest.json` | Package `versionName` / `versionCode` and Android `REQUEST_INSTALL_PACKAGES` permission |
 | `api/appUpdate.js` | Unauthenticated `fetchLatestAppVersion()` (`isToken: false`, `clientid` header) |
 | `utils/app-update-core.js` | Pure version normalization, strict `!==` comparison, URL validation, notes parsing |
-| `utils/app-update.js` | Runtime platform check, state machine (`updateState`), `dialogPage` / `showModal` fallback, Android `DownloadManager` / `uni.downloadFile` background download & `uni.installApk`, `openIosUpdateLink()` |
-| `pages/common/update-dialog/index.uvue` | Transparent `dialogPage` (`disableScroll: true`), `onBackPress` guard, progress bar,「后台下载 / 后台继续」, retry & copy-link fallback |
-| `uni_modules/zxt-app-downloader` | Android UTS plugin wrapping system `DownloadManager` for true background APK download & notification progress |
+| `utils/app-update.js` | Runtime platform check, state machine (`updateState`), `dialogPage` / `showModal` fallback, Android 4-thread native downloader / throttled `uni.downloadFile` & `uni.installApk`, `openIosUpdateLink()` |
+| `pages/common/update-dialog/index.uvue` | Transparent `dialogPage` (`disableScroll: true`), `onBackPress` guard, progress bar + live speed (`MB/s`),「后台下载 / 后台继续」, retry & copy-link fallback |
+| `uni_modules/zxt-app-downloader` | Android UTS plugin using 4-thread HTTP Range buffered downloads + `WAKE_LOCK` + native notification bar progress (with single-stream fallback) |
 | `uni_modules/zxt-external-url` | iOS UTS plugin (`openExternalUrl`) wrapping `UIApplication.shared.open` |
 | `nativeResources/ios/Info.plist` | `LSApplicationQueriesSchemes` (`itms-services`, `itms-apps`) |
 | `App.uvue` | `onAppShow` (`syncAppUpdateOnResume`) and `onAppHide` (`pauseUpdatePolling`) lifecycle sync |
@@ -38,7 +38,7 @@ Follow this exact order so users never see an update prompt pointing to a missin
    - Increment `manifest.json` `versionCode` strictly higher than the previous release (e.g., `"213"` → `"214"`); Android blocks installs with a lower `versionCode`.
    - Sync `config.js` `appInfo.version` to match `versionName`.
 2. **Build packages**:
-   - **Android**: Build `.apk` with the same `packagename` (`com.campussafety`) and signing keystore as production, otherwise Android rejects overwrite install with a signature conflict. Ensure custom base/package includes `uni_modules/zxt-app-downloader` for system `DownloadManager` background downloads (older bases fall back to `uni.downloadFile`).
+   - **Android**: Build `.apk` with the same `packagename` (`com.campussafety`) and signing keystore as production, otherwise Android rejects overwrite install with a signature conflict. Ensure custom base/package includes `uni_modules/zxt-app-downloader` for 4-thread HTTP Range native downloads (older bases fall back to 200ms-throttled `uni.downloadFile`).
    - **iOS (Internal Distribution)**: Build `.ipa` with the same Bundle ID and a valid Enterprise (In-House) or Ad-Hoc (containing target device UDIDs) certificate. Ensure the installed client build includes `uni_modules/zxt-external-url` and `nativeResources/ios/Info.plist` (`LSApplicationQueriesSchemes`) so `UIApplication.shared.open` works.
 3. **Upload & verify direct HTTPS access**:
    - **Android**: Upload `.apk` to object storage / server and confirm the HTTPS URL downloads directly without login or 403/404.

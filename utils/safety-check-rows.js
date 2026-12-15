@@ -72,7 +72,10 @@ export function buildCheckRow(task) {
     ? splitDateTime(pickValue(task.verifyTime, task.handleTime, task.finishTime, task.updateTime))
     : { date: '', time: '' }
 
-  return {
+  const issueCategory = String(pickValue(task.issueCategoryDesc, task.issueCategory, '') || '').trim()
+  const isNoHazard = issueCategory === '无隐患'
+
+  const row = {
     // recordId 是**来源任务主键**：既用于合并去重，也是「查看任务」的跳转凭据。
     // 手工补录的行没有它，因此可以据此区分"系统记的"与"人补的"。
     recordId: String(issueId),
@@ -82,7 +85,7 @@ export function buildCheckRow(task) {
     // 检查内容 / 问题描述取用户发布时填的 issueDesc（normalizeTask 已把它
     // 落到 description / issueDesc 两个键上，两个都兜住，避免归一化口径变化时丢内容）。
     problem: String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || ''),
-    level: toLevelKey(task),
+    level: isNoHazard ? '' : toLevelKey(task),
     // ★ 未处理的检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
     //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理留空。
     handle: status === CHECK_RECORD_STATUS.UNPROCESSED
@@ -96,6 +99,8 @@ export function buildCheckRow(task) {
     handleTime: handledAt.date ? `${handledAt.date} ${handledAt.time}`.trim() : '',
     status
   }
+  if (isNoHazard) row.noHazard = true
+  return row
 }
 
 async function fetchAllTasksByStatus(status, params, pageSize) {
@@ -112,10 +117,12 @@ async function fetchAllTasksByStatus(status, params, pageSize) {
     })
     const batch = Array.isArray(res && res.list) ? res.list : []
     let added = 0
+    let hasAnyId = false
     batch.forEach(task => {
       const id = pickValue(task && task.issueId, task && task.taskId)
       const key = id === undefined || id === null ? '' : String(id).trim()
       if (key) {
+        hasAnyId = true
         if (seen.has(key)) return
         seen.add(key)
       }
@@ -123,8 +130,17 @@ async function fetchAllTasksByStatus(status, params, pageSize) {
       added += 1
     })
     const total = res && res.total != null ? Number(res.total) : null
-    if (!batch.length || batch.length < pageSize || !added) break
-    if (total !== null && Number.isFinite(total) && collected.length >= total) break
+    const hasValidTotal = total !== null && Number.isFinite(total)
+    // ① 空页或全部重复（后端忽略 pageNum / 分页重叠）必须立刻停止，防死循环
+    if (!batch.length || !added) break
+    // ② total 已知时以 total 为唯一依据：不能用 batch.length < pageSize 提前截断，
+    //    后端对 pageSize 有上限（如默认 10 条/页，4 状态合计 40 条）时会漏掉后续分页
+    if (hasValidTotal) {
+      if (collected.length >= total) break
+      continue
+    }
+    // ③ total 未知时：若有主键则继续翻页直到空页/重复页收敛；无主键时退回短页判定
+    if (!hasAnyId && batch.length < pageSize) break
   }
   return collected
 }
@@ -182,23 +198,52 @@ export function sortRows(rows) {
   })
 }
 
+function buildExcludedIdSet(excludedIds) {
+  if (!excludedIds) return null
+  const list = excludedIds instanceof Set
+    ? Array.from(excludedIds)
+    : (Array.isArray(excludedIds) ? excludedIds : [])
+  if (!list.length) return null
+  const set = new Set()
+  list.forEach(id => {
+    const key = id === undefined || id === null ? '' : String(id).trim()
+    if (key) set.add(key)
+  })
+  return set.size ? set : null
+}
+
+/** 过滤用户已在当前日检表中主动移除的自动行，避免刷新/同步时重新冒出 */
+export function filterExcludedCheckRows(rows, excludedIds) {
+  const list = Array.isArray(rows) ? rows : []
+  const excluded = buildExcludedIdSet(excludedIds)
+  if (!excluded) return list
+  return list.filter(row => {
+    const key = String(row && row.recordId ? row.recordId : '').trim()
+    return !key || !excluded.has(key)
+  })
+}
+
 /**
  * 把自动行合并进现有行集合（**幂等**）。
  * @param {Array} existing 当前 model.items
  * @param {Array} incoming 本次取到的自动行
- * @param {Object} [options] { preserveMissing } true = 本次取数**部分失败**，
+ * @param {Object} [options] { preserveMissing, excludedIds }
  * @returns {{ rows: Array, added: number, changed: boolean }}
  */
 export function mergeCheckRows(existing, incoming, options = {}) {
   const current = Array.isArray(existing) ? existing : []
-  const fetched = sortRows(Array.isArray(incoming) ? incoming : [])
+  const excluded = options && options.excludedIds
+  const fetched = sortRows(filterExcludedCheckRows(incoming, excluded))
   const manual = current.filter(row => !isAutoRow(row))
 
   const before = current.filter(isAutoRow)
   let auto = fetched
   if (options.preserveMissing) {
     const seen = new Set(fetched.map(row => String(row.recordId || '')))
-    const missing = before.filter(row => !seen.has(String(row.recordId || '')))
+    const missing = filterExcludedCheckRows(
+      before.filter(row => !seen.has(String(row.recordId || ''))),
+      excluded
+    )
     if (missing.length) auto = sortRows(fetched.concat(missing))
   }
 
@@ -211,14 +256,16 @@ export function mergeCheckRows(existing, incoming, options = {}) {
  * ── 为什么是"更新已有行"而不只是"追加"（同日二次调整）──
  * @param {Array} existing 当前 model.items
  * @param {Array} incoming 本次取到的候选行（**当天全部任务**：未处理 / 待审核 / 已完成 / 已超时）
+ * @param {Object} [options] { excludedIds }
  * @returns {{ rows: Array, added: number, updated: number, addedRows: Array, updatedRows: Array }}
  */
-export function upsertCheckRows(existing, incoming) {
+export function upsertCheckRows(existing, incoming, options = {}) {
   const current = Array.isArray(existing) ? existing : []
   const manual = current.filter(row => !isAutoRow(row))
+  const filteredIncoming = filterExcludedCheckRows(incoming, options && options.excludedIds)
 
   const pool = new Map()
-  ;(Array.isArray(incoming) ? incoming : []).forEach(row => {
+  filteredIncoming.forEach(row => {
     const key = String(row && row.recordId ? row.recordId : '').trim()
     if (key) pool.set(key, row)
   })
@@ -270,6 +317,7 @@ const ROW_COMPARE_KEYS = [
   'checkTime',
   'problem',
   'level',
+  'noHazard',
   'handle',
   'handler',
   'handleTime',

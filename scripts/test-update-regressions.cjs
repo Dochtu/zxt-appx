@@ -98,9 +98,11 @@ function createUpdateRuntime(options = {}) {
 
   const intervals = new Map()
   let nextIntervalId = 0
+  let now = 1_000_000
 
   const context = vm.createContext({
     console: { log() {}, warn() {}, error() {} },
+    Date: { now: () => now },
     setTimeout: (fn) => { fn(); return 1 },
     clearTimeout() {},
     setInterval: (fn) => {
@@ -187,6 +189,7 @@ function createUpdateRuntime(options = {}) {
             progress: 0,
             downloadedBytes: 0,
             totalBytes: 10000,
+            speedBytesPerSec: 0,
             filePath,
             message: ''
           })
@@ -266,6 +269,9 @@ function createUpdateRuntime(options = {}) {
     intervals,
     tickIntervals() {
       for (const fn of [...intervals.values()]) fn()
+    },
+    advanceTime(ms) {
+      now += ms
     },
     splashSession,
     flushReadyWaiters() {
@@ -768,12 +774,14 @@ test('Android DownloadManager supports background download, pause/resume polling
   assert.equal(mod.updateState.status, 'downloading')
   assert.equal(runtime.intervals.size, 1)
 
-  // Poll progress while dialog open
+  // Poll progress & live speed while dialog open
   const taskId = mod.updateState.backgroundTaskId
   runtime.nativeDownloader.tasks.get(taskId).progress = 55
   runtime.nativeDownloader.tasks.get(taskId).downloadedBytes = 5500
+  runtime.nativeDownloader.tasks.get(taskId).speedBytesPerSec = 12 * 1024 * 1024
   runtime.tickIntervals()
   assert.equal(mod.updateState.progress, 55)
+  assert.equal(mod.updateState.speedBytesPerSec, 12 * 1024 * 1024)
 
   // Minimize to background -> closes dialog WITHOUT cancelling DownloadManager
   assert.equal(mod.enterBackgroundDownload(), true)
@@ -939,4 +947,54 @@ test('fallback uni.downloadFile supports backgrounding, manual reopen, and iOS b
   iosMod.updateState.visible = false
   iosMod.syncAppUpdateOnResume()
   assert.equal(iosMod.updateState.visible, true)
+})
+
+test('uni.downloadFile fallback throttles high-frequency progress updates and computes download speed', async () => {
+  const runtime = createUpdateRuntime({
+    hasDownloaderPlugin: false,
+    onRequest(req) {
+      req.success({
+        statusCode: 200,
+        data: {
+          code: 200,
+          data: {
+            versionName: '2.0.10',
+            downloadUrl: 'https://app.zxtong.site/zxt-2.0.10.apk',
+            releaseNotes: '测试进度节流与速率计算'
+          }
+        }
+      })
+    }
+  })
+  const mod = await runtime.moduleOf('@/utils/app-update')
+
+  await mod.checkAppUpdate({ manual: true })
+  mod.startUpdateDownload()
+  const dl = runtime.downloads[0]
+
+  // First tick updates immediately
+  dl.emitProgress({ progress: 10, totalBytesWritten: 4_000_000, totalBytesExpectedToWrite: 40_000_000 })
+  assert.equal(mod.updateState.progress, 10)
+  assert.equal(mod.updateState.downloadedBytes, 4_000_000)
+
+  // Rapid tick within 50ms & <2% progress jump is throttled
+  runtime.advanceTime(50)
+  dl.emitProgress({ progress: 11, totalBytesWritten: 4_400_000, totalBytesExpectedToWrite: 40_000_000 })
+  assert.equal(mod.updateState.progress, 10)
+  assert.equal(mod.updateState.downloadedBytes, 4_000_000)
+
+  // After 250ms, progress & speed update cleanly
+  runtime.advanceTime(250)
+  dl.emitProgress({ progress: 25, totalBytesWritten: 10_000_000, totalBytesExpectedToWrite: 40_000_000 })
+  assert.equal(mod.updateState.progress, 25)
+  assert.equal(mod.updateState.downloadedBytes, 10_000_000)
+  assert.equal(mod.updateState.speedBytesPerSec, 20_000_000)
+
+  // 100% completion is never dropped even within throttle window
+  runtime.advanceTime(10)
+  dl.emitProgress({ progress: 100, totalBytesWritten: 40_000_000, totalBytesExpectedToWrite: 40_000_000 })
+  assert.equal(mod.updateState.progress, 100)
+
+  dl.options.success({ statusCode: 200, tempFilePath: '/cache/zxt-2.0.10.apk' })
+  assert.equal(mod.updateState.speedBytesPerSec, 0)
 })

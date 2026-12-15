@@ -510,10 +510,26 @@ export function getSafetyForm(key) {
   return SAFETY_FORMS[String(key)] || null
 }
 
+/** 新标准/校级别名 → 规范角色 key（不反向依赖 safety-role，避免循环引用） */
+const FORM_ROLE_ALIAS = {
+  primary_responsible: 'first_responsible',
+  grid_member: 'network_inspector',
+  school_primary_responsible: 'first_responsible',
+  school_safety_director: 'safety_director',
+  school_safety_officer: 'safety_officer',
+  school_grid_member: 'network_inspector'
+}
+
+function normalizeFormRoleKey(roleKey) {
+  if (roleKey === undefined || roleKey === null) return ''
+  const raw = String(roleKey).trim().toLowerCase().replace(/^role_/, '')
+  return FORM_ROLE_ALIAS[raw] || raw
+}
+
 /** 按角色 key 取该角色应填写的表；一个角色只对应一张表 */
 export function getFormByRoleKey(roleKey) {
-  if (!roleKey) return null
-  const key = String(roleKey)
+  const key = normalizeFormRoleKey(roleKey)
+  if (!key) return null
   return SAFETY_FORM_LIST.find(form => form.roleKeys.includes(key)) || null
 }
 
@@ -552,19 +568,17 @@ export function getFormOwnerRoleKeys() {
  * @returns {boolean}
  */
 export function isFormOwnerRole(roleKey) {
-  if (!roleKey) return false
-  // 与 utils/safety-role.js#normalizeRole 同口径（去空格 / 去 ROLE_ 前缀 / 转小写）：
-  // 调用方若直接传后端原始角色值（如 ROLE_SAFETY_DIRECTOR），这里也要判得中
-  const key = String(roleKey).trim().toLowerCase().replace(/^role_/, '')
+  const key = normalizeFormRoleKey(roleKey)
+  if (!key) return false
   return getFormOwnerRoleKeys().indexOf(key) !== -1
 }
 
 /** 网格员暂不开放日检表「零报告」勾选，统一收口角色别名与前缀归一化 */
-const ZERO_REPORT_HIDDEN_ROLES = ['network_inspector', 'grid_member', 'school_grid_member']
+const ZERO_REPORT_HIDDEN_ROLES = ['network_inspector']
 
 export function isZeroReportHiddenForRole(roleKey) {
-  if (!roleKey) return false
-  const key = String(roleKey).trim().toLowerCase().replace(/^role_/, '')
+  const key = normalizeFormRoleKey(roleKey)
+  if (!key) return false
   return ZERO_REPORT_HIDDEN_ROLES.indexOf(key) !== -1
 }
 
@@ -639,8 +653,8 @@ export function createSafetyFormModel(formKey) {
  * 增删行
  * ===================================================================== */
 
-/** 表格块最多允许的行数：模板行数的 4 倍，避免误触把表撑成无限长 */
-export const MAX_TABLE_ROWS = 40
+/** 表格块行数上限（取消原 40 行人为限制，不阻断长台账） */
+export const MAX_TABLE_ROWS = Infinity
 
 /**
  * 在表格块末尾追加一行。
@@ -650,7 +664,7 @@ export function addTableRow(model, blockKey, tableBlock) {
   if (!model || !tableBlock) return { added: false, reason: 'invalid-args' }
   const rows = model[blockKey]
   if (!Array.isArray(rows)) return { added: false, reason: 'not-a-table' }
-  if (rows.length >= MAX_TABLE_ROWS) return { added: false, reason: 'max-rows' }
+  if (Number.isFinite(MAX_TABLE_ROWS) && rows.length >= MAX_TABLE_ROWS) return { added: false, reason: 'max-rows' }
   rows.push(createTableRow(tableBlock))
   return { added: true }
 }
@@ -726,9 +740,6 @@ export function validateSafetyForm(formKey, model, options = {}) {
       if (!model.zeroReport && rows.length === 0) {
         errors.push({ key: 'items', message: '请至少完成一次安全检查，或勾选零报告' })
       }
-      if (model.zeroReport && rows.some(row => text(row.level))) {
-        errors.push({ key: 'zeroReport', message: '已勾选零报告，检查记录不应再填写隐患等级' })
-      }
     }
     // ★ 2026-10-25 移除「待审核记录不允许交表」的阻断。
     //   交表不是审核动作，不该被下级的办理/审核进度卡住 —— 记录行的状态
@@ -802,7 +813,7 @@ export function validateSafetyForm(formKey, model, options = {}) {
 export function isSafetyFormBlank(model) {
   if (!model) return true
   return Object.keys(model).every(key => {
-    if (key === 'formKey' || key === 'updatedAt') return true
+    if (key === 'formKey' || key === 'updatedAt' || key === 'removedRecordIds') return true
     const value = model[key]
     if (Array.isArray(value)) return value.every(isTableRowEmpty)
     if (typeof value === 'boolean') return value === false

@@ -14,7 +14,7 @@
     保留的三处关键设计（原注释标注过）：
     - `rowKeyOf` 用 recordId 而非行号：自动行按时间倒序重排时，用行号做 key 会让整表重绘
     - `displayColumns` 只在**展示层**把日检表「状态」、周巡表「销号情况」提到序号后；导出仍走 block.columns
-    - 自动行不给删除，只给「查看」：它是任务链路的事实，删了下次进页还会回来
+    - 自动行支持「查看」和「删除」，从本表移除后记录到 removedRecordIds，刷新或同步不会重新带回
   -->
   <view class="sf" :class="(formKey === 'weekly' || formKey === 'daily') ? 'sf--uniform' : ''">
     <view class="sf__head" :class="isDailyForm ? 'sf__head--daily' : ''">
@@ -214,9 +214,12 @@
               </view>
 
               <view v-if="canEditRows" class="sf-table__cell sf-table__cell--op">
-                <!-- 自动行不给删：它是任务链路的事实，删了下次进页还会回来 -->
                 <text v-if="isAutoRow(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
-                <text v-else class="sf-rowbtn sf-rowbtn--danger" @click="onRemoveRow(block, rowIndex)">删除</text>
+                <text
+                  class="sf-rowbtn sf-rowbtn--danger"
+                  :class="isAutoRow(row) ? 'sf-rowbtn--gap' : ''"
+                  @click="onRemoveRow(block, rowIndex)"
+                >删除</text>
               </view>
             </view>
           </view>
@@ -233,9 +236,9 @@
           <text class="sf-table-empty__text">{{ emptyRowText(block) }}</text>
         </view>
 
-        <view v-if="canEditRows" class="sf-addrow" :class="isRecordBlock(block) ? 'sf-addrow--record' : ''">
+        <view v-if="canEditRows && !isRecordBlock(block)" class="sf-addrow">
           <view class="sf-addrow__btn" @click="onAddRow(block)">
-            <text class="sf-addrow__text">{{ isRecordBlock(block) ? '＋ 手动补录' : '＋ 新增一行' }}</text>
+            <text class="sf-addrow__text">＋ 新增一行</text>
           </view>
         </view>
       </view>
@@ -375,6 +378,7 @@
     computeFieldMap,
     selectOptionLabel,
     isRecordBlock,
+    isMergedRow,
     normalizeCheckRecordStatus,
     visibleTableColumns,
     CHECK_RECORD_STATUS
@@ -382,12 +386,11 @@
   import {
     CHECK_ROWS_REFRESH_EVENT,
     fetchCheckRows,
+    filterExcludedCheckRows,
     mergeCheckRows,
     upsertCheckRows,
     isAutoRow,
-    checkStatusTone,
-    todayDate,
-    nowTime
+    checkStatusTone
   } from '@/utils/safety-check-rows'
   import { dayKey, dayRange } from '@/utils/safety-form-period'
 
@@ -395,7 +398,7 @@
   const SAFETY_CHECK_URL = '/pages/work/publishtask/publishtask'
 
   const IDX_COL_WIDTH = 70
-  const OP_COL_WIDTH = 110
+  const OP_COL_WIDTH = 156
   /** 列未声明 width 时的兜底宽度：表头与数据行共用，杜绝塌列 */
   const DEFAULT_COL_WIDTH = 180
 
@@ -465,13 +468,16 @@
     const rows = (rb && props.model[rb.key]) || []
     if (!rows.length) return '共 0 条'
     const auto = rows.filter(isAutoRow).length
+    const merged = rows.filter(row => !isAutoRow(row) && isMergedRow(row)).length
+    const manual = rows.length - auto - merged
     const unprocessed = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.UNPROCESSED).length
     const review = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.REVIEWING).length
     const parts = [(props.readonly ? '共 ' : '今日 ') + rows.length + ' 条']
     if (unprocessed) parts.push('未处理 ' + unprocessed)
     if (review) parts.push('待审核 ' + review)
     if (!unprocessed && !review && auto) parts.push('已同步')
-    if (auto < rows.length) parts.push('补录 ' + (rows.length - auto))
+    if (merged) parts.push('汇总 ' + merged)
+    if (manual > 0) parts.push('补录 ' + manual)
     return parts.join(' · ')
   })
 
@@ -561,7 +567,10 @@
       if (!checkLive.value || targetModel !== props.model) return
       checkError.value = result.error === true
       const current = props.model[block.key]
-      const merged = mergeCheckRows(current, result.rows, { preserveMissing: props.preserveRecords || checkError.value })
+      const merged = mergeCheckRows(current, result.rows, {
+        preserveMissing: props.preserveRecords || checkError.value,
+        excludedIds: props.model && props.model.removedRecordIds
+      })
       if (!Array.isArray(current) || merged.changed) {
         props.model[block.key] = merged.rows
         emitChange()
@@ -586,8 +595,10 @@
 
     return fetchCheckRows({ range: dayRange(dayKey()) }).then(result => {
       const incoming = Array.isArray(result.rows) ? result.rows : []
+      const excludedIds = props.model && props.model.removedRecordIds
+      const activeIncoming = filterExcludedCheckRows(incoming, excludedIds)
       const current = Array.isArray(props.model[block.key]) ? props.model[block.key] : []
-      const merged = upsertCheckRows(current, incoming)
+      const merged = upsertCheckRows(current, incoming, { excludedIds })
 
       if (merged.added > 0 || merged.updated > 0) {
         props.model[block.key] = merged.rows
@@ -607,7 +618,7 @@
       }
 
       uni.showToast({
-        title: incoming.length ? '今日 ' + incoming.length + ' 条任务均已入表' : '今日暂无可填充的任务',
+        title: activeIncoming.length ? '今日 ' + activeIncoming.length + ' 条任务均已入表' : '今日暂无可填充的任务',
         icon: 'none'
       })
     }).catch(error => {
@@ -834,32 +845,38 @@
   }
 
   function onAddRow(block) {
-    if (!canEditRows.value) return
+    if (!canEditRows.value || isRecordBlock(block)) return
     const result = addTableRow(props.model, block.key, block)
     if (!result.added) {
       uni.showToast({ title: result.reason === 'max-rows' ? '已达最大行数' : '无法添加行', icon: 'none' })
       return
     }
-    // 记录驱动块的「新增一行」是补录：预填今天日期、当前时间与「已完成」
-    if (isRecordBlock(block)) {
-      const rows = props.model[block.key] || []
-      const row = rows[rows.length - 1]
-      if (row) {
-        if (!row.checkDate) row.checkDate = todayDate()
-        if (!row.checkTime) row.checkTime = nowTime()
-        if (!row.status) row.status = CHECK_RECORD_STATUS.COMPLETED
-      }
-    }
     emitChange()
+  }
+
+  function recordRemovedAutoRow(row) {
+    if (!props.model || !isAutoRow(row)) return
+    const id = String(row.recordId || '').trim()
+    if (!id) return
+    const current = Array.isArray(props.model.removedRecordIds) ? props.model.removedRecordIds.slice() : []
+    if (current.indexOf(id) === -1) {
+      current.push(id)
+      props.model.removedRecordIds = current
+    }
   }
 
   function onRemoveRow(block, rowIndex) {
     if (!canEditRows.value) return
+    const rows = rowsOf(block)
+    const targetRow = rows[rowIndex]
     // 第 4 参是表块本身：记录驱动块的行数下限是 0
     const result = removeTableRow(props.model, block.key, rowIndex, block)
     if (!result.removed) {
       uni.showToast({ title: result.reason === 'last-row' ? '至少保留一行' : '无法删除该行', icon: 'none' })
       return
+    }
+    if (isRecordBlock(block) && isAutoRow(targetRow)) {
+      recordRemovedAutoRow(targetRow)
     }
     emitChange()
   }
@@ -1255,7 +1272,7 @@
   }
 
   .sf-table__cell--op {
-    width: 110rpx;
+    width: 156rpx;
     justify-content: center;
   }
 
@@ -1313,10 +1330,15 @@
   .sf-rowbtn {
     font-size: 22rpx;
     color: #1d6df2;
+    padding: 8rpx 6rpx;
   }
 
   .sf-rowbtn--danger {
     color: #d93b33;
+  }
+
+  .sf-rowbtn--gap {
+    margin-left: 12rpx;
   }
 
   .sf-addrow {
@@ -1522,13 +1544,6 @@
 
   .sf-spacer {
     width: 100%;
-  }
-
-  .sf-addrow--record {
-    margin-top: 0;
-    border-width: 0;
-    border-top: 1rpx solid #eef0f5;
-    border-radius: 0;
   }
 
   .sf-signs--daily {
