@@ -1,4 +1,5 @@
 /** 待巡检任务「新增」表单的契约与校验工具 */
+import { extractCheckpointOwners } from '@/utils/task-assignees'
 
 /** 巡检周期定义（唯一数据源）。 */
 export const CYCLE_OPTIONS = [
@@ -176,7 +177,18 @@ export function buildAssigneeCandidates(checkpoint, currentUser) {
   push(self.userId, self.userName, '我', 'self')
 
   if (checkpoint && typeof checkpoint === 'object') {
-    push(checkpoint.responsibleUserId, checkpoint.responsibleUserName, '第一责任人', 'responsible')
+    const owners = Array.isArray(checkpoint.responsibleUsers) && checkpoint.responsibleUsers.length
+      ? checkpoint.responsibleUsers
+      : extractCheckpointOwners(checkpoint)
+    if (owners.length) {
+      owners.forEach(owner => {
+        if (owner && owner.userId) {
+          push(owner.userId, owner.userName, '第一责任人', 'responsible')
+        }
+      })
+    } else {
+      push(checkpoint.responsibleUserId, checkpoint.responsibleUserName, '第一责任人', 'responsible')
+    }
     push(checkpoint.responsibleLevel2UserId, checkpoint.responsibleLevel2UserName, '二级责任人', 'responsible2')
   }
 

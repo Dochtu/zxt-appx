@@ -4,12 +4,21 @@ import { FORM_KEY, FORM_STATUS, isValidFormKey } from '@/utils/inspection-consta
 import {
   CHECK_RECORD_STATUS,
   ISSUE_STATUS,
+  ZERO_REPORT_UNFILLED_TEXT,
+  createSafetyFormModel,
+  createZeroReportPlaceholderRow,
   getSafetyForm,
+  isEffectiveHazardRow,
+  isNoHazardCheckRow,
   isTableRowEmpty,
+  isUnscannedZeroRow,
+  isZeroReportPlaceholderRow,
   normalizeCheckRecordStatus,
-  normalizeHazardLevel
+  normalizeHazardLevel,
+  sortDailyCheckRows
 } from '@/utils/safety-forms'
 import { parseSafetyForm } from '@/utils/inspection-serialize'
+import { applyScopeSnapshotToDailyModel } from '@/utils/safety-grid-scope'
 import { dayKey, weekKey } from '@/utils/safety-form-period'
 import { latestDailyRecords, dailyTaskId, dailySubmissionTime } from '@/utils/safety-daily-records'
 
@@ -194,11 +203,15 @@ export async function loadDailyModels(rows, options = {}) {
 
     try {
       const detail = await getInspectionFormDetail(formId, { silent: true })
-      const model = parseSafetyForm(FORM_KEY.DAILY, detail && detail.contentJson)
+      let model = parseSafetyForm(FORM_KEY.DAILY, detail && detail.contentJson)
+      if (!model && detail && Array.isArray(detail.scopePoints) && detail.scopePoints.length > 0) {
+        model = createSafetyFormModel(FORM_KEY.DAILY)
+      }
       if (!model) {
         warnings.push(`${who}${day ? `（${day}）` : ''}的日检表内容无法解析，已跳过。`)
         continue
       }
+      applyScopeSnapshotToDailyModel(model, detail)
       items.push({ row, detail: detail || {}, model })
     } catch (error) {
       console.warn('[safety-daily-summary] 读取日检表失败:', formId, error)
@@ -269,7 +282,23 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
   let duplicates = 0
   const sources = []
 
-  latestDailyRecords(loaded.items).forEach(entry => {
+  // 兼容旧版网格员零报告（zeroReport === true 且 items 为空）：汇总前先补入 1 条「未填写」占位行
+  const normalizedEntries = loaded.items.map(entry => {
+    const rawItems = Array.isArray(entry.model && entry.model.items) ? entry.model.items : []
+    const hasAnyRow = rawItems.some(row => row && typeof row === 'object' && !isTableRowEmpty(row))
+    if (!hasAnyRow && entry.model && entry.model.zeroReport === true) {
+      return {
+        ...entry,
+        model: {
+          ...entry.model,
+          items: [createZeroReportPlaceholderRow({ sourceRowId: `${readFormId(entry.row)}:zero` })]
+        }
+      }
+    }
+    return entry
+  })
+
+  latestDailyRecords(normalizedEntries).forEach(entry => {
     const who = submitterNameOf(entry.row)
     if (sources.indexOf(who) === -1) sources.push(who)
     const list = Array.isArray(entry.model && entry.model.items) ? entry.model.items : []
@@ -279,7 +308,9 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
       copyKeys.forEach(key => {
         row[key] = text(item[key])
       })
-      if (item.noHazard === true) row.noHazard = true
+      if (item.noHazard === true || isNoHazardCheckRow(item)) row.noHazard = true
+      if (isUnscannedZeroRow(item)) row.unscannedZero = true
+      if (isZeroReportPlaceholderRow(item)) row.zeroReportPlaceholder = true
       const taskId = dailyTaskId(item)
       if (taskId) row.sourceRecordId = taskId
       else row.sourceRowId = text(item.sourceRowId) || `${readFormId(entry.row)}:${index}`
@@ -290,14 +321,18 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
       merged.push(row)
     })
   })
-  duplicates = loaded.items.reduce((count, entry) => count + (entry.model.items || []).filter(row => !isTableRowEmpty(row)).length, 0) - merged.length
+  const totalSourceRows = normalizedEntries.reduce(
+    (count, entry) => count + ((entry.model && entry.model.items) || []).filter(row => !isTableRowEmpty(row)).length,
+    0
+  )
+  duplicates = Math.max(0, totalSourceRows - merged.length)
 
   if (!loaded.items.length) {
     warnings.push('当天暂无可汇总的网格员日检表（草稿不计入）。')
   }
 
   return {
-    rows: merged,
+    rows: sortDailyCheckRows(merged),
     formCount: loaded.items.length,
     sourceCount: sources.length,
     duplicates,
@@ -306,9 +341,9 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
 }
 
 
-/** 单条检查记录是否算"一条隐患"（有隐患描述才算；只填了地点=日常巡检，不计入隐患数） */
+/** 单条检查记录是否计入周巡表隐患统计（严格排除扫码「无隐患」行与零报告「未填写」占位行） */
 function isHazardRow(item) {
-  return !!text(item && item.problem)
+  return isEffectiveHazardRow(item)
 }
 
 /** 已完成（安全员审核通过、已入表） */
@@ -457,8 +492,9 @@ export function buildWeeklyFields(items) {
 
     const rows = Array.isArray(entry && entry.model && entry.model.items) ? entry.model.items : []
     rows.forEach(item => {
+      if (isZeroReportPlaceholderRow(item)) return
       const point = text(item && item.point)
-      if (!point || places.indexOf(point) !== -1) return
+      if (!point || point === ZERO_REPORT_UNFILLED_TEXT || places.indexOf(point) !== -1) return
       if (places.length < 4) places.push(point)
     })
   })

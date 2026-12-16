@@ -7,7 +7,8 @@ import { resolveImageUrls } from '@/utils/image-url'
 import { hazardLevelDisplay } from '@/utils/safety-forms'
 // ★ 只为复用「待办人 ID 字段名」这一份定义（utils/task-detail.js 是纯模块，无反向依赖）。
 //   在这里另抄一份字段名，后端改字段时必然漏改一处 → 「去完成」静默消失或全都可点。
-import { ASSIGNEE_ID_FIELDS } from '@/utils/task-detail'
+import { ASSIGNEE_ID_FIELDS, getTaskAssigneeIds } from '@/utils/task-detail'
+import { formatAssigneeNames } from '@/utils/task-assignees'
 
 /** 列表分页大小（首页与任务中心共用；后端对 pageSize 有上限时以返回条数为准） */
 export const PAGE_SIZE = 10
@@ -147,11 +148,11 @@ export function getMyRelation(task = {}) {
   if (explicit === 'both' || explicit === 'creator' || explicit === 'assignee') return explicit
 
   const creatorId = String(pickValue(task.creatorUserId, task.discoverUserId, task.createUserId, task.publishUserId) || '').trim()
-  const assigneeId = String(pickValue(...ASSIGNEE_ID_FIELDS.map(field => task[field])) || '').trim()
-  if (!creatorId || !assigneeId) return ''
+  const assigneeIds = getTaskAssigneeIds(task)
+  if (!creatorId || assigneeIds.length !== 1) return ''
 
-  // 只比自洽性：两者都取到了才可能得出 both。这里不做"我是谁"的判定（本模块不碰 store）。
-  return creatorId === assigneeId ? 'both' : ''
+  // 只比自洽性：唯一待办人且等于发起人时才静态得出 both；多人共办交由带 currentUser 的判定函数处理。
+  return creatorId === assigneeIds[0] ? 'both' : ''
 }
 
 /**
@@ -260,6 +261,8 @@ export function normalizeTask(task = {}, index = 0) {
   const buildingName = pickValue(task.bcName, task.bCName, task.buildingName)
   const checkpointName = pickValue(task.checkpointName, task.pointName)
   const discoverUserName = getDiscoverUserName(task)
+  const assigneeUserIds = getTaskAssigneeIds(task)
+  const formattedAssignees = formatAssigneeNames(task)
 
   return {
     ...task,
@@ -274,8 +277,8 @@ export function normalizeTask(task = {}, index = 0) {
     role: '',
     discoverUserName,
     discoverUserAvatar: task.discoverUserAvatar || '',
-    responsibleUserName: pickValue(task.responsibleUserName, task.chargePersonName),
-    chargePersonName: task.chargePersonName || '',
+    responsibleUserName: pickValue(formattedAssignees, task.responsibleUserName, task.chargePersonName),
+    chargePersonName: pickValue(formattedAssignees, task.chargePersonName) || '',
     issueDesc: task.issueDesc || '',
     description: pickValue(task.description, task.issueDesc, task.issueTitle),
     content: pickValue(task.content, task.issueDesc, task.issueTitle),
@@ -295,7 +298,8 @@ export function normalizeTask(task = {}, index = 0) {
     // 归属信息原样透出（页面逐行判定「去完成 / 去审核」要用）
     // ★ creatorUserId 的源列是 discover_user_id（后端实体 discoverUserId），见 getMyRelation 注释
     creatorUserId: pickValue(task.creatorUserId, task.discoverUserId, task.createUserId),
-    assigneeUserId: pickValue(...ASSIGNEE_ID_FIELDS.map(field => task[field])),
+    assigneeUserId: assigneeUserIds[0] || pickValue(...ASSIGNEE_ID_FIELDS.map(field => task[field])),
+    assigneeUserIds,
     myRelation: getMyRelation(task),
     // ★ 后端权威的动作标记（契约 §C7 / §B2）：有就透出，页面/判定函数优先读它
     canOperate: toOptionalBool(task.canOperate),

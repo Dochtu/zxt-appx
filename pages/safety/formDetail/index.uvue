@@ -104,6 +104,7 @@
             :model="model"
             :readonly="true"
             :editable-rows="false"
+            :role-key="detail.submitRoleKey || ''"
           />
         </view>
 
@@ -172,8 +173,9 @@
 <script setup>
   import { ref, computed } from 'vue'
   import { isImageDataUrl } from '@/utils/signature'
-  import { getSafetyForm } from '@/utils/safety-forms'
+  import { getSafetyForm, createSafetyFormModel } from '@/utils/safety-forms'
   import { parseSafetyForm } from '@/utils/inspection-serialize'
+  import { applyScopeSnapshotToDailyModel } from '@/utils/safety-grid-scope'
   import {
     UNAVAILABLE,
     FORM_STATUS,
@@ -390,7 +392,7 @@
     if (title) uni.setNavigationBarTitle({ title })
   }
 
-  /** 解析 contentJson 并生成可渲染的模型 */
+  /** 解析 contentJson（及日检表冻结的 scopePoints 快照）并生成可渲染的模型 */
   function applyContent(d) {
     const formKey = d && d.formKey
     if (!getSafetyForm(formKey)) {
@@ -399,16 +401,25 @@
       return
     }
     const raw = d && d.contentJson
-    if (raw === undefined || raw === null || String(raw).trim() === '') {
+    const hasScopeSnapshot = formKey === 'daily' && d && Array.isArray(d.scopePoints) && d.scopePoints.length > 0
+    if ((raw === undefined || raw === null || String(raw).trim() === '') && !hasScopeSnapshot) {
       contentState.value = 'empty'
       model.value = null
       return
     }
-    const parsed = parseSafetyForm(formKey, raw)
+    let parsed = (raw !== undefined && raw !== null && String(raw).trim() !== '')
+      ? parseSafetyForm(formKey, raw)
+      : null
+    if (!parsed && hasScopeSnapshot) {
+      parsed = createSafetyFormModel('daily')
+    }
     if (!parsed) {
       contentState.value = 'invalid'
       model.value = null
       return
+    }
+    if (formKey === 'daily') {
+      applyScopeSnapshotToDailyModel(parsed, d)
     }
     model.value = parsed
     contentState.value = 'ok'

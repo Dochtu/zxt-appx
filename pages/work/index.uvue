@@ -114,13 +114,24 @@
               <view class="sheet__mask" @click="closeFormCard"></view>
               <view class="sheet__panel" @click.stop>
                 <view class="sheet__head">
-                  <text class="sheet__title">{{ roleFormName }}</text>
-                  <view class="sheet__close" @click="closeFormCard">
-                    <app-icon name="closeempty" :size="40" color="#9aa3b1" />
+                  <view class="sheet__back" @click="closeFormCard">
+                    <app-icon name="left" :size="26" color="#1f2533" />
+                    <text class="sheet__back-text">返回</text>
+                  </view>
+                  <view class="sheet__head-center">
+                    <text class="sheet__title">{{ roleFormName }}</text>
+                  </view>
+                  <view class="sheet__head-right">
+                    <view v-if="canClearSheetForm" class="sheet__clear" @click="onClearSheetForm">
+                      <app-icon name="clean" :size="30" color="#5f6b7d" />
+                      <text class="sheet__clear-text">清空</text>
+                    </view>
+                    <view v-else class="sheet__head-placeholder"></view>
                   </view>
                 </view>
                 <scroll-view class="sheet__body" direction="vertical">
                   <app-safety-role-form
+                    ref="sheetFormRef"
                     :role-key="accountRoleKey"
                     :task-id="formTaskId"
                     :identity-shown="true"
@@ -304,6 +315,7 @@
   import { getFormStatusMetaOf, formatDateTime } from '@/utils/inspection-constant'
   // 跳「我发起的 · 待审核」的目标键与页面路径（唯一来源，见 utils/task-stats.js）
   import { WORK_PAGE_URL, WORK_TAB_TARGET_KEY, WORK_TASK_TAB } from '@/utils/task-stats'
+  import { isDialogVisible, closeDialog } from '@/utils/app-dialog'
 
   /** 角色检查表页（按 query 传角色 key，替代迁移前的 4 个独立路由） */
   const ROLE_FORM_PAGE_URL = '/pages/safetyInspection/roleForm/index'
@@ -336,6 +348,8 @@
   const gateProbeState = ref('idle')
   /** 周巡表 / 月调度表卡片是否展开（默认收起，见模板） */
   const formCardOpen = ref(false)
+  /** 周巡表 / 月调度表弹层内的表单组件实例 */
+  const sheetFormRef = ref(null)
   /** 本周期这张表的状态码（'' = 确实还没交；null 语义用 formStatusState 表达，不混用） */
   const myFormStatus = ref('')
   /** 本周期记录的服务端主键 —— 「查看已提交」要用它跳详情页，不能靠组件自己再查一遍 */
@@ -431,6 +445,14 @@
   const roleFormName = computed(() => {
     const form = gateForm.value
     return form ? form.name : '检查表'
+  })
+
+  /** 周巡表 / 月调度表弹层是否显示「清空」按钮（只读态隐藏） */
+  const canClearSheetForm = computed(() => {
+    const inst = sheetFormRef.value
+    const page = inst && inst.page
+    if (!page || !page.formKey) return false
+    return page.formReadonly !== true
   })
 
   /** 未解锁时的原因（优先用门禁给的具体文案，缺省才用兜底句） */
@@ -735,6 +757,18 @@
     clearPendingRefresh()
   })
 
+  onBackPress(() => {
+    if (isDialogVisible()) {
+      closeDialog({ confirm: false, cancel: true, content: '' })
+      return true
+    }
+    if (formCardOpen.value) {
+      closeFormCard()
+      return true
+    }
+    return false
+  })
+
   /**
    * 节流刷新（尾部补一次）。
    * ★ 切 tab 会频繁触发 onShow：窗口内的重复刷新结论不变，却要把整表重新取一遍再合并，
@@ -813,6 +847,14 @@
   /** 打开周巡表 / 月调度表卡片 */
   function openFormCard() {
     formCardOpen.value = true
+  }
+
+  /** 清空弹层内当前可编辑表单的内容与草稿（带二次确认） */
+  function onClearSheetForm() {
+    const inst = sheetFormRef.value
+    if (inst && typeof inst.clearForm === 'function') {
+      inst.clearForm()
+    }
   }
 
   /** 关闭卡片（回到收起态，表格内容仍在本机草稿里） */
@@ -1834,7 +1876,7 @@
   .sheet__panel {
     position: relative;
     width: 100%;
-    height: 86%;
+    height: 82%;
     display: flex;
     flex-direction: column;
     background-color: #f5f6fa;
@@ -1846,7 +1888,8 @@
 
   .sheet__head {
     flex-shrink: 0;
-    padding: 24rpx 24rpx 12rpx;
+    padding: 20rpx 24rpx;
+    border-bottom: 1rpx solid #eef1f6;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1854,19 +1897,69 @@
     background-color: #ffffff;
   }
 
-  .sheet__title {
-    color: #1f2533;
-    font-size: 28rpx;
-    font-weight: 700;
+  .sheet__back {
+    height: 60rpx;
+    padding: 0 18rpx 0 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
   }
 
-  .sheet__close {
-    width: 56rpx;
-    height: 56rpx;
+  .sheet__back-text {
+    margin-left: 6rpx;
+    font-size: 25rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .sheet__head-center {
+    flex: 1;
+    margin: 0 12rpx;
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  .sheet__title {
+    color: #1f2533;
+    font-size: 30rpx;
+    line-height: 42rpx;
+    font-weight: 600;
+  }
+
+  .sheet__head-right {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .sheet__clear {
+    height: 60rpx;
+    padding: 0 18rpx 0 14rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sheet__clear-text {
+    margin-left: 6rpx;
+    font-size: 25rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .sheet__head-placeholder {
+    width: 112rpx;
+    height: 60rpx;
   }
 
   /* 高 0 + flex:1：scroll-view 必须拿到确定的可用高度才能滚动 */

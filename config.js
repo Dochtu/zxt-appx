@@ -37,6 +37,18 @@ export default {
     timeout: 8000
   },
   /**
+   * 固定检查范围（grid-scope）真机联调预览配置。
+   * 当后端 `/safety/grid-scope/today-checklist` 尚未上线（返回 404/405）时：
+   *   - enabled: true  → 自动从当前登录账号所属部门的真实检查点池中选取 maxPoints 个代表性检查点
+   *                      作为负责检查点清单，并与当日真实发起的安全检查任务实时联动四态；
+   *   - enabled: false → 严格按未配置范围降级为旧自由模式。
+   * ★ 后端部署 `/safety/grid-scope/today-checklist` 后会自动走服务端权威返回，不再触发本预览兜底。
+   */
+  gridScopePreview: {
+    enabled: true,
+    maxPoints: 6
+  },
+  /**
    * 图片地址诊断开关（utils/image-url.js）。
    * true  → 控制台/logcat 打印每张图的 `raw -> resolved` 与加载失败原因，
    *         用来区分「地址不对」「地址对但被拒绝」「数据层没拿到 images」三类故障；

@@ -55,7 +55,7 @@
         </view>
 
         <scroll-view direction="horizontal" :show-scrollbar="false" class="dr__chips-scroll">
-          <view class="dr__chips">
+          <view class="dr__chips" :style="'width:' + submitterChipsWidth">
             <view
               class="dr__sub-chip"
               :class="!effectiveSelectedKey ? 'dr__sub-chip--on' : ''"
@@ -256,7 +256,33 @@
     }
   })
 
+  function measureTextRpx(str, cjkRpx, asciiRpx) {
+    const s = String(str == null ? '' : str)
+    let total = 0
+    for (let i = 0; i < s.length; i += 1) {
+      total += s.charCodeAt(i) > 0x7f ? cjkRpx : asciiRpx
+    }
+    return total
+  }
+
+  function estimateSubChipWidthRpx(nameText, badgeText) {
+    const nameW = measureTextRpx(nameText, 26, 15)
+    const badgeW = 28 + measureTextRpx(badgeText, 22, 13)
+    return Math.max(120, Math.ceil(nameW + badgeW + 36 + 12))
+  }
+
   const submitterGroups = computed(() => groupFormsBySubmitter(list.value, roster.value))
+
+  const submitterChipsWidth = computed(() => {
+    const groups = submitterGroups.value
+    let total = estimateSubChipWidthRpx('全部', String(list.value.length)) + 12 + 24
+    for (let i = 0; i < groups.length; i += 1) {
+      const g = groups[i]
+      const badge = g && g.count > 0 ? String(g.count) : '未交'
+      total += estimateSubChipWidthRpx(g ? g.displayName : '', badge) + 12
+    }
+    return total + 'rpx'
+  })
 
   const effectiveSelectedKey = computed(() => {
     const target = selectedSubmitterKey.value
@@ -737,6 +763,7 @@
   .dr__sub-chip-name {
     font-size: 24rpx;
     color: #364152;
+    white-space: nowrap;
   }
 
   .dr__sub-chip-name--on {
@@ -755,6 +782,7 @@
     background-color: #ffffff;
     font-size: 20rpx;
     color: #1d6df2;
+    white-space: nowrap;
   }
 
   .dr__sub-chip-num--on {

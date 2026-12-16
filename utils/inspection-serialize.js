@@ -3,11 +3,15 @@
 import {
   getSafetyForm,
   createSafetyFormModel,
+  createZeroReportPlaceholderRow,
+  isEffectiveHazardRow,
+  isOwnZeroReportPlaceholderRow,
   isTableRowEmpty,
   normalizeIssueStatus,
   normalizeCheckRecordStatus,
   getCheckRecordStatusLabel,
   getIssueStatusLabel,
+  sortDailyCheckRows,
   ISSUE_STATUS
 } from '@/utils/safety-forms'
 
@@ -31,7 +35,16 @@ export const ITEMS_HAZARD_TRACKED = true
 const ISSUE_FIELDS = ['point', 'problem', 'level', 'rectify', 'owner', 'closed']
 
 /** 进 contentJson 时必须**剔除**的键 —— 它们是本地/流程元信息，不是表格内容。 */
-const MANAGEMENT_KEYS = ['version', 'formStatus', 'clientSubmissionContent', 'removedRecordIds']
+const MANAGEMENT_KEYS = [
+  'version',
+  'formStatus',
+  'clientSubmissionContent',
+  'removedRecordIds',
+  'scopeConfigured',
+  'scopePoints',
+  'scopeSummary',
+  '_hasZeroReportCheckpointIds'
+]
 
 /** 空串安全取值 */
 function text(value) {
@@ -79,10 +92,7 @@ export function collectIssueReport(formKey, model) {
   const issues = []
 
   if (form.key === 'daily') {
-    const itemRows = (Array.isArray(model.items) ? model.items : []).filter(row => {
-      if (isTableRowEmpty(row)) return false
-      return text(row.problem) !== '' || text(row.level) !== ''
-    })
+    const itemRows = (Array.isArray(model.items) ? model.items : []).filter(row => isEffectiveHazardRow(row))
     itemRows.forEach(row => {
       issues.push({
         point: text(row.point),
@@ -170,6 +180,20 @@ function mergeIssueFieldsIntoTable(sourceRows, derived) {
   })
 }
 
+function resolveSerializedDailyItems(model) {
+  const current = Array.isArray(model && model.items) ? model.items : []
+  const withoutOwnPlaceholder = current.filter(row => !isOwnZeroReportPlaceholderRow(row))
+  if (model && model.scopeConfigured === true) {
+    return sortDailyCheckRows(withoutOwnPlaceholder)
+  }
+  const hasSubstantive = withoutOwnPlaceholder.some(row => !isTableRowEmpty(row))
+  if (model && model.zeroReport === true && !hasSubstantive) {
+    const existingOwn = current.find(row => isOwnZeroReportPlaceholderRow(row))
+    return [existingOwn || createZeroReportPlaceholderRow()]
+  }
+  return sortDailyCheckRows(withoutOwnPlaceholder)
+}
+
 /**
  * 模型 → contentJson 字符串。
  * @param {string} formKey daily | weekly | monthly
@@ -195,6 +219,10 @@ export function serializeSafetyForm(formKey, model) {
     if (MANAGEMENT_KEYS.indexOf(key) !== -1) return
     payload[key] = model[key]
   })
+
+  if (form.key === 'daily') {
+    payload.items = resolveSerializedDailyItems(model)
+  }
 
   // 周巡表的 model.issues 就是表格行（上面已被跳过）。派生数组**不能**直接顶上去：
   // 它会丢掉空行，进而把回显的表格行数改短（详见 mergeIssueFieldsIntoTable 的注释）。
@@ -245,6 +273,17 @@ export function parseSafetyForm(formKey, raw) {
     if (key === 'issues' && !hasIssuesBlock) return
     skeleton[key] = parsed[key]
   })
+
+  if (form.key === 'daily' && Object.prototype.hasOwnProperty.call(parsed, 'zeroReportCheckpointIds')) {
+    skeleton.zeroReportCheckpointIds = Array.isArray(parsed.zeroReportCheckpointIds)
+      ? parsed.zeroReportCheckpointIds
+      : []
+    skeleton._hasZeroReportCheckpointIds = true
+  }
+
+  if (form.key === 'daily' && Array.isArray(skeleton.items) && skeleton.items.length > 1) {
+    skeleton.items = sortDailyCheckRows(skeleton.items)
+  }
 
   return skeleton
 }

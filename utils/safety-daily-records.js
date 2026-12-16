@@ -1,4 +1,9 @@
-import { isTableRowEmpty } from '@/utils/safety-forms'
+import {
+  isOwnZeroReportPlaceholderRow,
+  isSubstantiveCheckRow,
+  isTableRowEmpty,
+  sortDailyCheckRows
+} from '@/utils/safety-forms'
 
 const text = value => value == null ? '' : String(value).trim()
 
@@ -61,7 +66,10 @@ export function latestDailyRecords(items) {
 /** 重复点汇总只更新有来源的任务；本人自动行仍由任务接口维护，手工行不按文字合并。 */
 export function mergeDailySummaryRows(existing, incoming, limit) {
   const cap = Number.isFinite(limit) && limit > 0 ? limit : Infinity
-  const rows = (Array.isArray(existing) ? existing : []).slice()
+  const incomingList = Array.isArray(incoming) ? incoming : []
+  const hasIncomingSubstantive = incomingList.some(row => isSubstantiveCheckRow(row))
+  const rows = (Array.isArray(existing) ? existing : [])
+    .filter(row => !(hasIncomingSubstantive && isOwnZeroReportPlaceholderRow(row)))
   const positions = new Map()
   rows.forEach((row, index) => {
     const key = dailyRecordKey(row)
@@ -71,7 +79,7 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
   let updated = 0
   let skipped = 0
   let overflow = 0
-  ;(Array.isArray(incoming) ? incoming : []).forEach(row => {
+  incomingList.forEach(row => {
     const key = dailyRecordKey(row)
     const index = key ? positions.get(key) : undefined
     if (index !== undefined) {
@@ -91,5 +99,5 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
     rows.push(row)
     added += 1
   })
-  return { rows, added, updated, skipped, overflow }
+  return { rows: sortDailyCheckRows(rows), added, updated, skipped, overflow }
 }

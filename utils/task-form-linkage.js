@@ -262,8 +262,13 @@ function looksLikeNumericId(value) {
  * @param {Object} task 任务载荷
  * @returns {string} VERIFY_MODE 之一；任务为空返回 ''
  */
-export function resolveVerifyMode(task) {
+export function resolveVerifyMode(task, ctx = {}) {
   if (!task) return ''
+  const actorUserId = ctx && ctx.actorUserId != null ? String(ctx.actorUserId).trim() : ''
+  // 多人共办任务在未办理前服务端可能静态标为 creator；若当前操作人本人就是发起人且在待办人中，本次提交免审
+  if (actorUserId && isSelfDispatchedTask(task, actorUserId)) {
+    return VERIFY_MODE.NONE
+  }
   const serverMode = String(task.verifyMode || '').trim().toLowerCase()
   if (
     serverMode === VERIFY_MODE.CREATOR ||
@@ -273,7 +278,7 @@ export function resolveVerifyMode(task) {
     return serverMode
   }
   // 自派自办：发起人就是处理人 → 免审核，提交即完成
-  if (isSelfDispatchedTask(task)) return VERIFY_MODE.NONE
+  if (isSelfDispatchedTask(task, actorUserId)) return VERIFY_MODE.NONE
   return VERIFY_MODE.CREATOR
 }
 

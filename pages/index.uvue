@@ -46,8 +46,8 @@
           </view>
         </view>
 
-        <scroll-view v-if="currentTab !== 'notice'" class="wc__secondary" direction="horizontal">
-          <view class="wc__secondary-row">
+        <scroll-view v-if="currentTab !== 'notice'" class="wc__secondary" direction="horizontal" :show-scrollbar="false">
+          <view class="wc__secondary-row" :style="'width:' + secondaryRowWidth">
             <view
               v-for="tab in statusTabs"
               :key="tab.key"
@@ -263,6 +263,18 @@
   function countText(value) {
     return formatCountText(value, '--')
   }
+
+  const secondaryRowWidth = computed(() => {
+    const list = statusTabs.value
+    let total = 24
+    for (let i = 0; i < list.length; i += 1) {
+      const tab = list[i]
+      const label = String((tab && tab.label) || '')
+      const cnt = String(countText(getStatusTasks(tab ? tab.key : '')))
+      total += Math.max(132, label.length * 26 + cnt.length * 16 + 68) + 16
+    }
+    return total + 'rpx'
+  })
 
   function getStatusTasks(status) {
     // 与首页「我的任务」横排栏位同一份数据；保留 null（未知与 0 必须能分开）
@@ -803,6 +815,7 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+    flex-shrink: 0;
   }
 
   .wc__secondary-item--on {
@@ -812,6 +825,7 @@
   .wc__secondary-text {
     font-size: 24rpx;
     color: #5f6b7d;
+    white-space: nowrap;
   }
 
   .wc__secondary-text--on {
@@ -822,6 +836,7 @@
     margin-left: 8rpx;
     font-size: 22rpx;
     color: #9aa3b1;
+    white-space: nowrap;
   }
 
   .wc__content {

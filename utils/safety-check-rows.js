@@ -1,10 +1,15 @@
 /** 日检表「检查记录」自动填充 —— 取数 + 归一 + 合并（唯一真源） */
 
 import { fetchTaskPage, formatDateTime, pickValue } from '@/utils/task-list'
+import { formatAssigneeNames } from '@/utils/task-assignees'
 import {
   CHECK_RECORD_STATUS,
+  NO_HAZARD_TEXT,
+  isOwnZeroReportPlaceholderRow,
+  isSubstantiveCheckRow,
   normalizeCheckRecordStatus,
-  normalizeHazardLevel
+  normalizeHazardLevel,
+  sortDailyCheckRows
 } from '@/utils/safety-forms'
 
 /** 记录变更广播事件名：从「安全检查」发布页 / 任务详情返回后，表单据此重新取数 */
@@ -74,7 +79,10 @@ export function buildCheckRow(task) {
 
   const issueCategory = String(pickValue(task.issueCategoryDesc, task.issueCategory, '') || '').trim()
   const isNoHazard = issueCategory === '无隐患'
+  const rawProblem = String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || '')
+  const rawHandle = String(pickValue(task.issueSol, task.handleNote, task.rectify, '') || '')
 
+  const checkpointId = pickValue(task.checkpointId, task.checkPointId, task.pointId)
   const row = {
     // recordId 是**来源任务主键**：既用于合并去重，也是「查看任务」的跳转凭据。
     // 手工补录的行没有它，因此可以据此区分"系统记的"与"人补的"。
@@ -84,21 +92,33 @@ export function buildCheckRow(task) {
     checkTime: checkedAt.time,
     // 检查内容 / 问题描述取用户发布时填的 issueDesc（normalizeTask 已把它
     // 落到 description / issueDesc 两个键上，两个都兜住，避免归一化口径变化时丢内容）。
-    problem: String(pickValue(task.issueDesc, task.description, task.issueTitle, '') || ''),
+    // 「无隐患」记录统一归一为「无隐患」（兼容当日旧记录的「无」或空串）。
+    problem: isNoHazard
+      ? ((!rawProblem.trim() || rawProblem.trim() === '无') ? NO_HAZARD_TEXT : rawProblem)
+      : rawProblem,
     level: isNoHazard ? '' : toLevelKey(task),
-    // ★ 未处理的检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
-    //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理留空。
-    handle: status === CHECK_RECORD_STATUS.UNPROCESSED
-      ? ''
-      : String(pickValue(task.issueSol, task.handleNote, task.rectify, '') || ''),
-    // 负责人：优先任务上的责任人姓名；后端 B4 已补 charge_person_name，
-    // 老接口 / 未部署时依次回落到 responsibleUserName / assigneeUserName。
+    // ★ 未处理的隐患检查还没人处置：issueSol 在发布时是「整改措施 / 整改要求」，
+    //   把它直接当"处理情况"写进台账，会让待办看起来像已经闭环。故未处理隐患留空；
+    //   而扫码「无隐患」不生成待整改任务，处理情况统一归一为「无隐患」。
+    handle: isNoHazard
+      ? ((!rawHandle.trim() || rawHandle.trim() === '无') ? NO_HAZARD_TEXT : rawHandle)
+      : (status === CHECK_RECORD_STATUS.UNPROCESSED ? '' : rawHandle),
+    // 负责人：已处理且返回实际办理人（多人共办中完成整改的那位）时优先展示实际办理人；
+    // 未处理或无实际办理人字段时，展示全部关联负责人（如「刘泽宁、王松」或「张三、李四」）。
     handler: String(
-      pickValue(task.chargePersonName, task.responsibleUserName, task.assigneeUserName, '') || ''
+      pickValue(
+        handled ? pickValue(task.handleUserName, task.replyUserName, task.finishUserName) : '',
+        formatAssigneeNames(task),
+        task.chargePersonName,
+        task.responsibleUserName,
+        task.assigneeUserName,
+        ''
+      ) || ''
     ),
     handleTime: handledAt.date ? `${handledAt.date} ${handledAt.time}`.trim() : '',
     status
   }
+  if (checkpointId) row.checkpointId = String(checkpointId).trim()
   if (isNoHazard) row.noHazard = true
   return row
 }
@@ -185,17 +205,9 @@ export async function fetchCheckRows(options = {}) {
   return { rows: sortRows(rows), error }
 }
 
-/** 按检查时间倒序（最新一次检查在最上面）；时间缺失的行排在最后，不参与比较 */
+/** 日检表三段式排序（隐患等级+时间倒序 → 扫码无隐患时间倒序 → 零报告未填写置底） */
 export function sortRows(rows) {
-  const list = Array.isArray(rows) ? rows.slice() : []
-  return list.sort((a, b) => {
-    const left = `${a.checkDate || ''} ${a.checkTime || ''}`.trim()
-    const right = `${b.checkDate || ''} ${b.checkTime || ''}`.trim()
-    if (!left && !right) return 0
-    if (!left) return 1
-    if (!right) return -1
-    return left < right ? 1 : (left > right ? -1 : 0)
-  })
+  return sortDailyCheckRows(rows)
 }
 
 function buildExcludedIdSet(excludedIds) {
@@ -236,7 +248,7 @@ export function mergeCheckRows(existing, incoming, options = {}) {
   const fetched = sortRows(filterExcludedCheckRows(incoming, excluded))
   const manual = current.filter(row => !isAutoRow(row))
 
-  const before = current.filter(isAutoRow)
+  const before = sortRows(current.filter(isAutoRow))
   let auto = fetched
   if (options.preserveMissing) {
     const seen = new Set(fetched.map(row => String(row.recordId || '')))
@@ -247,8 +259,13 @@ export function mergeCheckRows(existing, incoming, options = {}) {
     if (missing.length) auto = sortRows(fetched.concat(missing))
   }
 
-  const changed = !sameRows(before, auto)
-  const rows = auto.concat(manual)
+  const combined = auto.concat(manual)
+  const hasSubstantive = combined.some(row => isSubstantiveCheckRow(row))
+  const cleaned = hasSubstantive
+    ? combined.filter(row => !isOwnZeroReportPlaceholderRow(row))
+    : combined
+  const rows = sortRows(cleaned)
+  const changed = !sameRows(before, auto) || !sameRows(current, rows)
   return { rows, added: Math.max(0, auto.length - before.length), changed }
 }
 
@@ -297,11 +314,28 @@ export function upsertCheckRows(existing, incoming, options = {}) {
   })
 
   if (!addedRows.length && !updatedRows.length) {
-    return { rows: current, added: 0, updated: 0, addedRows, updatedRows }
+    const hasSubstantive = current.some(row => isSubstantiveCheckRow(row))
+    const cleaned = hasSubstantive
+      ? current.filter(row => !isOwnZeroReportPlaceholderRow(row))
+      : current
+    const sorted = sortRows(cleaned)
+    return {
+      rows: sameRows(current, sorted) ? current : sorted,
+      added: 0,
+      updated: 0,
+      addedRows,
+      updatedRows
+    }
   }
 
+  const combined = auto.concat(manual)
+  const hasSubstantive = combined.some(row => isSubstantiveCheckRow(row))
+  const cleaned = hasSubstantive
+    ? combined.filter(row => !isOwnZeroReportPlaceholderRow(row))
+    : combined
+
   return {
-    rows: sortRows(auto).concat(manual),
+    rows: sortRows(cleaned),
     added: addedRows.length,
     updated: updatedRows.length,
     addedRows,
@@ -312,16 +346,25 @@ export function upsertCheckRows(existing, incoming, options = {}) {
 /** 两批自动行是否等价（逐字段比对，避免无意义的重新赋值）。 */
 const ROW_COMPARE_KEYS = [
   'recordId',
+  'checkpointId',
+  'sourceRecordId',
+  'sourceRowId',
+  'scopeRowKey',
+  'fixedScope',
   'point',
   'checkDate',
   'checkTime',
   'problem',
   'level',
   'noHazard',
+  'unscannedZero',
+  'unscannedPending',
+  'zeroReportPlaceholder',
   'handle',
   'handler',
   'handleTime',
-  'status'
+  'status',
+  'source'
 ]
 
 const cellValue = row => row || {}
