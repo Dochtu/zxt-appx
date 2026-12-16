@@ -49,10 +49,25 @@ const FIELD_ALIASES = {
   // —— 人员（对齐后台：责任人 / 二级责任人 / 学院领导）——
   responsibleUserId: ['responsibleUserId', 'responsible_user_id', 'chargePerson', 'charge_person', 'userId'],
   responsibleUserName: ['responsibleUserName', 'responsible_user_name', 'responsibleName', 'chargePersonName', 'charge_person_name', 'userName'],
+  responsibleUserPhone: [
+    'responsibleUserPhone', 'responsible_user_phone',
+    'effectiveChargePersonPhone', 'effective_charge_person_phone',
+    'chargePersonPhone', 'charge_person_phone',
+    'sourceChargePersonPhone', 'sourcePhoneText', 'source_phone_text'
+  ],
   responsibleLevel2UserId: ['responsibleLevel2UserId', 'responsible_level2_user_id', 'chargeSecondPerson', 'charge_second_person'],
   responsibleLevel2UserName: ['responsibleLevel2UserName', 'responsibleLevel2Name', 'chargeSecondPersonName', 'charge_second_person_name'],
+  responsibleLevel2UserPhone: [
+    'responsibleLevel2UserPhone', 'responsible_level2_user_phone',
+    'chargeSecondPersonPhone', 'charge_second_person_phone'
+  ],
   secretaryUserId: ['secretaryUserId', 'secretary_user_id', 'collegeLeaders', 'college_leaders'],
   secretaryUserName: ['secretaryUserName', 'secretaryName', 'collegeLeadersName', 'college_leaders_name'],
+  secretaryUserPhone: [
+    'secretaryUserPhone', 'secretary_user_phone',
+    'collegeLeadersPhone', 'college_leaders_phone',
+    'sourceLeaderPhoneText', 'source_leader_phone_text'
+  ],
 
   statue: ['statue'],
   remark: ['remark'],

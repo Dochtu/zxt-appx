@@ -7,6 +7,7 @@ import { formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
 import { resolveImageUrls } from '@/utils/image-url'
 import storage from '@/utils/storage'
 import constant from '@/utils/constant'
+import { pickPhoneField } from '@/utils/phone-call'
 
 const STATUS_CLASS_MAP = {
   review: 'review',
@@ -184,6 +185,29 @@ export const REVIEWER_ID_FIELDS = ['reviewerUserId', 'reviewUserId', 'auditUserI
  *   契约见 deliverables/发起人审核与签字确认-后端契约-20261025.md §4.1。
  */
 export const CREATOR_ID_FIELDS = ['creatorUserId', 'createUserId', 'publishUserId', 'reportUserId']
+
+/** 任务载荷里「检查人/发起人电话」的候选字段名（按可靠性排序） */
+export const CREATOR_PHONE_FIELDS = [
+  'creatorPhone',
+  'createUserPhone',
+  'publishUserPhone',
+  'reportUserPhone',
+  'discoverUserPhone',
+  'inspectorPhone',
+  'inspectorPhonenumber'
+]
+
+/** 任务载荷里「被检查人/待办人/责任人电话」的候选字段名（按可靠性排序） */
+export const ASSIGNEE_PHONE_FIELDS = [
+  'assigneePhone',
+  'assigneeUserPhone',
+  'todoUserPhone',
+  'handleUserPhone',
+  'responsibleUserPhone',
+  'effectiveChargePersonPhone',
+  'chargePersonPhone',
+  'inspecteePhone'
+]
 
 /**
  * 该值是否「像」一个纯数字 ID。
@@ -476,7 +500,9 @@ export function normalizeTaskDetail(task = {}) {
     ),
     issueCategory: pickValue(task.issueCategoryDesc, task.issueCategory),
     creator: pickValue(task.creator, task.discoverUserName, task.name, '未知'),
+    creatorPhone: pickPhoneField(task, CREATOR_PHONE_FIELDS),
     assignee: pickValue(task.assignee, task.responsibleUserName, task.chargePersonName, '未知'),
+    assigneePhone: pickPhoneField(task, ASSIGNEE_PHONE_FIELDS),
     checkpoint,
     deadline: pickValue(task.deadline, task.deadlineTime, task.time, '暂无截止时间'),
     createTime: pickValue(task.createTime, task.discoverTime, '未知'),

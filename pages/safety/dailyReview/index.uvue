@@ -105,6 +105,10 @@
               <text class="dr__group-sub">{{ groupSubTextOf(group) }}</text>
             </view>
 
+            <view v-if="group.phone" class="dr__call-btn" @click.stop="callSubmitter(group.phone)">
+              <text class="dr__call-btn-text">拨打</text>
+            </view>
+
             <view class="dr__group-count">
               <text class="dr__group-count-num" :class="group.count === 0 ? 'dr__group-count-num--zero' : ''">{{ group.count }}</text>
               <text class="dr__group-count-unit">张</text>
@@ -171,6 +175,7 @@
   import { dayKey, weekKey, monthKey } from '@/utils/safety-form-period'
   import { fetchSubordinateForms, readFormId } from '@/utils/safety-daily-summary'
   import { groupFormsBySubmitter, appendUniqueForms } from '@/utils/subordinate-form-groups'
+  import { dialPhoneNumber } from '@/utils/phone-call'
   import { useUserStore } from '@/store'
 
   const DEFAULT_DAYS = {
@@ -404,6 +409,7 @@
   function groupSubTextOf(group) {
     const parts = []
     if (group.deptName) parts.push(group.deptName)
+    if (group.phone) parts.push(group.phone)
     if (group.count === 0) {
       parts.push('所选时间段内暂未提交' + activeTableName.value)
     } else if (group.latestTime) {
@@ -451,6 +457,10 @@
     const next = Object.assign({}, openGroups.value)
     next[key] = true
     openGroups.value = next
+  }
+
+  function callSubmitter(phone) {
+    dialPhoneNumber(phone)
   }
 
   function switchForm(key) {
@@ -870,6 +880,20 @@
     display: flex;
     flex-direction: row;
     align-items: flex-end;
+  }
+
+  .dr__call-btn {
+    flex-shrink: 0;
+    margin-right: 12rpx;
+    padding: 6rpx 18rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+  }
+
+  .dr__call-btn-text {
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   .dr__group-count-num {
