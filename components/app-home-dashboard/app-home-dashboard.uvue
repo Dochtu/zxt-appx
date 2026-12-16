@@ -698,6 +698,7 @@
     font-size: 24rpx;
     color: #5f6b7d;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .hdb__tab-count--on {
@@ -708,6 +709,7 @@
     font-size: 28rpx;
     color: #5f6b7d;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .hdb__tab-label--on {

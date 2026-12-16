@@ -248,63 +248,104 @@
     <view id="publish-assignee" class="assignee-section">
       <view class="assignee-section-head">
         <text class="assignee-section-title">人员信息</text>
+        <text v-if="isFireHazardMode" class="fire-assignee-mode-tag">消防专责通道</text>
       </view>
-      <text class="section-tip assignee-section-tip">
-        选择检查点后可自动带出人员，也可输入姓名后从下拉列表中选择。任务将派发给所选的「责任人」。
-      </text>
 
-      <view v-for="(p, pIndex) in persons" :key="p.type" class="assignee-row" :class="pIndex > 0 ? 'assignee-row--gap' : ''">
-        <view class="assignee-row-head">
-          <text class="assignee-label">{{ p.label }}</text>
-          <!-- 必填只画 *（与顶部图例同源），选填写胶囊 —— 不再拼一句
-               「必填 / 选填」的中文，避免与页面其它字段出现两套长相。 -->
-          <text v-if="p.required" class="field-req">*</text>
-          <text v-else class="field-opt">选填</text>
-        </view>
-
-        <view class="assignee-input-line">
-          <text class="assignee-input-label">姓名</text>
-          <input
-            class="assignee-input"
-            :value="p.name"
-            :placeholder="'请输入' + p.label + '姓名'"
-            placeholder-class="assignee-placeholder"
-            :maxlength="30"
-            @input="onPersonInput(p, $event)"
-            @focus="onPersonFocus(p)"
-            @blur="onPersonBlur(p)"
-          />
-        </view>
-        <!-- 候选面板必须留在**文档流**内（与「隐患类型」同一成因）：
-             输入行只有 80rpx 高，绝对定位的面板整块落在父框之外，
-             Android 原生渲染会按父框裁剪 → 表现为「输了姓名也没有候选」。 -->
-        <view v-if="isPersonDropdownVisible(p)" class="assignee-dropdown">
-          <view v-if="p.searching" class="assignee-dropdown-tip">
-            <text class="assignee-dropdown-tip-text">正在检索人员…</text>
-          </view>
-          <template v-else>
-            <view
-              v-for="candidate in p.candidates"
-              :key="candidate.userId"
-              class="assignee-option"
-              @click="selectPerson(p, candidate)"
-            >
-              <text class="assignee-option__name">{{ candidate.userName }}</text>
-              <text v-if="candidate.metaText" class="assignee-option__meta">{{ candidate.metaText }}</text>
-            </view>
-            <view v-if="!p.candidates.length" class="assignee-dropdown-tip">
-              <text class="assignee-dropdown-tip-text">未找到匹配人员，请核对姓名</text>
-            </view>
-          </template>
-        </view>
-
-        <text v-if="p.tip" class="section-tip">{{ p.tip }}</text>
-        <text v-if="p.source === 'scan'" class="section-tip assignee-source-tip">{{ nfcEnabled ? '已由 NFC/扫码自动填充，可直接修改' : '已由扫码自动填充，可直接修改' }}</text>
-        <text v-else-if="p.name && p.userId" class="section-tip assignee-matched-tip">已匹配系统账号{{ p.required ? '，任务将派发给该责任人' : '' }}</text>
-        <text v-else-if="p.name && p.required" class="section-tip assignee-unmatched-tip">
-          未匹配到系统账号，提交前请从下拉列表中选择正确的责任人
+      <template v-if="isFireHazardMode">
+        <text class="section-tip assignee-section-tip">
+          隐患类型为「消防设施隐患」时，消息固定推送给以下消防设施负责人共同处理，不推送检查点原负责人；其中任一人完成任务后，整条任务状态将同步更新。
         </text>
-      </view>
+        <view class="fire-assignee-box">
+          <view
+            v-for="(fp, fIdx) in fireAssignees"
+            :key="fp.phonenumber"
+            class="fire-assignee-item"
+            :class="fIdx > 0 ? 'fire-assignee-item--gap' : ''"
+          >
+            <view class="fire-assignee-main">
+              <text class="fire-assignee-name">{{ fp.userName }}</text>
+              <text class="fire-assignee-badge">固定接收人</text>
+            </view>
+            <text class="fire-assignee-phone">{{ fp.phoneDisplay }}</text>
+          </view>
+        </view>
+      </template>
+
+      <template v-else>
+        <text class="section-tip assignee-section-tip">
+          选择检查点后自动带出全部检查点负责人（支持多人），也可输入姓名或手机号从下拉中添加。任务派发给所选全部「责任人」，任一人完成后整条任务状态即同步改变。
+        </text>
+
+        <view v-for="(p, pIndex) in persons" :key="p.type" class="assignee-row" :class="pIndex > 0 ? 'assignee-row--gap' : ''">
+          <view class="assignee-row-head">
+            <text class="assignee-label">{{ p.label }}</text>
+            <!-- 必填只画 *（与顶部图例同源），选填写胶囊 —— 不再拼一句
+                 「必填 / 选填」的中文，避免与页面其它字段出现两套长相。 -->
+            <text v-if="p.required" class="field-req">*</text>
+            <text v-else class="field-opt">选填</text>
+          </view>
+
+          <view v-if="p.type === 'assignee' && p.assignees.length > 0" class="assignee-chip-list">
+            <view
+              v-for="(tag, tIdx) in p.assignees"
+              :key="(tag.userId || tag.userName) + '-' + tIdx"
+              class="assignee-chip"
+              :class="tag.userId ? 'assignee-chip--bound' : 'assignee-chip--pending'"
+            >
+              <text class="assignee-chip-name">{{ tag.userName || ('用户' + tag.userId) }}</text>
+              <view class="assignee-chip-remove" @click="removeAssigneeItem(p, tIdx)">
+                <text class="assignee-chip-remove-text">×</text>
+              </view>
+            </view>
+          </view>
+
+          <view class="assignee-input-line">
+            <text class="assignee-input-label">{{ p.type === 'assignee' && hasBoundAssignees(p) ? '添加' : '姓名' }}</text>
+            <input
+              class="assignee-input"
+              :value="getPersonInputValue(p)"
+              :placeholder="getPersonPlaceholder(p)"
+              placeholder-class="assignee-placeholder"
+              :maxlength="30"
+              @input="onPersonInput(p, $event)"
+              @focus="onPersonFocus(p)"
+              @blur="onPersonBlur(p)"
+            />
+          </view>
+          <!-- 候选面板必须留在**文档流**内（与「隐患类型」同一成因）：
+               输入行只有 80rpx 高，绝对定位的面板整块落在父框之外，
+               Android 原生渲染会按父框裁剪 → 表现为「输了姓名也没有候选」。 -->
+          <view v-if="isPersonDropdownVisible(p)" class="assignee-dropdown">
+            <view v-if="p.searching" class="assignee-dropdown-tip">
+              <text class="assignee-dropdown-tip-text">正在检索人员…</text>
+            </view>
+            <template v-else>
+              <view
+                v-for="candidate in p.candidates"
+                :key="candidate.userId"
+                class="assignee-option"
+                @click="selectPerson(p, candidate)"
+              >
+                <text class="assignee-option__name">{{ candidate.userName }}</text>
+                <text v-if="candidate.metaText" class="assignee-option__meta">{{ candidate.metaText }}</text>
+              </view>
+              <view v-if="!p.candidates.length" class="assignee-dropdown-tip">
+                <text class="assignee-dropdown-tip-text">未找到匹配人员，请核对姓名</text>
+              </view>
+            </template>
+          </view>
+
+          <text v-if="p.tip" class="section-tip">{{ p.tip }}</text>
+          <text v-if="p.type === 'assignee' && countBoundAssignees(p) > 1" class="section-tip assignee-matched-tip">
+            已关联 {{ countBoundAssignees(p) }} 位检查点责任人，任务将同时派发，任一人完成后任务状态同步更新
+          </text>
+          <text v-else-if="p.source === 'scan'" class="section-tip assignee-source-tip">{{ nfcEnabled ? '已由 NFC/扫码自动填充，可直接增删修改' : '已由扫码自动填充，可直接增删修改' }}</text>
+          <text v-else-if="(p.name && p.userId) || (p.type === 'assignee' && countBoundAssignees(p) === 1)" class="section-tip assignee-matched-tip">已匹配系统账号{{ p.required ? '，任务将派发给该责任人' : '' }}</text>
+          <text v-else-if="p.name && p.required" class="section-tip assignee-unmatched-tip">
+            未匹配到系统账号，提交前请从下拉列表中选择正确的责任人
+          </text>
+        </view>
+      </template>
     </view>
 
     <!-- 专项检查入口暂不展示，保留已有草稿的关联信息 -->
@@ -471,6 +512,14 @@
   import { scanAndDispatch } from '@/utils/app-scan'
   import { buildCollegeOverviewUrl, parseScanDeptQrResult } from '@/utils/scan-dept-qr'
   import { normalizeCheckpoint, formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
+  import { isGridScopeForbiddenError } from '@/api/gridScope'
+  import { PUBLISH_TASK_CHECKPOINT_PREFILL_KEY } from '@/utils/safety-grid-scope'
+  import {
+    isFireFacilityHazard,
+    createInitialFireAssignees,
+    matchFixedFireAssignees,
+    normalizePhoneDigits
+  } from '@/utils/task-assignees'
   import { normalizeTagItems, matchTagItem } from '@/utils/tag-matcher'
   import { getSafetyRole } from '@/utils/safety-role'
   // 人员信息手动填写：按姓名检索系统账号，拿到真实 userId 才能把任务派给「手填的那个人」
@@ -738,6 +787,8 @@
       tip: tip,
       name: '',
       userId: null,
+      assignees: [],
+      addKeyword: '',
       source: PERSON_SOURCE.EMPTY,
       candidates: [],
       searching: false,
@@ -841,6 +892,11 @@
     createPerson('secretary', '学院领导', false, '如若超时将上报学院领导')
   ])
 
+  /** 「消防设施隐患」固定接收人（刘泽宁 13832378571、王松 18032044475）及其预解析状态 */
+  const fireAssignees = ref(createInitialFireAssignees())
+  let fireAssigneesSession = -1
+  let fireAssigneesInflight = null
+
   /** 页面是否已卸载（水印 / 启动载荷的异步回调要据此放弃） */
   let pageUnloaded = false
   /** 提交防重入 */
@@ -909,6 +965,9 @@
   const photoFormatText = computed(() => PHOTO_FORMAT_TEXT)
   const photoMaxSizeText = computed(() => Math.round(MAX_PHOTO_SIZE / 1024 / 1024) + 'MB')
 
+  /** 是否命中「消防设施隐患」专责派发模式（无隐患时不生成任务，走常规分支） */
+  const isFireHazardMode = computed(() => isFireFacilityHazard(issueType.value, isNoHazard.value))
+
   const filteredIssueTypes = computed(() => {
     // 只按「用户输入的关键字」过滤，不按输入框当前文本 —— 后者在选中后被回填成类型名，
     // 会让面板只剩一条，逼用户先删字才能换一个类型
@@ -965,10 +1024,16 @@
   const deadline = computed(() => deadlineDate.value + ' ' + deadlineTime.value + ':00')
 
   watch(issueType, val => {
-    if (val === '消防设施隐患') {
-      fetchRepairmen()
+    if (isFireFacilityHazard(val, isNoHazard.value)) {
+      resolveFireHazardAssignees()
     } else {
       maintainer.value = '无'
+    }
+  })
+
+  watch(isFireHazardMode, active => {
+    if (active) {
+      resolveFireHazardAssignees()
     }
   })
 
@@ -985,7 +1050,20 @@
     Object.keys(draftFields).forEach(key => { fields[key] = draftFields[key].value })
     return {
       fields, photos: photos.value,
-      persons: persons.value.map(person => ({ name: person.name, source: person.source, userId: person.userId }))
+      persons: persons.value.map(person => ({
+        name: person.name,
+        source: person.source,
+        userId: person.userId,
+        addKeyword: person.addKeyword || '',
+        assignees: Array.isArray(person.assignees)
+          ? person.assignees.map(item => ({
+              userId: item.userId || null,
+              userName: item.userName || '',
+              phonenumber: item.phonenumber || '',
+              source: item.source || PERSON_SOURCE.EMPTY
+            }))
+          : []
+      }))
     }
   }
 
@@ -1001,7 +1079,8 @@
     cancelScheduledReportSave()
     if (!draft || draftClosed || !draft.active()) return
     const state = reportSnapshot()
-    if (!draftAvailable.value && !state.photos.length && !state.persons.some(p => p.name) &&
+    if (!draftAvailable.value && !state.photos.length &&
+        !state.persons.some(p => p.name || (Array.isArray(p.assignees) && p.assignees.length)) &&
         !checkpointId.value && !taskDescription.value && !rectificationMeasures.value &&
         !noHazardSelected.value && !issueType.value &&
         !specialCheckId.value) return
@@ -1044,9 +1123,29 @@
     })
     if (Array.isArray(state.persons)) state.persons.forEach((saved, index) => {
       if (saved && persons.value[index]) {
-        persons.value[index].name = saved.name || ''
-        persons.value[index].source = saved.source || PERSON_SOURCE.EMPTY
-        persons.value[index].userId = saved.userId || null
+        const target = persons.value[index]
+        target.name = saved.name || ''
+        target.source = saved.source || PERSON_SOURCE.EMPTY
+        target.userId = saved.userId || null
+        target.addKeyword = saved.addKeyword || ''
+        if (Array.isArray(saved.assignees) && saved.assignees.length) {
+          target.assignees = saved.assignees.map(item => ({
+            userId: item && item.userId ? String(item.userId) : null,
+            userName: (item && item.userName) || '',
+            phonenumber: (item && item.phonenumber) || '',
+            source: (item && item.source) || target.source || PERSON_SOURCE.EMPTY
+          }))
+        } else if (target.type === 'assignee' && target.userId) {
+          // 兼容旧版单责任人草稿：自动升格进多责任人数组
+          target.assignees = [{
+            userId: String(target.userId),
+            userName: target.name,
+            phonenumber: '',
+            source: target.source || PERSON_SOURCE.EMPTY
+          }]
+        } else {
+          target.assignees = []
+        }
       }
     })
     photos.value = (state.photos || []).filter(photo => photo && photo.path).map(photo => ({
@@ -1054,6 +1153,7 @@
     }))
     draftAvailable.value = true
     if (checkpointId.value) loadCheckpointTagItems(checkpointId.value, true)
+    if (isFireHazardMode.value) resolveFireHazardAssignees()
     uni.showToast({ title: '已恢复本次巡检草稿', icon: 'none' })
   }
 
@@ -1156,6 +1256,13 @@
   function consumeStartupPayload() {
     const photoPaths = takeStartupPhotoPaths()
     const scanResult = takeStartupScanResult()
+    const checkpointPrefill = takeStartupCheckpointPrefill()
+    if (!photoPaths.length && !scanResult && !checkpointPrefill) return
+
+    if (checkpointPrefill) {
+      applyStartupCheckpointPrefill(checkpointPrefill)
+    }
+
     if (!photoPaths.length && !scanResult) return
 
     nextTick(() => {
@@ -1168,6 +1275,71 @@
         handleScanResultText(scanResult)
       }, 300)
     })
+  }
+
+  function takeStartupCheckpointPrefill() {
+    const value = uni.getStorageSync(PUBLISH_TASK_CHECKPOINT_PREFILL_KEY)
+    uni.removeStorageSync(PUBLISH_TASK_CHECKPOINT_PREFILL_KEY)
+    if (!value || typeof value !== 'object') return null
+    return value
+  }
+
+  function clearSelectedCheckpointState() {
+    checkpointId.value = ''
+    unitName.value = ''
+    buildingName.value = ''
+    buildingId.value = ''
+    buildingFloor.value = ''
+    roomNum.value = ''
+    checkpointName.value = ''
+    checkpointLocation.value = ''
+    pointPurpose.value = ''
+    pointPurposeId.value = ''
+    pointLevelId.value = ''
+    checkInspection.value = ''
+    statue.value = ''
+    maintainer.value = ''
+    tagItems.value = []
+    tagItemsLoaded.value = false
+    tagLoadedCheckpointId.value = ''
+    selectedTagId.value = ''
+    selectedTagName.value = ''
+    tagMatchHint.value = ''
+  }
+
+  async function handleOutOfScopeIntercept(error, shouldClearCheckpoint) {
+    if (shouldClearCheckpoint) {
+      clearSelectedCheckpointState()
+    }
+    notifyCheckRowsRefresh()
+    const message =
+      typeof error === 'string' || typeof error === 'number'
+        ? String(error)
+        : (error && error.message ? error.message : '')
+    await alertDialog({
+      title: '不在检查范围内',
+      content: message || '该检查点不在您的检查范围内，无法扫码巡查',
+      tone: 'warning'
+    })
+  }
+
+  async function applyStartupCheckpointPrefill(prefill) {
+    if (!prefill || typeof prefill !== 'object') return
+    applyCheckpointInfo(prefill)
+    const cpId = prefill.checkpointId ? String(prefill.checkpointId).trim() : ''
+    if (!cpId) return
+    try {
+      const res = await scanPointQr(cpId, { silent: true })
+      if (pageUnloaded) return
+      const data = res && res.data ? res.data : res
+      const merged = normalizeCheckpoint(data, prefill)
+      applyCheckpointInfo(merged)
+    } catch (error) {
+      if (pageUnloaded) return
+      if (isGridScopeForbiddenError(error)) {
+        await handleOutOfScopeIntercept(error, true)
+      }
+    }
   }
 
   function takeStartupPhotoPaths() {
@@ -1349,28 +1521,65 @@
     // 而不是被刚选中的名字过滤成一条
     issueKeyword.value = ''
     showIssueDropdown.value = false
-    // 消防设施隐患时获取维保人
+    // 消防设施隐患时预解析固定接收人账号
     if (item.desc === '消防设施隐患') {
-      fetchRepairmen()
+      resolveFireHazardAssignees()
     } else {
       maintainer.value = '无'
     }
   }
 
   function fetchRepairmen() {
-    return getRepairmenList()
-      .then(res => {
-        const list = res && res.data ? res.data : res && res.rows ? res.rows : []
-        if (Array.isArray(list) && list.length > 0) {
-          const names = list.map(item => item.nickName || '').filter(Boolean)
-          maintainer.value = names.length ? names.join('、') : '无'
-        } else {
-          maintainer.value = '无'
-        }
-      })
-      .catch(() => {
-        maintainer.value = '无'
-      })
+    return resolveFireHazardAssignees()
+  }
+
+  /**
+   * 预解析消防设施隐患固定接收人（刘泽宁 13832378571、王松 18032044475）的系统 userId。
+   * 尽力而为：匹配到则随请求一并上送；跨部门无查询权限或离线时静默保留手机号，由后端权威落库。
+   */
+  function resolveFireHazardAssignees() {
+    const currentSession = getSessionVersion()
+    if (fireAssigneesSession !== currentSession) {
+      fireAssigneesSession = currentSession
+      fireAssignees.value = createInitialFireAssignees()
+      fireAssigneesInflight = null
+    }
+    if (fireAssignees.value.every(item => !!item.userId)) {
+      maintainer.value = fireAssignees.value.map(item => item.userName).join('、')
+      return Promise.resolve(fireAssignees.value)
+    }
+    if (fireAssigneesInflight) return fireAssigneesInflight
+
+    const task = Promise.all([
+      getRepairmenList().catch(() => null),
+      searchSafetyAppointments('13832378571').catch(() => []),
+      searchSafetyAppointments('18032044475').catch(() => []),
+      searchDeptUsers('刘泽宁').catch(() => []),
+      searchDeptUsers('王松').catch(() => [])
+    ]).then(results => {
+      if (pageUnloaded || currentSession !== getSessionVersion()) return fireAssignees.value
+      const repairRes = results[0]
+      const repairRows = repairRes && Array.isArray(repairRes.data)
+        ? repairRes.data
+        : (repairRes && Array.isArray(repairRes.rows) ? repairRes.rows : [])
+      const combined = []
+      for (let i = 0; i < repairRows.length; i++) combined.push(repairRows[i])
+      for (let r = 1; r < results.length; r++) {
+        const list = Array.isArray(results[r]) ? results[r] : []
+        for (let j = 0; j < list.length; j++) combined.push(list[j])
+      }
+      fireAssignees.value = matchFixedFireAssignees(combined, fireAssignees.value)
+      maintainer.value = fireAssignees.value.map(item => item.userName).join('、')
+      return fireAssignees.value
+    }).catch(() => {
+      maintainer.value = fireAssignees.value.map(item => item.userName).join('、')
+      return fireAssignees.value
+    }).finally(() => {
+      if (fireAssigneesInflight === task) fireAssigneesInflight = null
+    })
+
+    fireAssigneesInflight = task
+    return task
   }
 
   // ---------- 严重等级 ----------
@@ -1653,12 +1862,55 @@
     })
   }
 
-  // ---------- 人员信息（手动输入 / 检索匹配 / 扫码填充） ----------
+  // ---------- 人员信息（手动输入 / 检索匹配 / 扫码填充 / 多责任人） ----------
+  function countBoundAssignees(p) {
+    if (!p || !Array.isArray(p.assignees)) return 0
+    return p.assignees.filter(item => item && item.userId !== null && item.userId !== undefined && String(item.userId).trim() !== '').length
+  }
+
+  function hasBoundAssignees(p) {
+    return countBoundAssignees(p) > 0
+  }
+
+  function getPersonInputValue(p) {
+    if (!p) return ''
+    if (p.type === 'assignee' && hasBoundAssignees(p)) {
+      return p.addKeyword || ''
+    }
+    return p.name || ''
+  }
+
+  function getPersonPlaceholder(p) {
+    if (!p) return ''
+    if (p.type === 'assignee' && hasBoundAssignees(p)) {
+      return '继续输入姓名或手机号添加责任人'
+    }
+    return '请输入' + p.label + '姓名'
+  }
+
+  function removeAssigneeItem(p, index) {
+    if (!p || !Array.isArray(p.assignees)) return
+    if (index < 0 || index >= p.assignees.length) return
+    p.assignees.splice(index, 1)
+    p.source = PERSON_SOURCE.MANUAL
+    const first = p.assignees[0] || null
+    p.name = first ? (first.userName || '') : ''
+    p.userId = first && first.userId ? String(first.userId) : null
+  }
+
   function onPersonInput(p, event) {
     if (!p) return
     const value = event && event.detail && event.detail.value !== undefined ? event.detail.value : ''
-    p.name = value === undefined || value === null ? '' : String(value)
+    const text = value === undefined || value === null ? '' : String(value)
+    if (p.type === 'assignee' && hasBoundAssignees(p)) {
+      p.addKeyword = text
+      p.dropdown = true
+      scheduleSearchPerson(p, text, 320)
+      return
+    }
+    p.name = text
     p.userId = null
+    if (p.type === 'assignee') p.assignees = []
     p.source = PERSON_SOURCE.MANUAL
     p.dropdown = true
     scheduleSearchPerson(p, p.name, 320)
@@ -1668,7 +1920,8 @@
   function onPersonFocus(p) {
     if (!p) return
     p.dropdown = true
-    const name = String(p.name || '').trim()
+    const activeText = p.type === 'assignee' && hasBoundAssignees(p) ? p.addKeyword : p.name
+    const name = String(activeText || '').trim()
     if (name && !p.candidates.length && !p.searching) {
       scheduleSearchPerson(p, name, 0)
     }
@@ -1758,7 +2011,7 @@
 
     const list = []
     const seen = []
-    const push = (userId, userName, metaText) => {
+    const push = (userId, userName, metaText, phonenumber) => {
       const id = userId === undefined || userId === null ? '' : String(userId).trim()
       const name = String(userName === undefined || userName === null ? '' : userName).trim()
       if (!id || !name || seen.indexOf(id) >= 0) return
@@ -1766,7 +2019,8 @@
       list.push({
         userId: id,
         userName: name,
-        metaText: String(metaText || '').trim()
+        metaText: String(metaText || '').trim(),
+        phonenumber: normalizePhoneDigits(phonenumber)
       })
     }
 
@@ -1776,7 +2030,7 @@
       if (!row || typeof row !== 'object') continue
       if (String(row.status || 'active').toLowerCase() !== 'active') continue
       const meta = [row.scopeName, row.positionName].filter(Boolean).join(' · ')
-      push(row.userId, row.userName, meta)
+      push(row.userId, row.userName, meta, row.phonenumber || row.phone)
     }
 
     // ② 本部门用户兜底：覆盖任职名单之外的普通教职工（如检查点责任人）
@@ -1787,7 +2041,7 @@
       // 超过 2^53 的数值 ID 在 JSON 解析阶段就已丢精度 —— 宁可不出现在候选里，
       // 也不能拿一个"看起来差不多"的数字把任务派给另一个人。
       if (typeof rawId === 'number' && !Number.isSafeInteger(rawId)) continue
-      push(rawId, row.nickName || row.userName, row.deptName)
+      push(rawId, row.nickName || row.userName, row.deptName, row.phonenumber || row.phone)
     }
 
     return list
@@ -1796,15 +2050,52 @@
   /** 点击候选项：姓名 + 账号一起绑定 */
   function selectPerson(p, candidate) {
     if (!p || !candidate) return
-    bindPerson(p, candidate)
     p.source = PERSON_SOURCE.MANUAL
+    bindPerson(p, candidate)
   }
 
-  /** 绑定人员账号（姓名与 userId 必须同时写入，缺一不可） */
+  /** 绑定人员账号（姓名与 userId 必须同时写入，责任人支持追加多人并按 userId 去重） */
   function bindPerson(p, candidate) {
     if (!p || !candidate) return
-    p.name = candidate.userName
-    p.userId = String(candidate.userId)
+    const cid = String(candidate.userId)
+    const cname = String(candidate.userName || '').trim()
+    const cphone = String(candidate.phonenumber || '').trim()
+
+    if (p.type === 'assignee' && Array.isArray(p.assignees)) {
+      let exists = false
+      for (let i = 0; i < p.assignees.length; i++) {
+        const item = p.assignees[i]
+        if (!item) continue
+        if (item.userId && String(item.userId) === cid) {
+          if (!item.userName && cname) item.userName = cname
+          if (!item.phonenumber && cphone) item.phonenumber = cphone
+          exists = true
+          break
+        }
+        if (!item.userId && item.userName === cname) {
+          item.userId = cid
+          if (cphone) item.phonenumber = cphone
+          exists = true
+          break
+        }
+      }
+      if (!exists) {
+        p.assignees.push({
+          userId: cid,
+          userName: cname,
+          phonenumber: cphone,
+          source: p.source || PERSON_SOURCE.MANUAL
+        })
+      }
+      p.addKeyword = ''
+      const first = p.assignees[0]
+      p.name = first ? first.userName : cname
+      p.userId = first && first.userId ? String(first.userId) : cid
+    } else {
+      p.name = cname
+      p.userId = cid
+    }
+
     p.dropdown = false
     p.candidates = []
     p.searched = false
@@ -1814,6 +2105,23 @@
   /** 按「完整姓名精确命中唯一一人」自动绑定。 */
   async function bindPersonIfExactName(p) {
     if (!p) return
+    const hasBoundList = p.type === 'assignee' && Array.isArray(p.assignees) &&
+      p.assignees.some(item => item && item.userId !== null && item.userId !== undefined && String(item.userId).trim() !== '')
+    if (hasBoundList) {
+      const extraName = String(p.addKeyword || '').trim()
+      if (!extraName) return
+      const pendingExtra = searchPersons(p, extraName)
+      const seqExtra = p._seq
+      const listExtra = await pendingExtra
+      if (p._seq !== seqExtra || String(p.addKeyword || '').trim() !== extraName) return
+      const exactExtra = (listExtra || []).filter(item => item.userName === extraName)
+      if (exactExtra.length === 1) {
+        p.source = PERSON_SOURCE.MANUAL
+        bindPerson(p, exactExtra[0])
+      }
+      return
+    }
+
     const name = String(p.name || '').trim()
     if (!name || p.userId) return
     const pending = searchPersons(p, name)
@@ -1827,12 +2135,82 @@
 
   /**
    * 提交前确认责任人已绑定到真实账号 —— 本页派发的**唯一前置条件**。
+   * - 消防设施隐患：走固定接收人专责通道，豁免检查点责任人校验；
+   * - 常规隐患：校验多责任人列表（及输入框内待确认的追加姓名）均已匹配系统账号。
    * @returns {Promise<string>} '' = 通过；非空 = 直接展示给用户的原因
    */
   async function ensureAssigneeResolved() {
+    if (typeof isFireHazardMode !== 'undefined' && isFireHazardMode && isFireHazardMode.value === true) {
+      if (typeof resolveFireHazardAssignees === 'function') {
+        try {
+          await resolveFireHazardAssignees()
+        } catch (e) {
+          // 离线或无权限时交由后端按固定手机号落库
+        }
+      }
+      return ''
+    }
+
     const p = persons.value[P_ASSIGNEE]
+    const listRef = Array.isArray(p.assignees) ? p.assignees : []
+
+    if (listRef.length > 0) {
+      for (let i = 0; i < listRef.length; i++) {
+        const entry = listRef[i]
+        if (!entry) continue
+        if (entry.userId !== null && entry.userId !== undefined && String(entry.userId).trim() !== '') continue
+        const targetName = String(entry.userName || '').trim()
+        if (!targetName) continue
+        const pendingItem = searchPersons(p, targetName)
+        const seqItem = p._seq
+        const candidates = await pendingItem
+        if (p._seq !== seqItem) {
+          return '检查点或责任人已变更，请核对后重新提交'
+        }
+        const exactItem = (candidates || []).filter(item => item.userName === targetName)
+        if (exactItem.length === 1) {
+          entry.userId = String(exactItem[0].userId)
+          if (!entry.phonenumber && exactItem[0].phonenumber) entry.phonenumber = exactItem[0].phonenumber
+        } else {
+          p.dropdown = true
+          return exactItem.length > 1
+            ? '「' + targetName + '」匹配到 ' + exactItem.length + ' 位人员，请先移除该标签后从下拉列表中选择准确的责任人。'
+            : '未找到「' + targetName + '」对应的系统账号，请先移除该标签后重新选择责任人。'
+        }
+      }
+
+      const extraKw = String(p.addKeyword || '').trim()
+      if (extraKw) {
+        const pendingExtra = searchPersons(p, extraKw)
+        const seqExtra = p._seq
+        const extraCandidates = await pendingExtra
+        if (p._seq !== seqExtra || String(p.addKeyword || '').trim() !== extraKw) {
+          return '检查点或责任人已变更，请核对后重新提交'
+        }
+        const exactExtra = (extraCandidates || []).filter(item => item.userName === extraKw)
+        if (exactExtra.length === 1) {
+          p.source = PERSON_SOURCE.MANUAL
+          bindPerson(p, exactExtra[0])
+        } else {
+          p.dropdown = true
+          return exactExtra.length > 1
+            ? '「' + extraKw + '」匹配到 ' + exactExtra.length + ' 位人员，请从下拉列表中选择要添加的责任人，或清空输入框后再提交。'
+            : '未找到「' + extraKw + '」对应的系统账号，请从下拉列表中选择或清空输入框后再提交。'
+        }
+      }
+
+      const validAssignees = listRef.filter(
+        item => item && item.userId !== null && item.userId !== undefined && String(item.userId).trim() !== ''
+      )
+      if (validAssignees.length > 0) {
+        p.name = validAssignees[0].userName || ''
+        p.userId = String(validAssignees[0].userId)
+        return ''
+      }
+    }
+
     const name = String(p.name || '').trim()
-    if (!name) return '请填写责任人姓名'
+    if (!name) return p.userId ? '' : '请填写责任人姓名'
     if (p.userId) return ''
 
     const pending = searchPersons(p, name)
@@ -2025,6 +2403,11 @@
       activeCheckpointId.value = resolvedId
       showCheckpointModal.value = true
     } catch (error) {
+      uni.hideLoading()
+      if (isGridScopeForbiddenError(error)) {
+        await handleOutOfScopeIntercept(error, false)
+        return
+      }
       const message =
         typeof error === 'string' || typeof error === 'number' ? String(error) : error && error.message ? error.message : ''
       uni.showToast({ title: message || '无权限扫描该学院检查点', icon: 'none' })
@@ -2094,17 +2477,97 @@
     }
   }
 
-  /** 将检查点返回的人员信息写入表单。 */
+  /** 将检查点返回的人员信息写入表单（支持检查点关联多个检查点负责人）。 */
   function applyPersonFromCheckpoint(cp, p, force) {
     if (!cp || !p) return
-    // 三个角色在检查点返回体里的字段名各不相同，这里显式分支而不是拼 key 名 ——
-    // 组合式里没有 this，拼出来的 key 要去索引一个类型化的对象，容易在编译期出错
+
+    if (p.type === 'assignee') {
+      const owners = []
+      if (Array.isArray(cp.responsibleUsers) && cp.responsibleUsers.length > 0) {
+        for (let i = 0; i < cp.responsibleUsers.length; i++) {
+          const item = cp.responsibleUsers[i]
+          if (!item || typeof item !== 'object') continue
+          const uid = item.userId !== undefined && item.userId !== null && String(item.userId).trim() !== ''
+            ? item.userId
+            : null
+          const uname = String(item.userName || '').trim()
+          const uphone = String(item.phonenumber || '').trim()
+          if (uid !== null || uname) {
+            owners.push({ userId: uid, userName: uname, phonenumber: uphone })
+          }
+        }
+      } else {
+        const rawIdText = cp.responsibleUserId !== undefined && cp.responsibleUserId !== null
+          ? String(cp.responsibleUserId).trim()
+          : ''
+        const rawNameText = String(cp.responsibleUserName || '').trim()
+        const isMulti = rawIdText.indexOf(',') >= 0 || /[,，、;；]/.test(rawNameText)
+        if (isMulti) {
+          const idParts = rawIdText ? rawIdText.split(/[,，、;；]/).map(s => s.trim()).filter(Boolean) : []
+          const nameParts = rawNameText ? rawNameText.split(/[,，、;；]/).map(s => s.trim()).filter(Boolean) : []
+          const count = Math.max(idParts.length, nameParts.length)
+          for (let j = 0; j < count; j++) {
+            owners.push({
+              userId: idParts[j] || null,
+              userName: nameParts[j] || '',
+              phonenumber: ''
+            })
+          }
+        } else if (rawIdText !== '' || rawNameText !== '') {
+          owners.push({
+            userId: rawIdText !== '' ? cp.responsibleUserId : null,
+            userName: rawNameText,
+            phonenumber: ''
+          })
+        }
+      }
+
+      const currentName = String(p.name || '').trim()
+      const hasManualList = Array.isArray(p.assignees) && p.assignees.some(a => a && a.source === PERSON_SOURCE.MANUAL)
+      const isUserTyped = p.source === PERSON_SOURCE.MANUAL || hasManualList
+      const shouldKeepManual = isUserTyped && (currentName || (Array.isArray(p.assignees) && p.assignees.length > 0)) && !force
+      if (shouldKeepManual) return
+
+      if (!force && owners.length === 0) return
+
+      if (p._timer) clearTimeout(p._timer)
+      if (p._blurTimer) clearTimeout(p._blurTimer)
+      p._timer = null
+      p._blurTimer = null
+      p._seq = (p._seq || 0) + 1
+
+      const nextAssignees = []
+      for (let k = 0; k < owners.length; k++) {
+        const o = owners[k]
+        const hasUid = o.userId !== null && o.userId !== undefined && String(o.userId).trim() !== ''
+        if (hasUid || (owners.length > 1 && o.userName)) {
+          nextAssignees.push({
+            userId: hasUid ? String(o.userId).trim() : null,
+            userName: o.userName,
+            phonenumber: o.phonenumber || '',
+            source: PERSON_SOURCE.SCAN
+          })
+        }
+      }
+
+      const firstOwner = owners[0] || null
+      const firstHasUid = firstOwner && firstOwner.userId !== null && firstOwner.userId !== undefined && String(firstOwner.userId).trim() !== ''
+      p.assignees = nextAssignees
+      p.addKeyword = ''
+      p.name = firstOwner ? firstOwner.userName : ''
+      p.userId = firstHasUid ? firstOwner.userId : null
+      p.source = owners.length > 0 ? PERSON_SOURCE.SCAN : PERSON_SOURCE.EMPTY
+      p.candidates = []
+      p.searching = false
+      p.searched = false
+      p.dropdown = false
+      return
+    }
+
+    // 二级责任人 / 学院领导保持单人字段写入
     let scanName = ''
     let rawUserId = null
-    if (p.type === 'assignee') {
-      scanName = String(cp.responsibleUserName || '').trim()
-      rawUserId = cp.responsibleUserId
-    } else if (p.type === 'secondary') {
+    if (p.type === 'secondary') {
       scanName = String(cp.responsibleLevel2UserName || '').trim()
       rawUserId = cp.responsibleLevel2UserId
     } else {
@@ -2133,8 +2596,6 @@
     p.userId = hasUserId ? rawUserId : null
 
     p.source = hasName || hasUserId ? PERSON_SOURCE.SCAN : PERSON_SOURCE.EMPTY
-    // 扫码结果覆盖本行时，顺手清掉该行未完成的手动检索状态，避免下拉里
-    // 还挂着上一个关键字的结果，让用户误以为扫码带来的人有多个候选。
     p.candidates = []
     p.searching = false
     p.searched = false
@@ -2206,7 +2667,7 @@
         // 程序带入视同"已选定"：清空关键字，面板展开时给全量候选
         issueKeyword.value = ''
         if (matched.desc === '消防设施隐患') {
-          fetchRepairmen()
+          resolveFireHazardAssignees()
         }
       }
     }
@@ -2478,7 +2939,7 @@
     }
     if (combinedDesc) {
       const current = taskDescription.value.trim()
-      if (current && current !== '无' && current.indexOf(combinedDesc) < 0) {
+      if (current && current !== '无' && current !== '无隐患' && current.indexOf(combinedDesc) < 0) {
         taskDescription.value = current + ' ' + combinedDesc
       } else {
         taskDescription.value = combinedDesc
@@ -2555,18 +3016,99 @@
 
   // ---------- 提交 ----------
   function buildPersonPayload() {
+    const fireMode = typeof isFireHazardMode !== 'undefined' && isFireHazardMode && isFireHazardMode.value === true
+    if (fireMode) {
+      const fixedList = (typeof fireAssignees !== 'undefined' && fireAssignees && Array.isArray(fireAssignees.value))
+        ? fireAssignees.value
+        : []
+      const resolvedIds = []
+      const phones = []
+      const structured = []
+      const names = []
+      for (let i = 0; i < fixedList.length; i++) {
+        const item = fixedList[i]
+        if (!item) continue
+        const uid = toUserIdValue(item.userId)
+        const uname = String(item.userName || '').trim()
+        const uphone = String(item.phonenumber || '').trim()
+        if (uid !== null) resolvedIds.push(String(uid))
+        if (uphone) phones.push(uphone)
+        if (uname) names.push(uname)
+        structured.push({
+          userId: uid,
+          userName: uname,
+          phonenumber: uphone
+        })
+      }
+      const firstFireId = resolvedIds.length > 0 ? toUserIdValue(resolvedIds[0]) : null
+      return {
+        chargePerson: firstFireId,
+        chargePersonName: names.join('、'),
+        chargeSecondPerson: null,
+        assigneeUserId: firstFireId,
+        assigneeUserIds: resolvedIds,
+        assignees: structured,
+        assigneePhones: phones,
+        skipCheckpointAssignees: true
+      }
+    }
+
     const primary = persons.value[P_ASSIGNEE]
     const secondary = persons.value[P_SECONDARY]
+    const secondaryId = secondary ? toUserIdValue(secondary.userId) : null
+    const rawList = Array.isArray(primary.assignees) ? primary.assignees : []
+    const boundList = rawList.filter(
+      item => item && item.userId !== null && item.userId !== undefined && String(item.userId).trim() !== ''
+    )
+
+    if (boundList.length > 0) {
+      const ids = []
+      const names = []
+      const phones = []
+      const structured = []
+      for (let j = 0; j < boundList.length; j++) {
+        const entry = boundList[j]
+        const idStr = String(entry.userId).trim()
+        if (ids.indexOf(idStr) >= 0) continue
+        ids.push(idStr)
+        const uid = toUserIdValue(idStr)
+        const uname = String(entry.userName || '').trim()
+        const uphone = String(entry.phonenumber || '').trim()
+        if (uname) names.push(uname)
+        if (uphone) phones.push(uphone)
+        structured.push({
+          userId: uid,
+          userName: uname,
+          phonenumber: uphone
+        })
+      }
+      const firstId = toUserIdValue(ids[0])
+      return {
+        chargePerson: firstId,
+        chargePersonName: names.join('、'),
+        chargeSecondPerson: secondaryId,
+        assigneeUserId: firstId,
+        assigneeUserIds: ids,
+        assignees: structured,
+        assigneePhones: phones,
+        skipCheckpointAssignees: false
+      }
+    }
+
     const primaryId = toUserIdValue(primary.userId)
-    const secondaryId = toUserIdValue(secondary.userId)
+    const primaryName = String(primary.name || '').trim()
 
     return {
       // 责任人（后端 Long；超安全整数的 ID 按字符串提交，由 Jackson 转 Long）
       chargePerson: primaryId,
-      chargePersonName: String(primary.name || '').trim(),
+      chargePersonName: primaryName,
       chargeSecondPerson: secondaryId,
-      // ★ 派发目标：必须是"责任人"本人 —— 只有这个字段决定任务落到谁手上
-      assigneeUserId: primaryId
+      // ★ 派发目标：兼容单责任人旧列 + 多待办人集合
+      assigneeUserId: primaryId,
+      assigneeUserIds: primaryId !== null ? [String(primary.userId).trim()] : [],
+      assignees: primaryId !== null ? [{ userId: primaryId, userName: primaryName, phonenumber: '' }] : [],
+      assigneePhones: [],
+      skipCheckpointAssignees: false
     }
   }
 
@@ -2583,8 +3125,8 @@
 
     return {
       checkpointId: checkpointId.value,
-      issueDesc: isNoHazard.value ? '无' : taskDescription.value.trim(),
-      issueSol: isNoHazard.value ? '无' : rectificationMeasures.value.trim(),
+      issueDesc: isNoHazard.value ? '无隐患' : taskDescription.value.trim(),
+      issueSol: isNoHazard.value ? '无隐患' : rectificationMeasures.value.trim(),
       issueLevel: isNoHazard.value && severityOptions.value.length ? severityOptions.value[0].key : levelCode,
       issueCategory: isNoHazard.value
         ? (issueTypeOptions.value.find(option => option.desc === '无隐患') || { code: '无隐患' }).code
@@ -2595,11 +3137,17 @@
       imageUrls: photos.value.map(photo => photo.url).join(','),
       deadlineTime: deadline.value,
       specialCheckId: specialCheckId.value ? String(specialCheckId.value) : 'null',
-      // 人员字段（替代老实现的 `...this.buildPersonPayload()`）
-      chargePerson: person.chargePerson,
-      chargePersonName: person.chargePersonName,
-      chargeSecondPerson: person.chargeSecondPerson,
+      // 人员字段（同时携带多待办人协议字段与旧版单列兼容字段）
+      chargePerson: person.chargePerson !== undefined ? person.chargePerson : null,
+      chargePersonName: person.chargePersonName !== undefined ? person.chargePersonName : '',
+      chargeSecondPerson: person.chargeSecondPerson !== undefined ? person.chargeSecondPerson : null,
       assigneeUserId: person.assigneeUserId,
+      assigneeUserIds: Array.isArray(person.assigneeUserIds)
+        ? person.assigneeUserIds
+        : (person.assigneeUserId ? [String(person.assigneeUserId)] : []),
+      assignees: Array.isArray(person.assignees) ? person.assignees : [],
+      assigneePhones: Array.isArray(person.assigneePhones) ? person.assigneePhones : [],
+      skipCheckpointAssignees: !isNoHazard.value && person.skipCheckpointAssignees === true,
       // 发布身份留痕（后端真实列 safety_issue.publish_role_key）。
       // ★ 不再带 targetRoleKey / formKey —— 带 targetRoleKey 会让后端按角色
       //   重新展开待办人，把「人员信息」里手选的责任人覆盖掉。
@@ -2701,7 +3249,10 @@
     }
     submitting = true
     try {
-      const needResolve = !persons.value[P_ASSIGNEE].userId
+      const needResolve = !isFireHazardMode.value &&
+        (!persons.value[P_ASSIGNEE].userId ||
+          Boolean(String(persons.value[P_ASSIGNEE].addKeyword || '').trim()) ||
+          persons.value[P_ASSIGNEE].assignees.some(item => item && !item.userId))
       if (needResolve) uni.showLoading({ title: '确认责任人...', mask: true })
       const personError = await ensureAssigneeResolved()
       if (needResolve) uni.hideLoading()
@@ -2711,9 +3262,10 @@
         return
       }
 
-      // 二级责任人 / 学院领导是选填，且其 userId 不参与派发（后端无对应列）——
-      // 只补齐界面上的「已匹配」状态，**不阻塞提交**，否则用户要为两个选填项多等两次请求。
-      resolveOptionalPersons()
+      // 二级责任人 / 学院领导是选填；消防设施隐患不推送检查点人员故无需解析
+      if (!isFireHazardMode.value) {
+        resolveOptionalPersons()
+      }
 
       // 软提示：该检查点已配置标签项，但当前检查内容未匹配到任何标签项。
       // 仅提示、不强制阻断（后端仍会做兜底校验）。
@@ -2751,6 +3303,11 @@
         if (draft.active()) uni.navigateBack()
       }, 800)
     } catch (e) {
+      uni.hideLoading()
+      if (isGridScopeForbiddenError(e)) {
+        await handleOutOfScopeIntercept(e, true)
+        return
+      }
       uni.showToast({ title: (e && e.message) || '任务提交失败', icon: 'none' })
     } finally {
       uni.hideLoading()
@@ -3478,6 +4035,116 @@
 
   .assignee-unmatched-tip {
     color: #a86a1f;
+  }
+
+  .fire-assignee-mode-tag {
+    padding: 4rpx 14rpx;
+    border-radius: 999rpx;
+    background-color: #fff4ed;
+    color: #c2410c;
+    font-size: 22rpx;
+    font-weight: 500;
+  }
+
+  .fire-assignee-box {
+    margin-top: 12rpx;
+    padding: 8rpx 20rpx;
+    border-radius: 16rpx;
+    background-color: #f8fbff;
+    border: 1rpx solid #d8e5f8;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fire-assignee-item {
+    padding: 18rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .fire-assignee-item--gap {
+    border-top: 1rpx solid #e8f0fc;
+  }
+
+  .fire-assignee-main {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fire-assignee-name {
+    font-size: 28rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .fire-assignee-badge {
+    margin-left: 12rpx;
+    padding: 2rpx 12rpx;
+    border-radius: 8rpx;
+    background-color: #eaf3ff;
+    color: #1d6df2;
+    font-size: 22rpx;
+  }
+
+  .fire-assignee-phone {
+    font-size: 26rpx;
+    color: #5f6b7d;
+  }
+
+  .assignee-chip-list {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-bottom: 12rpx;
+  }
+
+  .assignee-chip {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 10rpx 18rpx;
+    margin-right: 14rpx;
+    margin-bottom: 12rpx;
+    border-radius: 999rpx;
+    background-color: #eef5ff;
+    border: 1rpx solid #cfe0fc;
+  }
+
+  .assignee-chip--bound {
+    background-color: #eef5ff;
+    border-color: #cfe0fc;
+  }
+
+  .assignee-chip--pending {
+    background-color: #fff8eb;
+    border-color: #f5d69c;
+  }
+
+  .assignee-chip-name {
+    font-size: 26rpx;
+    color: #1d4ed8;
+    font-weight: 500;
+  }
+
+  .assignee-chip-remove {
+    margin-left: 10rpx;
+    width: 34rpx;
+    height: 34rpx;
+    border-radius: 50%;
+    background-color: rgba(29, 109, 242, 0.14);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .assignee-chip-remove-text {
+    font-size: 24rpx;
+    color: #1d4ed8;
+    line-height: 28rpx;
   }
 
   /* ========== 人员检索下拉（手动填写姓名 → 选中系统账号） ==========

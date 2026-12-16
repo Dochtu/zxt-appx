@@ -1,4 +1,5 @@
 /** 检查点归一化工具 */
+import { extractCheckpointOwners, formatAssigneeNames } from '@/utils/task-assignees'
 
 /** 依次尝试 keys，返回第一个非空值。 */
 export function firstOf(source, keys = [], fallback = '') {
@@ -43,7 +44,7 @@ const FIELD_ALIASES = {
   // physicalAddress（物理地址）同属需求文档 §4.1 的检索字段，按位置段纳入匹配。
   checkpointLocation: ['checkpointLocation', 'checkLocation', 'check_location', 'location', 'address', 'roomName', 'physicalAddress', 'physical_address'],
   pointPurposeId: ['pointPurposeId', 'point_purpose_id'],
-  pointPurpose: ['pointPurpose', 'point_purpose', 'pointDes', 'point_des'],
+  pointPurpose: ['pointPurpose', 'point_purpose', 'roomPurpose', 'room_purpose', 'pointDes', 'point_des'],
   pointLevelId: ['pointLevelId', 'point_level_id', 'level'],
 
   // —— 人员（对齐后台：责任人 / 二级责任人 / 学院领导）——
@@ -124,6 +125,21 @@ export function normalizeCheckpoint(raw = {}, fallback = {}) {
   // 这样「单位名称」既可被搜索命中，也能作为名称首段参与拼接，不会出现整段缺失。
   result.unitName = toPlainText(result.unitName).trim()
   if (!result.unitName) result.unitName = toPlainText(result.deptName).trim()
+
+  // —— 多检查点负责人归一化 ——
+  // 兼容结构化数组（responsibleUsers）、平行数组及逗号/顿号分隔字符串，
+  // 同时把单字符串展示名 responsibleUserName 统一为顿号拼接、单 ID 落到首位有效值。
+  const responsibleUsers = extractCheckpointOwners(source, base)
+  const responsibleUserIds = responsibleUsers.map(item => item.userId).filter(Boolean)
+  const formattedOwnerNames = formatAssigneeNames(responsibleUsers)
+  result.responsibleUsers = responsibleUsers
+  result.responsibleUserIds = responsibleUserIds
+  if (responsibleUserIds.length) {
+    result.responsibleUserId = responsibleUserIds[0]
+  }
+  if (formattedOwnerNames) {
+    result.responsibleUserName = formattedOwnerNames
+  }
 
   // 保留原始对象，便于兜底
   result._raw = source

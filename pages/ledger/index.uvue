@@ -19,8 +19,8 @@
     <app-header :inset-status-bar="true" />
 
     <view class="lg__filter">
-      <scroll-view class="lg__status-scroll" direction="horizontal">
-        <view class="lg__status-list">
+      <scroll-view class="lg__status-scroll" direction="horizontal" :show-scrollbar="false">
+        <view class="lg__status-list" :style="'width:' + statusListWidth">
           <view
             v-for="t in statusTabs"
             :key="t.key || 'all'"
@@ -175,6 +175,14 @@
   }
 
   const statusTabs = STATUS_TABS
+  const statusListWidth = computed(() => {
+    let total = 24
+    for (let i = 0; i < statusTabs.length; i += 1) {
+      const label = String((statusTabs[i] && statusTabs[i].label) || '')
+      total += Math.max(112, label.length * 26 + 60) + 16
+    }
+    return total + 'rpx'
+  })
   /** '' = 全部；其余为 type 入参 */
   const currentStatus = ref('')
   const rows = ref([])
@@ -371,6 +379,7 @@
     margin-right: 16rpx;
     border-radius: 999rpx;
     background-color: #f0f3f7;
+    flex-shrink: 0;
   }
 
   .lg__chip--on {
@@ -381,6 +390,7 @@
     font-size: 24rpx;
     color: #5f6b7d;
     line-height: 30rpx;
+    white-space: nowrap;
   }
 
   .lg__chip-text--on {

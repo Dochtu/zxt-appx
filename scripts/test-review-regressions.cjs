@@ -515,7 +515,9 @@ test('uploaded avatar keeps its local preview while the server URL is stored or 
   runtime.mockModule('@/api/login', {
     getInfo: () => new Promise(resolve => requests.push(resolve)),
     login() {},
-    logout() {}
+    logout() {},
+    selectLoginUnit() {},
+    switchLoginUnit() {}
   })
   runtime.mockModule('@/api/system/user', { cancelAccount() {} })
   runtime.mockModule('@/utils/push', { bindPushClientId: async () => {}, unbindPushClientId: async () => {} })
@@ -1102,7 +1104,7 @@ test('AI copy-only preserves the form and confirmation applies the recognized da
 })
 
 async function createFormRuntime(status = '0', options = {}) {
-  const runtime = createRuntime(options.uni || {})
+  const runtime = createRuntime(options.uni || {}, options.context || {})
   const forms = await runtime.moduleOf('@/utils/safety-forms')
   let failDetail = false
   let detailCalls = 0
@@ -1841,12 +1843,12 @@ test('inspection result switches preserve hazard details and send the selected b
   const page = vm.runInNewContext(result + payload + '\n;({setInspectionResult, buildIssueReportPayload})', env)
   page.setInspectionResult(true)
   const clean = page.buildIssueReportPayload()
-  assert.deepEqual([clean.issueCategory, clean.issueDesc, clean.issueSol, clean.issueLevel, clean.tagId, clean.isReported],
-    ['none', '无', '无', 'L', null, '0'])
+  assert.deepEqual([clean.issueCategory, clean.issueDesc, clean.issueSol, clean.issueLevel, clean.tagId],
+    ['none', '无隐患', '无隐患', 'L', null])
   page.setInspectionResult(false)
   const hazard = page.buildIssueReportPayload()
-  assert.deepEqual([hazard.issueCategory, hazard.issueDesc, hazard.issueSol, hazard.issueLevel, hazard.tagId, hazard.isReported],
-    ['fire', '通道堆物', '移走堆物', 'H', 'T1', '1'])
+  assert.deepEqual([hazard.issueCategory, hazard.issueDesc, hazard.issueSol, hazard.issueLevel, hazard.tagId],
+    ['fire', '通道堆物', '移走堆物', 'H', 'T1'])
 })
 
 
@@ -1975,7 +1977,7 @@ async function createUserRuntime(overrides = {}) {
   runtime.mockModule('pinia', { defineStore: (_, setup) => setup })
   runtime.mockModule('@/api/login', {
     getInfo: overrides.getInfo || (async () => ({ data: { user: { userId: 'A' }, roles: [] } })),
-    login() {}, logout: overrides.logout || (async () => {})
+    login() {}, logout: overrides.logout || (async () => {}), selectLoginUnit() {}, switchLoginUnit() {}
   })
   runtime.mockModule('@/api/system/user', { cancelAccount() {} })
   runtime.mockModule('@/utils/push', {
@@ -2365,26 +2367,32 @@ test('type loading exposes missing severity data as retryable failure', async ()
   assert.equal(context.severityOptions.value.length, 1)
 })
 
-test('grid worker hides zero-report toggle while keeping safety officer zero-report and historical readonly display', async () => {
+test('grid worker and safety officer both have unrestricted zero-report access and unified green submit button', async () => {
   const runtime = createRuntime()
   const forms = await runtime.moduleOf('@/utils/safety-forms')
-  assert.equal(forms.isZeroReportHiddenForRole('network_inspector'), true)
-  assert.equal(forms.isZeroReportHiddenForRole('grid_member'), true)
-  assert.equal(forms.isZeroReportHiddenForRole('school_grid_member'), true)
-  assert.equal(forms.isZeroReportHiddenForRole('ROLE_NETWORK_INSPECTOR'), true)
-  assert.equal(forms.isZeroReportHiddenForRole('safety_officer'), false)
-  assert.equal(forms.isZeroReportHiddenForRole(''), false)
+  for (const roleKey of [
+    'network_inspector',
+    'grid_member',
+    'school_grid_member',
+    'ROLE_NETWORK_INSPECTOR',
+    'safety_officer',
+    'school_safety_officer',
+    ''
+  ]) {
+    assert.equal(forms.isZeroReportHiddenForRole(roleKey), false, roleKey)
+  }
 
-  const emptyWithZero = { items: [], zeroReport: true }
-  const gridErrors = forms.validateSafetyForm('daily', emptyWithZero, { roleKey: 'network_inspector' })
-  assert.equal(gridErrors.length, 1)
-  assert.equal(gridErrors[0].key, 'items')
-  assert.equal(gridErrors[0].message, '请至少完成一次安全检查')
-  assert.equal(gridErrors[0].message.includes('零报告'), false)
+  for (const roleKey of ['network_inspector', 'safety_officer']) {
+    const uncheckedErrors = forms.validateSafetyForm('daily', { items: [], zeroReport: false }, { roleKey })
+    assert.equal(uncheckedErrors.length, 1)
+    assert.equal(uncheckedErrors[0].key, 'items')
+    assert.equal(uncheckedErrors[0].message, '请至少完成一次安全检查，或勾选零报告')
 
-  const officerErrors = forms.validateSafetyForm('daily', emptyWithZero, { roleKey: 'safety_officer' })
-  assert.equal(officerErrors.length, 0)
+    const zeroErrors = forms.validateSafetyForm('daily', { items: [], zeroReport: true }, { roleKey })
+    assert.equal(zeroErrors.length, 0)
+  }
 
+  // hiddenFieldKeys mechanism in app-safety-form-table still works when explicitly configured
   const tableSource = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
   const tableSetup = tableSource.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
     .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
@@ -2397,7 +2405,7 @@ test('grid worker hides zero-report toggle while keeping safety officer zero-rep
   const table = vm.runInNewContext(tableSetup + '\n;({ isFieldHidden, onToggleCheck })', {
     ...forms,
     ...checkRows,
-    dayKey: () => '2026-12-14',
+    dayKey: () => '2026-12-16',
     dayRange: () => ({}),
     ref: value => ({ value }),
     computed: getter => ({ get value() { return getter() } }),
@@ -2415,28 +2423,38 @@ test('grid worker hides zero-report toggle while keeping safety officer zero-rep
   assert.equal(tableProps.model.zeroReport, false)
   assert.equal(tableChanges.length, 0)
 
-  let submitCalls = 0
-  const notices = []
+  // Grid worker draft restore and submit keep zeroReport=true and serialize placeholder row
+  const submittedPayloads = []
   const pageRuntime = await createFormRuntime('0', {
-    submit: async () => { submitCalls += 1; return {} }
+    submit: async payload => {
+      submittedPayloads.push(structuredClone(payload))
+      return { formId: 'grid-zero-1', formStatus: '2', version: '1', clientSubmissionId: payload.clientSubmissionId }
+    }
   })
   pageRuntime.page.staticRoleKey = 'network_inspector'
-  pageRuntime.page.notify = message => notices.push(message)
+  pageRuntime.page.confirmToRecords = () => {}
   pageRuntime.page.confirmPeriodAlignment = async () => true
   pageRuntime.page.confirmAggregateReady = async () => true
   pageRuntime.page.model.zeroReport = true
   pageRuntime.page.onSaveDraft()
   pageRuntime.page.model.zeroReport = false
+  pageRuntime.page.model.items = []
   pageRuntime.page.restoreDraft()
-  assert.equal(pageRuntime.page.model.zeroReport, false)
+  assert.equal(pageRuntime.page.model.zeroReport, true)
+  assert.equal(pageRuntime.page.model.items.length, 1)
+  assert.equal(forms.isZeroReportPlaceholderRow(pageRuntime.page.model.items[0]), true)
 
-  pageRuntime.page.model.zeroReport = true
   await pageRuntime.page.onSubmit()
-  assert.equal(pageRuntime.page.model.zeroReport, false)
-  assert.equal(submitCalls, 0)
-  assert.deepEqual(notices, ['请至少完成一次安全检查'])
+  assert.equal(submittedPayloads.length, 1)
+  const sentJson = JSON.parse(submittedPayloads[0].contentJson)
+  assert.equal(sentJson.zeroReport, true)
+  assert.equal(sentJson.items.length, 1)
+  assert.equal(sentJson.items[0].point, '未填写')
+  assert.equal(sentJson.items[0].problem, '未填写')
+  assert.deepEqual(sentJson.issues, [])
 
   const roleSource = fs.readFileSync(path.join(root, 'components/app-safety-role-form/app-safety-role-form.uvue'), 'utf8')
+  assert.equal(roleSource.includes(':collapse-records="isDailyForm"'), true)
   const roleSetup = roleSource.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
     .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
   const roles = await runtime.moduleOf('@/utils/safety-role')
@@ -2465,21 +2483,16 @@ test('grid worker hides zero-report toggle while keeping safety officer zero-rep
     defineExpose() {}
   })
   const submitButton = { action: 'submit', label: '提交检查表', style: 'primary' }
-  assert.deepEqual([...roleForm.hiddenFieldKeys.value], ['zeroReport'])
-  assert.equal(roleForm.buttonClass(submitButton), 'srf__btn--primary')
-  assert.equal(roleForm.buttonLabel(submitButton), '提交检查表')
-
-  rolePage.formReadonly = true
-  assert.deepEqual([...roleForm.hiddenFieldKeys.value], [])
-  rolePage.model.zeroReport = false
-  assert.deepEqual([...roleForm.hiddenFieldKeys.value], ['zeroReport'])
-
-  roleProps.roleKey = 'safety_officer'
-  rolePage.formReadonly = false
-  rolePage.model.zeroReport = true
-  assert.deepEqual([...roleForm.hiddenFieldKeys.value], [])
-  assert.equal(roleForm.buttonClass(submitButton), 'srf__btn--success')
-  assert.equal(roleForm.buttonLabel(submitButton), '提交零报告')
+  for (const roleKey of ['network_inspector', 'safety_officer']) {
+    roleProps.roleKey = roleKey
+    rolePage.model.zeroReport = true
+    assert.deepEqual([...roleForm.hiddenFieldKeys.value], [])
+    assert.equal(roleForm.buttonClass(submitButton), 'srf__btn--success')
+    assert.equal(roleForm.buttonLabel(submitButton), '提交零报告')
+    rolePage.model.zeroReport = false
+    assert.equal(roleForm.buttonClass(submitButton), 'srf__btn--primary')
+    assert.equal(roleForm.buttonLabel(submitButton), '提交检查表')
+  }
 })
 
 test('aggregating inspection records into tables has no row or pagination cap', async () => {
@@ -2654,13 +2667,16 @@ test('daily table removes manual-add button, supports deleting auto check rows w
   await table.onOneKeyFill()
   assert.deepEqual(Array.from(model.items, r => r.recordId).sort(), ['T-2', 'T-3'])
 
-  // 删光记录后不自动取消零报告；取消零报告后表单判空不被 removedRecordIds 干扰
+  // 删光实质记录后保留零报告并自动补回 1 条本人「未填写」占位行；继续删除占位行则联动取消零报告
   table.onRemoveRow(dailyBlock, 0)
   table.onRemoveRow(dailyBlock, 0)
-  assert.equal(model.items.length, 0)
+  assert.equal(model.items.length, 1)
+  assert.equal(forms.isOwnZeroReportPlaceholderRow(model.items[0]), true)
   assert.equal(model.zeroReport, true)
   assert.equal(forms.isSafetyFormBlank(model), false)
-  model.zeroReport = false
+  table.onRemoveRow(dailyBlock, 0)
+  assert.equal(model.items.length, 0)
+  assert.equal(model.zeroReport, false)
   assert.equal(forms.isSafetyFormBlank(model), true)
 
   // 序列化不把 removedRecordIds 写入后端 contentJson
@@ -2668,7 +2684,7 @@ test('daily table removes manual-add button, supports deleting auto check rows w
   assert.equal(Object.prototype.hasOwnProperty.call(serialized, 'removedRecordIds'), false)
 })
 
-test('buildCheckRow preserves no-hazard flag and clears fallback level for 无隐患 tasks', async () => {
+test('buildCheckRow normalizes no-hazard problem and handle to 无隐患 and clears fallback level', async () => {
   const runtime = createRuntime()
   const { buildCheckRow } = await runtime.moduleOf('@/utils/safety-check-rows')
   const noHazardRow = buildCheckRow({
@@ -2679,10 +2695,13 @@ test('buildCheckRow preserves no-hazard flag and clears fallback level for 无�
     issueLevel: 'general',
     issueLevelDesc: '一般',
     issueDesc: '无',
+    issueSol: '',
     issueStatus: '2'
   })
   assert.equal(noHazardRow.noHazard, true)
   assert.equal(noHazardRow.level, '')
+  assert.equal(noHazardRow.problem, '无隐患')
+  assert.equal(noHazardRow.handle, '无隐患')
 
   const hazardRow = buildCheckRow({
     issueId: 'hz-1',
@@ -2690,10 +2709,13 @@ test('buildCheckRow preserves no-hazard flag and clears fallback level for 无�
     issueCategory: '消防安全',
     issueLevel: 'general',
     issueDesc: '灭火器过期',
+    issueSol: '立即更换',
     issueStatus: '0'
   })
   assert.equal(hazardRow.noHazard, undefined)
   assert.equal(hazardRow.level, 'general')
+  assert.equal(hazardRow.problem, '灭火器过期')
+  assert.equal(hazardRow.handle, '')
 })
 
 test('safety officer zeroReport has no record or hazard restrictions in validation, toggle, or aggregation', async () => {
@@ -2751,9 +2773,15 @@ test('safety officer zeroReport has no record or hazard restrictions in validati
   const tEmpty = mountTable(toggleEmpty)
   tEmpty.onToggleCheck('zeroReport')
   assert.equal(toggleEmpty.zeroReport, true)
+  assert.equal(toggleEmpty.items.length, 1)
+  assert.equal(forms.isOwnZeroReportPlaceholderRow(toggleEmpty.items[0]), true)
+  assert.equal(toggleEmpty.items[0].point, '未填写')
+  assert.equal(toggleEmpty.items[0].level, '未填写')
+  assert.equal(toggleEmpty.items[0].status, '未填写')
   assert.equal(tEmpty.changes.length, 1)
   tEmpty.onToggleCheck('zeroReport')
   assert.equal(toggleEmpty.zeroReport, false)
+  assert.equal(toggleEmpty.items.length, 0)
   assert.equal(tEmpty.changes.length, 2)
 
   const toggleHazard = forms.createSafetyFormModel('daily')
@@ -2761,18 +2789,1331 @@ test('safety officer zeroReport has no record or hazard restrictions in validati
   const tHazard = mountTable(toggleHazard)
   tHazard.onToggleCheck('zeroReport')
   assert.equal(toggleHazard.zeroReport, true)
+  assert.equal(toggleHazard.items.length, 1)
+  assert.equal(forms.isZeroReportPlaceholderRow(toggleHazard.items[0]), false)
   tHazard.onCellInput('items', 0, 'problem', { detail: { value: '新增隐患描述' } })
   assert.equal(toggleHazard.zeroReport, true)
 
-  // 5. applyDailyAggregate preserves zeroReport when merging subordinate rows
+  // 5. applyDailyAggregate strips own placeholder row while preserving zeroReport when merging subordinate rows
   const pageRuntime = await createFormRuntime('0')
   pageRuntime.page.staticRoleKey = 'safety_officer'
   pageRuntime.page.alert = () => {}
   pageRuntime.page.model.zeroReport = true
+  forms.syncZeroReportPlaceholderRows(pageRuntime.page.model)
+  assert.equal(pageRuntime.page.model.items.length, 1)
+  assert.equal(forms.isOwnZeroReportPlaceholderRow(pageRuntime.page.model.items[0]), true)
   pageRuntime.page.applyDailyAggregate({
     formCount: 1,
     rows: [{ sourceRecordId: 'sub-1', point: '实验楼', problem: '插座松动', level: 'general', source: '张网格' }]
   })
   assert.equal(pageRuntime.page.model.items.length, 1)
+  assert.equal(pageRuntime.page.model.items[0].source, '张网格')
   assert.equal(pageRuntime.page.model.zeroReport, true)
+})
+
+test('three-tier sorting orders hazards by severity and time, scanned no-hazard by time, and zero-report unfilled rows last', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const checkRows = await runtime.moduleOf('@/utils/safety-check-rows')
+  const exporter = await runtime.moduleOf('@/utils/safety-excel-export')
+
+  const placeholderA = forms.createZeroReportPlaceholderRow({ source: '张网格', sourceRowId: '101:0' })
+  const placeholderB = forms.createZeroReportPlaceholderRow({ source: '李网格', sourceRowId: '102:0' })
+  const noHazardEarly = {
+    recordId: 'nh-early', point: '一教', checkDate: '2026-12-16', checkTime: '08:30',
+    problem: '无隐患', level: '', handle: '无隐患', noHazard: true, status: '2'
+  }
+  const noHazardLate = {
+    recordId: 'nh-late', point: '二教', checkDate: '2026-12-16', checkTime: '11:20',
+    problem: '无隐患', level: '', handle: '无隐患', noHazard: true, status: '2'
+  }
+  const generalLate = {
+    recordId: 'hz-gen-late', point: '三教', checkDate: '2026-12-16', checkTime: '10:30',
+    problem: '灯管闪烁', level: 'general', status: '0'
+  }
+  const generalEarly = {
+    recordId: 'hz-gen-early', point: '四教', checkDate: '2026-12-16', checkTime: '08:00',
+    problem: '门锁松动', level: 'general', status: '0'
+  }
+  const ungradedHazard = {
+    recordId: 'hz-ungraded', point: '五教', checkDate: '2026-12-16', checkTime: '12:00',
+    problem: '墙皮脱落', level: '', status: '0'
+  }
+  const relativelyMajor = {
+    recordId: 'hz-rel', point: '食堂', checkDate: '2026-12-16', checkTime: '07:50',
+    problem: '地面湿滑', level: 'relatively_major', status: '1'
+  }
+  const major = {
+    recordId: 'hz-maj', point: '配电室', checkDate: '2026-12-16', checkTime: '09:10',
+    problem: '电缆老化', level: 'major', status: '0'
+  }
+  const especiallyMajor = {
+    recordId: 'hz-esp', point: '危化品库', checkDate: '2026-12-16', checkTime: '07:30',
+    problem: '消防通道锁闭', level: 'especially_major', status: '3'
+  }
+
+  const unsorted = [
+    placeholderA,
+    noHazardEarly,
+    generalEarly,
+    ungradedHazard,
+    placeholderB,
+    major,
+    noHazardLate,
+    relativelyMajor,
+    especiallyMajor,
+    generalLate
+  ]
+
+  const sorted = checkRows.sortRows(unsorted)
+  assert.deepEqual(
+    sorted.map(r => r.recordId || r.source),
+    [
+      'hz-esp',
+      'hz-maj',
+      'hz-rel',
+      'hz-gen-late',
+      'hz-gen-early',
+      'hz-ungraded',
+      'nh-late',
+      'nh-early',
+      '张网格',
+      '李网格'
+    ]
+  )
+
+  // Excel sheet preserves unchecked boxes for noHazard level='' and prints '未填写' for placeholder rows
+  const model = forms.createSafetyFormModel('daily')
+  model.items = [placeholderA, noHazardLate, especiallyMajor]
+  const sheet = exporter.buildSafetySheet('daily', model)
+  const dataRows = sheet.rows.filter(r => r.cells && r.cells[0] && r.cells[0].t === 'n')
+  assert.equal(dataRows[0].cells[1].v, '危化品库')
+  assert.equal(dataRows[1].cells[1].v, '二教')
+  assert.equal(dataRows[1].cells[5].v.includes('☑'), false)
+  assert.equal(dataRows[2].cells[1].v, '未填写')
+  assert.equal(dataRows[2].cells[5].v, '未填写')
+  assert.equal(dataRows[2].cells[9].v, '未填写')
+  assert.equal(dataRows[2].cells[10].v, '张网格')
+})
+
+test('subordinate summary retains grid zero-report unfilled rows while weekly and derived issue stats stay unpolluted', async () => {
+  const details = {
+    '101': {
+      contentJson: JSON.stringify({
+        formKey: 'daily',
+        zeroReport: true,
+        items: [{
+          zeroReportPlaceholder: true,
+          point: '未填写', checkDate: '未填写', checkTime: '未填写',
+          problem: '未填写', level: '未填写', handle: '未填写',
+          handler: '未填写', handleTime: '未填写', status: '未填写'
+        }]
+      })
+    },
+    '102': {
+      // 历史旧版网格员零报告（zeroReport === true 且 items 为空）
+      contentJson: JSON.stringify({
+        formKey: 'daily',
+        zeroReport: true,
+        items: []
+      })
+    },
+    '103': {
+      contentJson: JSON.stringify({
+        formKey: 'daily',
+        zeroReport: false,
+        items: [
+          {
+            recordId: 'T-NH', point: '图书馆一楼', checkDate: '2026-12-16', checkTime: '09:00',
+            problem: '无隐患', level: '', handle: '无隐患', noHazard: true, status: '2'
+          },
+          {
+            recordId: 'T-HZ', point: '化学实验楼', checkDate: '2026-12-16', checkTime: '08:30',
+            problem: '气瓶未固定', level: 'major', handle: '', handler: '赵老师', status: '0'
+          }
+        ]
+      })
+    }
+  }
+  const rows = [
+    { formId: '101', formStatus: '2', submitUserName: '张网格', submitTime: '2026-12-16 09:10:00' },
+    { formId: '102', formStatus: '2', submitUserName: '李网格', submitTime: '2026-12-16 09:20:00' },
+    { formId: '103', formStatus: '2', submitUserName: '王网格', submitTime: '2026-12-16 09:30:00' }
+  ]
+  const runtime = await createSummaryRuntime(
+    () => ({ rows, total: rows.length }),
+    id => details[id]
+  )
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const serialize = await runtime.moduleOf('@/utils/inspection-serialize')
+
+  const dailySummary = await runtime.summary.fetchDailySummaryFromSubordinates()
+  assert.equal(dailySummary.formCount, 3)
+  assert.equal(dailySummary.duplicates, 0)
+  assert.equal(dailySummary.rows.length, 4)
+  // 三段式排序：隐患置顶 → 扫码无隐患居中 → 未填写零报告置底
+  assert.equal(dailySummary.rows[0].point, '化学实验楼')
+  assert.equal(dailySummary.rows[0].source, '王网格')
+  assert.equal(dailySummary.rows[1].point, '图书馆一楼')
+  assert.equal(dailySummary.rows[1].noHazard, true)
+  assert.equal(dailySummary.rows[1].source, '王网格')
+  assert.equal(forms.isZeroReportPlaceholderRow(dailySummary.rows[2]), true)
+  assert.equal(forms.isZeroReportPlaceholderRow(dailySummary.rows[3]), true)
+  assert.deepEqual(
+    Array.from(dailySummary.rows.slice(2), r => r.source).sort(),
+    ['张网格', '李网格'].sort()
+  )
+
+  const dailyBlock = forms.getSafetyForm('daily').blocks[0]
+  assert.equal(forms.visibleTableColumns(dailyBlock, dailySummary.rows).some(c => c.key === 'source'), true)
+
+  // 安全员提交该汇总表：派生 issues[] 仅包含真实隐患，不含无隐患与未填写行；contentJson.items 保留全部 4 行
+  const officerModel = forms.createSafetyFormModel('daily')
+  officerModel.items = dailySummary.rows
+  officerModel.zeroReport = true
+  const derived = serialize.collectIssueReport('daily', officerModel)
+  assert.equal(derived.issues.length, 1)
+  assert.equal(derived.issues[0].point, '化学实验楼')
+  assert.equal(derived.issues[0].recordId, 'T-HZ')
+  const content = JSON.parse(serialize.serializeSafetyForm('daily', officerModel))
+  assert.equal(content.items.length, 4)
+  assert.equal(content.issues.length, 1)
+
+  // 安全总监周巡表汇总：严格排除「无隐患」与「未填写」行，且「未填写」不进入 checkScope
+  const weeklySummary = await runtime.summary.fetchWeeklySummaryFromSubordinates({
+    beginTime: '2026-12-14 00:00:00',
+    endTime: '2026-12-20 23:59:59'
+  })
+  assert.equal(weeklySummary.metrics.foundTotal, '1')
+  assert.equal(weeklySummary.metrics.majorCount, '1')
+  assert.equal(weeklySummary.metrics.generalCount, '0')
+  assert.equal(weeklySummary.issues.length, 1)
+  assert.equal(weeklySummary.issues[0].point, '化学实验楼')
+  assert.equal(weeklySummary.fields.checkScope.includes('未填写'), false)
+  assert.equal(weeklySummary.fields.checkScope.includes('图书馆一楼'), true)
+  assert.equal(weeklySummary.fields.checkScope.includes('化学实验楼'), true)
+})
+
+test('collapsed daily record card and detail sheet synchronize stats, no-hazard level display, and row deletion', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const checkRows = await runtime.moduleOf('@/utils/safety-check-rows')
+
+  const detailSource = fs.readFileSync(path.join(root, 'pages/safety/formDetail/index.uvue'), 'utf8')
+  assert.equal(detailSource.includes('collapse-records'), false)
+
+  const tableSource = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
+  assert.equal(tableSource.includes('class="sf-reccard"'), true)
+  assert.equal(tableSource.includes('class="sf-sheet"'), true)
+  const setup = tableSource.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+
+  let remoteRows = []
+  const model = forms.createSafetyFormModel('daily')
+  const props = {
+    formKey: 'daily',
+    model,
+    readonly: false,
+    editableRows: true,
+    preserveRecords: true,
+    hiddenFieldKeys: [],
+    collapseRecords: true
+  }
+  const changes = []
+  const table = vm.runInNewContext(
+    setup + '\n;({ isRecordCollapsed, recordSheetOpen, openRecordSheet, closeRecordSheet, recordSummary, cellText, cellLocked, rowsOf, onToggleCheck, onRemoveRow, loadCheckRows })',
+    {
+      ...forms,
+      ...checkRows,
+      fetchCheckRows: async () => ({ rows: remoteRows.map(r => ({ ...r })), error: false }),
+      dayKey: () => '2026-12-16',
+      dayRange: () => ({}),
+      ref: value => ({ value }),
+      computed: getter => ({ get value() { return getter() } }),
+      defineProps: () => props,
+      defineEmits: () => (_name, payload) => changes.push(payload),
+      watch() {},
+      onUnmounted() {},
+      defineExpose() {},
+      uni: { showToast() {} },
+      clearTimeout() {}
+    }
+  )
+  await flush()
+
+  const dailyBlock = forms.getSafetyForm('daily').blocks[0]
+  const levelCol = dailyBlock.columns.find(col => col.key === 'level')
+
+  // 1. 初始空态且收起表格
+  assert.equal(table.isRecordCollapsed.value, true)
+  assert.equal(table.recordSheetOpen.value, false)
+  assert.equal(table.recordSummary.value.hasSubstantive, false)
+  assert.equal(table.recordSummary.value.zeroReportSelected, false)
+  assert.equal(table.recordSummary.value.totalCount, 0)
+
+  // 2. 勾选零报告 → 生成 1 条「未填写」只读占位行，摘要卡切换为零报告提示
+  table.onToggleCheck('zeroReport')
+  assert.equal(table.recordSummary.value.hasSubstantive, false)
+  assert.equal(table.recordSummary.value.zeroReportSelected, true)
+  assert.equal(table.recordSummary.value.totalCount, 1)
+  assert.equal(table.cellLocked(model.items[0], dailyBlock.columns[0]), true)
+  assert.equal(table.cellText(levelCol, model.items[0]), '未填写')
+
+  // 3. 打开表格明细弹层，直接删除本人「未填写」占位行 → 自动取消零报告
+  table.openRecordSheet()
+  assert.equal(table.recordSheetOpen.value, true)
+  table.onRemoveRow(dailyBlock, 0)
+  assert.equal(model.zeroReport, false)
+  assert.equal(table.recordSummary.value.totalCount, 0)
+
+  // 4. 再次勾选零报告后，扫码同步进真实记录 → 自动移除本人占位行，保留零报告勾选态并按三段排序展示
+  table.onToggleCheck('zeroReport')
+  assert.equal(model.items.length, 1)
+  remoteRows = [
+    { recordId: 'NH-1', point: '图书馆', checkDate: '2026-12-16', checkTime: '09:00', problem: '无隐患', level: '', handle: '无隐患', noHazard: true, status: '2' },
+    { recordId: 'HZ-1', point: '实验楼', checkDate: '2026-12-16', checkTime: '08:00', problem: '插座损坏', level: 'general', handle: '', status: '0' }
+  ]
+  await table.loadCheckRows()
+  assert.equal(model.zeroReport, true)
+  assert.equal(model.items.length, 2)
+  assert.equal(model.items[0].recordId, 'HZ-1')
+  assert.equal(model.items[1].recordId, 'NH-1')
+  assert.equal(table.cellText(levelCol, model.items[1]), '无隐患')
+  assert.equal(table.recordSummary.value.hasSubstantive, true)
+  assert.equal(table.recordSummary.value.hazardCount, 1)
+  assert.equal(table.recordSummary.value.noHazardCount, 1)
+  assert.equal(table.recordSummary.value.unfilledCount, 0)
+
+  // 5. 并入下级网格员「未填写」汇总行后，摘要卡统计包含未填写胶囊；只读态仍可打开弹层回看
+  model.items.push(forms.createZeroReportPlaceholderRow({ source: '李网格', sourceRowId: '202:0' }))
+  assert.equal(table.recordSummary.value.unfilledCount, 1)
+  assert.equal(table.recordSummary.value.totalCount, 3)
+  table.closeRecordSheet()
+  assert.equal(table.recordSheetOpen.value, false)
+  props.readonly = true
+  table.openRecordSheet()
+  assert.equal(table.recordSheetOpen.value, true)
+})
+
+test('checkpoint normalizer and point-task candidates support multiple checkpoint owners', async () => {
+  const runtime = createRuntime()
+  const { normalizeCheckpoint } = await runtime.moduleOf('@/utils/checkpoint-normalizer')
+  const { buildAssigneeCandidates } = await runtime.moduleOf('@/utils/point-task-form')
+
+  const fromObjects = normalizeCheckpoint({
+    checkpointId: 'CP-1',
+    checkpointName: 'C204实验室',
+    responsibleUsers: [
+      { userId: 201, userName: '张三', phonenumber: '139 0000 0001' },
+      { userId: '202', nickName: '李四', phone: '13900000002' }
+    ]
+  })
+  assert.deepEqual([...fromObjects.responsibleUserIds], ['201', '202'])
+  assert.equal(fromObjects.responsibleUserId, '201')
+  assert.equal(fromObjects.responsibleUserName, '张三、李四')
+
+  const fromCsv = normalizeCheckpoint({
+    checkpointId: 'CP-2',
+    responsibleUserId: '301,302',
+    responsibleUserName: '王五,赵六'
+  })
+  assert.deepEqual([...fromCsv.responsibleUserIds], ['301', '302'])
+  assert.equal(fromCsv.responsibleUserId, '301')
+  assert.equal(fromCsv.responsibleUserName, '王五、赵六')
+
+  const candidates = buildAssigneeCandidates(fromObjects, { userId: '100', userName: '巡查员' })
+  assert.deepEqual(
+    Array.from(candidates, item => ({ id: item.userId, name: item.userName, key: item.roleKey })),
+    [
+      { id: '100', name: '巡查员', key: 'self' },
+      { id: '201', name: '张三', key: 'responsible' },
+      { id: '202', name: '李四', key: 'responsible' }
+    ]
+  )
+})
+
+test('publishtask routes fire facility hazards to fixed accounts and preserves multi-owner checkpoints when switching back', async () => {
+  const runtime = createRuntime()
+  const assigneesMod = await runtime.moduleOf('@/utils/task-assignees')
+  const source = fs.readFileSync(path.join(root, 'pages/work/publishtask/publishtask.uvue'), 'utf8')
+
+  const context = vm.createContext({
+    PERSON_SOURCE: { EMPTY: '', SCAN: 'scan', MANUAL: 'manual' },
+    clearTimeout() {},
+    fetchPersonCandidates: async kw => (kw === '王五' ? [{ userId: '103', userName: '王五', phonenumber: '13900000003' }] : []),
+    P_ASSIGNEE: 0,
+    P_SECONDARY: 1,
+    toUserIdValue: value => (value == null || value === '' ? null : (/^\d+$/.test(String(value)) ? Number(value) : String(value))),
+    isFireHazardMode: { value: false },
+    fireAssignees: { value: assigneesMod.createInitialFireAssignees() },
+    resolveFireHazardAssignees: async () => {}
+  })
+
+  for (const name of [
+    'createPerson', 'countBoundAssignees', 'hasBoundAssignees', 'removeAssigneeItem',
+    'applyPersonFromCheckpoint', 'searchPersons', 'selectPerson', 'bindPerson',
+    'bindPersonIfExactName', 'ensureAssigneeResolved', 'buildPersonPayload'
+  ]) {
+    const code = source.match(new RegExp('(?:async )?function ' + name + '\\([^]*?\\n  \\}'))[0]
+    vm.runInContext(code, context)
+  }
+
+  const primary = context.createPerson('assignee', '责任人', true, '')
+  const secondary = context.createPerson('secondary', '二级责任人', false, '')
+  context.persons = { value: [primary, secondary] }
+
+  // 1. 扫码带入检查点的多名负责人
+  const multiOwnerCp = {
+    responsibleUsers: [
+      { userId: '101', userName: '张三', phonenumber: '13900000001' },
+      { userId: '102', userName: '李四', phonenumber: '13900000002' }
+    ],
+    responsibleLevel2UserId: '109',
+    responsibleLevel2UserName: '陈主任'
+  }
+  context.applyPersonFromCheckpoint(multiOwnerCp, primary, true)
+  context.applyPersonFromCheckpoint(multiOwnerCp, secondary, true)
+  let payload = context.buildPersonPayload()
+  assert.deepEqual([...payload.assigneeUserIds], ['101', '102'])
+  assert.equal(payload.chargePersonName, '张三、李四')
+  assert.equal(payload.chargeSecondPerson, 109)
+  assert.equal(payload.skipCheckpointAssignees, false)
+
+  // 2. 手动追加第 3 位责任人并移除第 1 位责任人
+  context.selectPerson(primary, { userId: '103', userName: '王五', phonenumber: '13900000003' })
+  context.removeAssigneeItem(primary, 0)
+  payload = context.buildPersonPayload()
+  assert.deepEqual([...payload.assigneeUserIds], ['102', '103'])
+  assert.equal(payload.chargePersonName, '李四、王五')
+
+  // 3. 切换为「消防设施隐患」：即使尚未解析出 userId 也可放行提交，携带两个固定手机号并跳过检查点原负责人
+  assert.equal(assigneesMod.isFireFacilityHazard('消防设施隐患', false), true)
+  assert.equal(assigneesMod.isFireFacilityHazard('消防设施隐患', true), false)
+  context.isFireHazardMode.value = true
+  assert.equal(await context.ensureAssigneeResolved(), '')
+  let firePayload = context.buildPersonPayload()
+  assert.equal(firePayload.chargePersonName, '刘泽宁、王松')
+  assert.deepEqual([...firePayload.assigneePhones], ['13832378571', '18032044475'])
+  assert.equal(firePayload.chargeSecondPerson, null)
+  assert.equal(firePayload.skipCheckpointAssignees, true)
+
+  // 按手机号精确匹配（排除同名但不同手机号的干扰账号）
+  context.fireAssignees.value = assigneesMod.matchFixedFireAssignees([
+    { userId: '888', userName: '刘泽宁', phonenumber: '13999999999' },
+    { userId: '901', userName: '刘泽宁', phonenumber: '138 3237 8571' },
+    { userId: '902', nickName: '王松', phonenumber: '18032044475' }
+  ])
+  firePayload = context.buildPersonPayload()
+  assert.deepEqual([...firePayload.assigneeUserIds], ['901', '902'])
+  assert.equal(firePayload.assigneeUserId, 901)
+  assert.equal(firePayload.chargePerson, 901)
+  assert.equal(firePayload.skipCheckpointAssignees, true)
+
+  // 4. 切回常规隐患类型：原先检查点关联的李四、王五及二级责任人无损恢复
+  context.isFireHazardMode.value = false
+  const restored = context.buildPersonPayload()
+  assert.deepEqual([...restored.assigneeUserIds], ['102', '103'])
+  assert.equal(restored.chargePersonName, '李四、王五')
+  assert.equal(restored.chargeSecondPerson, 109)
+  assert.equal(restored.skipCheckpointAssignees, false)
+})
+
+test('shared multi-assignee tasks update status and permissions globally once any one assignee completes', async () => {
+  const runtime = createRuntime()
+  const taskDetail = await runtime.moduleOf('@/utils/task-detail')
+  const taskList = await runtime.moduleOf('@/utils/task-list')
+  const linkage = await runtime.moduleOf('@/utils/task-form-linkage')
+  const verify = await runtime.moduleOf('@/utils/task-verify')
+  const checkRows = await runtime.moduleOf('@/utils/safety-check-rows')
+
+  const rawSharedTask = {
+    issueId: 'FIRE-100',
+    issueStatus: '0',
+    issueCategoryDesc: '消防设施隐患',
+    issueDesc: '消火栓水带破损',
+    issueSol: '更换水带',
+    issueLevel: 'H',
+    creatorUserId: '100',
+    discoverUserName: '张巡查',
+    assigneeUserIds: ['901', '902'],
+    assignees: [
+      { userId: '901', userName: '刘泽宁', phonenumber: '13832378571' },
+      { userId: '902', userName: '王松', phonenumber: '18032044475' }
+    ]
+  }
+
+  // 1. 未处理阶段：两位共同待办人均可去完成，发起人与无关账号不可去完成
+  const normalizedListRow = taskList.normalizeTask(rawSharedTask, 0)
+  assert.deepEqual([...normalizedListRow.assigneeUserIds], ['901', '902'])
+  assert.equal(normalizedListRow.chargePersonName, '刘泽宁、王松')
+  assert.equal(taskDetail.canCompleteTask(normalizedListRow, { userId: '901' }), true)
+  assert.equal(taskDetail.canCompleteTask(normalizedListRow, { userId: '902' }), true)
+  assert.equal(taskDetail.canCompleteTask(normalizedListRow, { userId: '100' }), false)
+  assert.equal(taskDetail.canCompleteTask(normalizedListRow, { userId: '999' }), false)
+  assert.equal(checkRows.buildCheckRow(normalizedListRow).handler, '刘泽宁、王松')
+
+  // 2. 王松（902）提交整改后：整条任务变为待审核（1），刘泽宁（901）与王松（902）均不可再重复完成
+  const handledByWang = {
+    ...rawSharedTask,
+    issueStatus: '1',
+    handleUserId: '902',
+    handleUserName: '王松',
+    replyText: '已更换合格水带并复测水压',
+    replyImages: ['/profile/upload/2026/12/16/fixed.jpg'],
+    handleTime: '2026-12-16 10:30:00'
+  }
+  assert.equal(taskDetail.canCompleteTask(handledByWang, { userId: '901' }), false)
+  assert.equal(taskDetail.canCompleteTask(handledByWang, { userId: '902' }), false)
+
+  const detailView = taskDetail.normalizeTaskDetail(handledByWang)
+  assert.equal(detailView.statusText, '待审核')
+  assert.equal(detailView.assignee, '刘泽宁、王松')
+  assert.equal(detailView.reply.assignee, '王松')
+  assert.equal(checkRows.buildCheckRow(taskList.normalizeTask(handledByWang, 0)).handler, '王松')
+  assert.equal(linkage.resolveCardReviewer(detailView, { userId: '100' }).allowed, true)
+  assert.equal(linkage.resolveCardReviewer(detailView, { userId: '901' }).allowed, false)
+
+  // 3. 发起人审核通过 → 全员同步为已完成（2）；若审核驳回 → 回退待处理（0），两人均重新可办
+  const approved = verify.applyVerifyResult(detailView, verify.VERIFY_PASS, '验收合格')
+  assert.equal(approved.issueStatus, '2')
+  assert.equal(taskDetail.canCompleteTask(approved, { userId: '901' }), false)
+  assert.equal(taskDetail.canCompleteTask(approved, { userId: '902' }), false)
+
+  const rejected = verify.applyVerifyResult(detailView, verify.VERIFY_REJECT, '照片不清晰，请补拍')
+  assert.equal(rejected.issueStatus, '0')
+  assert.equal(taskDetail.canCompleteTask(rejected, { userId: '901' }), true)
+  assert.equal(taskDetail.canCompleteTask(rejected, { userId: '902' }), true)
+
+  // 4. 多人检查点中发起人（101）恰好是共同负责人之一（[101, 102]）：本人办免审，另一位办走发起人审核
+  const coOwnedByCreator = {
+    issueId: 'CP-MULTI-1',
+    issueStatus: '0',
+    creatorUserId: '101',
+    assigneeUserIds: ['101', '102']
+  }
+  assert.equal(linkage.resolveVerifyMode(coOwnedByCreator, { actorUserId: '101' }), 'none')
+  assert.equal(linkage.resolveVerifyMode(coOwnedByCreator, { actorUserId: '102' }), 'creator')
+  assert.equal(linkage.resolveVerifyMode(coOwnedByCreator), 'creator')
+  const handledByOther = { ...coOwnedByCreator, issueStatus: '1', handleUserId: '102' }
+  assert.equal(linkage.resolveCardReviewer(handledByOther, { userId: '101' }).allowed, true)
+})
+
+test('taskReply intercepts tasks already completed by a co-assignee and syncs local cache', async () => {
+  const source = fs.readFileSync(path.join(root, 'pages/taskReply/index.uvue'), 'utf8')
+  const setup = source.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1].replace(/^\s*import .*$/gm, '')
+  const runtime = createRuntime({
+    env: { USER_DATA_PATH: '/saved' },
+    getFileSystemManager: () => ({ copyFile: opts => opts.success(), unlink: () => {} })
+  })
+  const helper = await runtime.moduleOf('@/utils/field-draft')
+  const taskDetail = await runtime.moduleOf('@/utils/task-detail')
+
+  let initPage
+  let navigatedBack = 0
+  let badgeRefreshed = 0
+  const dialogs = []
+  const cachedSnapshots = []
+  let remoteDetail = {
+    issueId: 'FIRE-200',
+    issueStatus: '0',
+    issueCategoryDesc: '消防设施隐患',
+    assigneeUserIds: ['901', '902']
+  }
+
+  const page = vm.runInNewContext(setup + '\n;({ replyText, photos, submitReply, loadTask })', {
+    ref: value => ({ value }),
+    computed: getter => ({ get value() { return getter() } }),
+    ...helper,
+    getIssueDetail: async () => remoteDetail,
+    getCachedTaskDetail: () => null,
+    cacheTaskDetail: item => { cachedSnapshots.push(item); return 'FIRE-200' },
+    normalizeTaskDetail: taskDetail.normalizeTaskDetail,
+    handleIssue: async () => {
+      remoteDetail = {
+        ...remoteDetail,
+        issueStatus: '1',
+        handleUserId: '901',
+        handleUserName: '刘泽宁',
+        replyText: '已修复消火栓'
+      }
+      throw Object.assign(new Error('该任务已由刘泽宁提交处理'), { statusCode: 409 })
+    },
+    alertDialog: opts => { dialogs.push(opts); return Promise.resolve(true) },
+    updateBadgeCount: () => { badgeRefreshed += 1 },
+    notifyCheckRowsRefresh: () => {},
+    onLoad(cb) { initPage = cb }, onShow() {}, onHide() {}, onUnload() {},
+    setTimeout: cb => cb(), clearTimeout() {},
+    getSessionVersion: () => 1,
+    createSessionChangedError: () => new Error('session'),
+    buildWatermarkPayload: () => '',
+    uni: {
+      showToast() {},
+      pageScrollTo() {},
+      showLoading() {},
+      hideLoading() {},
+      navigateBack: () => { navigatedBack += 1 }
+    }
+  })
+
+  initPage({ issueId: 'FIRE-200' })
+  await flush()
+  page.replyText.value = '王松准备提交的整改说明'
+  page.photos.value = [{ id: 'p1', path: '/saved/a.jpg', url: 'https://example.com/a.jpg', status: 'uploaded' }]
+  page.submitReply()
+  await flush()
+  await flush()
+
+  assert.equal(dialogs.length, 1)
+  assert.ok(dialogs[0].content.includes('刘泽宁'))
+  assert.ok(dialogs[0].content.includes('待审核'))
+  assert.equal(badgeRefreshed, 1)
+  assert.equal(navigatedBack, 1)
+  assert.equal(cachedSnapshots[cachedSnapshots.length - 1].issueStatus, '1')
+})
+
+test('selectable checkpoint pagination accepts RuoYi TableDataInfo without pageNum and pageSize', async () => {
+  const runtime = createRuntime()
+  const auth = await runtime.moduleOf('@/utils/auth')
+  auth.setCredentials('access-token', 'refresh-token')
+  const { getSelectableCheckpointPage } = await runtime.moduleOf('@/api/checkpoint')
+
+  const p1 = getSelectableCheckpointPage('理科', 1, 30)
+  await flush()
+  runtime.requests.shift().success({
+    statusCode: 200,
+    data: {
+      code: 200,
+      msg: '查询成功',
+      rows: Array.from({ length: 30 }, (_, idx) => ({ checkpointId: 'cp-' + (idx + 1), pointName: 'C' + (idx + 1) })),
+      total: 45
+    }
+  })
+  const res1 = await p1
+  assert.equal(res1.list.length, 30)
+  assert.equal(res1.hasMore, true)
+
+  const p2 = getSelectableCheckpointPage('理科', 2, 30)
+  await flush()
+  runtime.requests.shift().success({
+    statusCode: 200,
+    data: {
+      code: 200,
+      msg: '查询成功',
+      rows: Array.from({ length: 15 }, (_, idx) => ({ checkpointId: 'cp-' + (idx + 31), pointName: 'C' + (idx + 31) })),
+      total: 45
+    }
+  })
+  const res2 = await p2
+  assert.equal(res2.list.length, 15)
+  assert.equal(res2.hasMore, false)
+
+  // 服务端显式返回了不匹配的 pageNum（防旧服务忽略分页参数）时仍准确拦截
+  const pMismatch = getSelectableCheckpointPage('理科', 2, 30)
+  await flush()
+  runtime.requests.shift().success({
+    statusCode: 200,
+    data: {
+      code: 200,
+      pageNum: 1,
+      pageSize: 30,
+      rows: [{ checkpointId: 'cp-1' }],
+      total: 45
+    }
+  })
+  await assert.rejects(pMismatch, /检查点分页响应异常/)
+})
+
+test('grid-scope tri-state checklist maps 9/10-column rows in backend order, expands multi-hazard points, appends extra tasks, and isolates weekly stats', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const serialize = await runtime.moduleOf('@/utils/inspection-serialize')
+  const gridScope = await runtime.moduleOf('@/utils/safety-grid-scope')
+  const summaryMod = await runtime.moduleOf('@/utils/safety-daily-summary')
+
+  const sampleScopeItems = [
+    {
+      assignedUserId: '2120469836208488448',
+      assignedUserName: '刘冠军',
+      checkpointId: 'cp-1001',
+      pointName: 'C204实验室',
+      unitName: '软件学院',
+      buildingName: '理科群1号楼',
+      roomNum: 'C204',
+      roomPurpose: '实验室',
+      responsibleName: '张三、李四',
+      responsibleUsers: [
+        { userId: '201', userName: '张三', phonenumber: '13900000001' },
+        { userId: '202', userName: '李四', phonenumber: '13900000002' }
+      ],
+      checkMode: 'SCANNED_HAZARD',
+      scanned: true,
+      hasHazard: true,
+      scanTime: '2026-12-16 10:15:20',
+      issueId: '1865000000000000001',
+      resultText: '消火栓箱门损坏',
+      issues: [
+        {
+          issueId: '1865000000000000001',
+          issueDesc: '消火栓箱门损坏',
+          issueCategory: 'M',
+          issueLevel: 'H',
+          issueLevelDesc: '重大隐患',
+          issueStatus: '1',
+          handleRemark: '已更换箱门并复检',
+          handleTime: '2026-12-16 11:20:00',
+          discoverTime: '2026-12-16 10:15:20',
+          assigneeNames: '刘泽宁、王松',
+          handleUserName: '刘泽宁'
+        },
+        {
+          issueId: '1865000000000000002',
+          issueDesc: '插排私拉乱接',
+          issueCategory: 'E',
+          issueLevel: 'L',
+          issueLevelDesc: '一般隐患',
+          issueStatus: '0',
+          handleRemark: '要求立即拆除',
+          handleTime: '',
+          discoverTime: '2026-12-16 10:18:00',
+          assigneeNames: '张三、李四',
+          handleUserName: ''
+        }
+      ]
+    },
+    {
+      assignedUserId: '2120469836527255552',
+      assignedUserName: '贾海涛',
+      checkpointId: 'cp-1002',
+      pointName: '508',
+      unitName: '软件学院',
+      buildingName: '诚朴园3号楼',
+      roomNum: '508',
+      roomPurpose: '宿舍',
+      responsibleName: '吕昕岩',
+      checkMode: 'UNSCANNED',
+      scanned: false,
+      hasHazard: false,
+      scanTime: null,
+      issueId: null,
+      resultText: '零报告'
+    },
+    {
+      assignedUserId: '2120469836208488448',
+      assignedUserName: '刘冠军',
+      checkpointId: 'cp-1003',
+      pointName: '201',
+      unitName: '软件学院',
+      buildingName: '崇实园9号楼',
+      roomNum: '201',
+      roomPurpose: '宿舍',
+      responsibleName: '吕昕岩',
+      checkMode: 'SCANNED_SAFE',
+      scanned: true,
+      hasHazard: false,
+      scanTime: '2026-12-16T08:30:12',
+      issueId: '1865000000000000003',
+      resultText: '无隐患'
+    }
+  ]
+
+  // 1. 角色参数归一
+  assert.equal(gridScope.normalizeScopeRoleKey('network_inspector'), 'grid_member')
+  assert.equal(gridScope.normalizeScopeRoleKey('school_grid_member'), 'grid_member')
+  assert.equal(gridScope.normalizeScopeRoleKey('safety_officer'), 'safety_officer')
+
+  // 2. 初始未勾选零报告时：未检查点位处于「待检查（UNSCANNED_PENDING）」态，而非默认自动变成零报告
+  const initialCards = sampleScopeItems.map(pt => gridScope.normalizeScopePointCard(pt))
+  const initialSummary = gridScope.computeScopeSummary(initialCards)
+  assert.equal(initialSummary.totalCount, 3)
+  assert.equal(initialSummary.scannedHazardCount, 1)
+  assert.equal(initialSummary.scannedSafeCount, 1)
+  assert.equal(initialSummary.scannedCount, 2)
+  assert.equal(initialSummary.zeroReportCount, 0)
+  assert.equal(initialSummary.pendingCount, 1)
+  assert.equal(initialSummary.handledCount, 2)
+
+  const initialRows = gridScope.buildRowsFromScopePoints(initialCards, { roleKey: 'network_inspector' })
+  assert.equal(initialRows.length, 4)
+  assert.equal(initialRows[2].point, '软件学院·诚朴园3号楼·508')
+  assert.equal(initialRows[2].unscannedPending, true)
+  assert.equal(initialRows[2].unscannedZero, undefined)
+  assert.equal(initialRows[2].problem, '')
+
+  // 存在未处理（待检查）点位时，强校验拦截提交并指出未处理的检查点
+  const pendingModel = forms.createSafetyFormModel('daily')
+  pendingModel.scopeConfigured = true
+  pendingModel.scopePoints = initialCards
+  pendingModel.scopeSummary = initialSummary
+  pendingModel.items = initialRows
+  const pendingErrors = forms.validateSafetyForm('daily', pendingModel, { roleKey: 'network_inspector' })
+  assert.equal(pendingErrors.length, 1)
+  assert.ok(pendingErrors[0].message.includes('还有 1 个检查点未处理'))
+  assert.ok(pendingErrors[0].message.includes('诚朴园3号楼·508'))
+
+  // 3. 用户主动通过「零报告」选择 cp-1002 后：该点位转为「零报告（UNSCANNED_ZERO）」，全覆盖校验通过
+  //    同时已现场检查过的 cp-1001 / cp-1003 即使误传入也会被 sanitizeZeroReportCheckpointIds 自动剔除
+  const cleanZeroIds = gridScope.sanitizeZeroReportCheckpointIds(['cp-1001', 'cp-1002', 'cp-1003', 'cp-not-exist'], sampleScopeItems)
+  assert.deepEqual([...cleanZeroIds], ['cp-1002'])
+
+  const cards = sampleScopeItems.map(pt => gridScope.normalizeScopePointCard(pt, { zeroReportCheckpointIds: cleanZeroIds }))
+  const summary = gridScope.computeScopeSummary(cards)
+  assert.equal(summary.totalCount, 3)
+  assert.equal(summary.scannedHazardCount, 1)
+  assert.equal(summary.scannedSafeCount, 1)
+  assert.equal(summary.zeroReportCount, 1)
+  assert.equal(summary.pendingCount, 0)
+  assert.equal(summary.handledCount, 3)
+  assert.equal(summary.progressPercent, 100)
+
+  const gridRows = gridScope.buildRowsFromScopePoints(cards, { roleKey: 'network_inspector' })
+  assert.equal(gridRows.length, 4)
+  // 第 1、2 行来自点位 1 的 2 条隐患
+  assert.equal(gridRows[0].point, '软件学院·理科群1号楼·C204')
+  assert.equal(gridRows[0].recordId, '1865000000000000001')
+  assert.equal(gridRows[0].level, 'major')
+  assert.equal(gridRows[0].status, '1')
+  assert.equal(gridRows[0].handler, '刘泽宁')
+  assert.equal(gridRows[0].handle, '已更换箱门并复检')
+  assert.equal(gridRows[1].recordId, '1865000000000000002')
+  assert.equal(gridRows[1].level, 'general')
+  assert.equal(gridRows[1].status, '0')
+  assert.equal(gridRows[1].handler, '张三、李四')
+  assert.equal(gridRows[1].handle, '')
+  // 第 3 行是点位 2（用户已勾选零报告），位置保持在点位 3 之前，不被重排置底
+  assert.equal(gridRows[2].point, '软件学院·诚朴园3号楼·508')
+  assert.equal(gridRows[2].problem, '零报告')
+  assert.equal(gridRows[2].handle, '零报告')
+  assert.equal(gridRows[2].handler, '吕昕岩')
+  assert.equal(gridRows[2].unscannedZero, true)
+  // 第 4 行是点位 3（无隐患）
+  assert.equal(gridRows[3].point, '软件学院·崇实园9号楼·201')
+  assert.equal(gridRows[3].problem, '无隐患')
+  assert.equal(gridRows[3].noHazard, true)
+  assert.equal(gridRows[3].source, '')
+
+  const dailyBlock = forms.getSafetyForm('daily').blocks[0]
+  assert.equal(forms.visibleTableColumns(dailyBlock, gridRows).length, 9)
+
+  // 4. 安全员视角自动点亮第 10 列「来源网格员」，且合并范围外通过「＋ 安全检查」新增的额外任务
+  const officerRows = gridScope.buildRowsFromScopePoints(cards, { roleKey: 'safety_officer' })
+  assert.equal(forms.visibleTableColumns(dailyBlock, officerRows).length, 10)
+  assert.equal(officerRows[0].source, '刘冠军')
+  assert.equal(officerRows[2].source, '贾海涛')
+
+  const mergedWithExtra = gridScope.mergeScopeAndExtraTaskRows(officerRows, [
+    // 同属固定点位的任务自动去重
+    { recordId: '1865000000000000001', checkpointId: 'cp-1001', point: 'C204', problem: '消火栓箱门损坏', level: 'major', status: '1' },
+    // 范围外额外点击「＋ 安全检查」新增的任务保留在固定点位之后
+    { recordId: 'EXTRA-9001', checkpointId: 'cp-extra-99', point: '软件学院·公共走廊·一楼', problem: '应急照明灯故障', level: 'relatively_major', status: '0' }
+  ])
+  assert.equal(mergedWithExtra.length, 5)
+  assert.equal(mergedWithExtra[2].checkpointId, 'cp-1002')
+  assert.equal(mergedWithExtra[3].checkpointId, 'cp-1003')
+  assert.equal(mergedWithExtra[4].recordId, 'EXTRA-9001')
+
+  // 5. 序列化与周巡表统计隔离：zeroReportCheckpointIds 随 contentJson 落盘，待检查/零报告/无隐患均不计入隐患数
+  const model = forms.createSafetyFormModel('daily')
+  model.scopeConfigured = true
+  model.zeroReportCheckpointIds = cleanZeroIds
+  model.zeroReport = true
+  model.scopePoints = cards
+  model.scopeSummary = summary
+  model.items = gridRows
+  assert.equal(forms.validateSafetyForm('daily', model, { roleKey: 'network_inspector' }).length, 0)
+  assert.equal(forms.isSafetyFormBlank(model), false)
+
+  const contentJson = serialize.serializeSafetyForm('daily', model)
+  const parsedPayload = JSON.parse(contentJson)
+  assert.equal(parsedPayload.scopePoints, undefined)
+  assert.equal(parsedPayload.scopeSummary, undefined)
+  assert.deepEqual(parsedPayload.zeroReportCheckpointIds, ['cp-1002'])
+  assert.equal(parsedPayload.items.length, 4)
+  assert.equal(parsedPayload.items[2].problem, '零报告')
+  assert.equal(parsedPayload.issues.length, 2)
+
+  // 6. 历史详情快照注入（兼容无 zeroReportCheckpointIds 的旧快照与带显式 zeroReportCheckpointIds 的草稿快照）及周巡指标隔离
+  const snapModel = forms.createSafetyFormModel('daily')
+  gridScope.applyScopeSnapshotToDailyModel(snapModel, {
+    submitRoleKey: 'safety_officer',
+    scopePoints: sampleScopeItems,
+    scopeSummary: { totalCount: 3, scannedHazardCount: 1, scannedSafeCount: 1, zeroReportCount: 1 }
+  })
+  assert.equal(snapModel.scopeConfigured, true)
+  assert.equal(snapModel.items.length, 4)
+  assert.equal(snapModel.items[2].unscannedZero, true)
+
+  const draftSnap = serialize.parseSafetyForm('daily', JSON.stringify({ formKey: 'daily', zeroReportCheckpointIds: [] }))
+  gridScope.applyScopeSnapshotToDailyModel(draftSnap, {
+    formStatus: '0',
+    submitRoleKey: 'network_inspector',
+    scopePoints: sampleScopeItems
+  })
+  assert.equal(draftSnap.items[2].unscannedPending, true)
+
+  const weekly = summaryMod.buildWeeklyMetrics(
+    [{ row: { formId: 'F-SCOPE-1', submitTime: '2026-12-16 18:00:00' }, model: snapModel }],
+    { startDate: '2026-12-14', endDate: '2026-12-20' }
+  )
+  assert.equal(weekly.metrics.foundTotal, '2')
+  assert.equal(weekly.metrics.majorCount, '1')
+  assert.equal(weekly.metrics.generalCount, '1')
+})
+
+test('daily form UI supports front-positioned safety check column, selectable zero-report checkpoints modal, full-coverage validation, and same-day overwrite', async () => {
+  const runtime = createRuntime()
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const checkRows = await runtime.moduleOf('@/utils/safety-check-rows')
+  const gridScope = await runtime.moduleOf('@/utils/safety-grid-scope')
+  const roles = await runtime.moduleOf('@/utils/safety-role')
+  const linkage = await runtime.moduleOf('@/utils/task-form-linkage')
+  const constants = await runtime.moduleOf('@/utils/inspection-constant')
+
+  // 1. 首屏进度卡保留查看检查表格入口；表格弹层内操作列紧跟检查地点之后，且提供选择零报告检查点弹层
+  const tableSource = fs.readFileSync(path.join(root, 'components/app-safety-form-table/app-safety-form-table.uvue'), 'utf8')
+  const collapsedCardTpl = tableSource.split('class="sf-reccard">')[1].split('<view v-else-if="block.type === \'table\'"')[0]
+  assert.equal(collapsedCardTpl.includes('查看检查表格'), true)
+  assert.equal(collapsedCardTpl.includes('待检查'), true)
+  assert.equal(collapsedCardTpl.includes('goSafetyCheck'), false)
+  assert.equal(tableSource.includes('class="sf-sheet__back"'), true)
+  assert.equal(tableSource.includes('选择零报告检查点'), true)
+  assert.equal(tableSource.includes('class="sf-tbl-zerobar"'), true)
+  assert.equal(tableSource.includes('sf-table__cell--op-record'), true)
+  assert.equal(tableSource.includes('sheetViewMode'), false)
+
+  const tableSetup = tableSource.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+  const model = forms.createSafetyFormModel('daily')
+  const props = {
+    formKey: 'daily',
+    roleKey: 'safety_officer',
+    model,
+    readonly: false,
+    editableRows: true,
+    preserveRecords: true,
+    hiddenFieldKeys: [],
+    collapseRecords: true
+  }
+  const stored = new Map()
+  const navigated = []
+  const toasts = []
+  const emitted = []
+  let remoteChecklistItems = [
+    { checkpointId: 'cp-1', pointName: '101', buildingName: '一教', roomNum: '101', responsibleName: '王老师', checkMode: 'SCANNED_SAFE', scanned: true, hasHazard: false, scanTime: '2026-12-16 09:00:00', assignedUserName: '网格员甲' },
+    { checkpointId: 'cp-2', pointName: '102', buildingName: '一教', roomNum: '102', responsibleName: '李老师', checkMode: 'UNSCANNED_ZERO', scanned: false, hasHazard: false, assignedUserName: '网格员乙' },
+    { checkpointId: 'cp-3', pointName: '205', buildingName: '二教', roomNum: '205', responsibleName: '赵老师', checkMode: 'UNSCANNED_ZERO', scanned: false, hasHazard: false, assignedUserName: '网格员甲' }
+  ]
+  const table = vm.runInNewContext(
+    tableSetup + '\n;({ isScopeMode, scopeSummary, scopePoints, filteredRecordRows, tableFilterCounts, scopeTabItems, scopeTabsWidth, scopeTabScrollId, setScopeFilter, leadColumns, trailColumns, hasFrontOpColumn, onInspectFixedRow, onRemoveRow, onRemoveTargetRow, cellText, statusBadgeTone, openZeroPicker, zeroPickerOpen, zeroOwnerOptions, zeroOwnerChipItems, zeroOwnersWidth, zeroOwnerScrollId, setZeroOwnerFilter, onZeroKeywordInput, filteredZeroPoints, onZeroPointToggle, selectAllFilteredZeroPoints, clearFilteredZeroPoints, confirmZeroPicker, draftZeroCount, draftPendingCount, loadCheckRows })',
+    {
+      ...forms,
+      ...checkRows,
+      ...gridScope,
+      getTodayChecklist: async () => ({
+        scopeConfigured: true,
+        totalCount: remoteChecklistItems.length,
+        items: remoteChecklistItems
+      }),
+      isGridScopeUnsupportedError: () => false,
+      fetchCheckRows: async () => ({
+        rows: [{ recordId: 'EXTRA-1', checkpointId: 'cp-extra', point: '操场看台', problem: '栏杆松动', level: 'general', status: '0' }],
+        error: false
+      }),
+      dayKey: () => '2026-12-16',
+      dayRange: () => ({}),
+      ref: value => ({ value }),
+      computed: getter => ({ get value() { return getter() } }),
+      defineProps: () => props,
+      defineEmits: () => (_e, payload) => emitted.push(payload),
+      watch() {},
+      onUnmounted() {},
+      defineExpose() {},
+      uni: {
+        showToast: opts => toasts.push(opts && opts.title),
+        setStorageSync: (k, v) => stored.set(k, v),
+        removeStorageSync: k => stored.delete(k),
+        navigateTo: opts => navigated.push(opts && opts.url)
+      },
+      clearTimeout() {}
+    }
+  )
+  await flush()
+  await flush()
+
+  // 初始态：1 个已检查（无隐患），2 个未检查均显示为「待检查」，0 个零报告
+  assert.equal(table.isScopeMode.value, true)
+  assert.equal(table.scopeTabItems.value.length, 5)
+  assert.ok(parseInt(table.scopeTabsWidth.value, 10) > 750)
+  assert.equal(table.scopeSummary.value.totalCount, 3)
+  assert.equal(table.scopeSummary.value.scannedCount, 1)
+  assert.equal(table.scopeSummary.value.zeroReportCount, 0)
+  assert.equal(table.scopeSummary.value.pendingCount, 2)
+  assert.equal(model.items.length, 4)
+
+  const dailyBlock = forms.getSafetyForm('daily').blocks[0]
+  const levelCol = dailyBlock.columns.find(c => c.key === 'level')
+  const statusCol = dailyBlock.columns.find(c => c.key === 'status')
+
+  // 操作列前置校验：leadColumns 固定为 [status, point]，紧接前置操作列，再到 trailColumns
+  assert.deepEqual([...table.leadColumns(dailyBlock).map(c => c.key)], ['status', 'point'])
+  assert.equal(table.hasFrontOpColumn(dailyBlock), true)
+  assert.equal(table.trailColumns(dailyBlock)[0].key, 'checkDate')
+
+  // 未处理点位状态列显示「待检查」（warn 色调），等级列留空
+  assert.equal(table.cellText(statusCol, model.items[1]), '待检查')
+  assert.equal(table.cellText(levelCol, model.items[1]), '')
+  assert.equal(table.statusBadgeTone(model.items[1]), 'warn')
+
+  // 点击表格行上的「安全检查」（无论是待检查点位还是已检查点位）均自动填充该检查点信息并跳转发布页
+  table.onInspectFixedRow(model.items[1])
+  assert.equal(stored.get(gridScope.PUBLISH_TASK_CHECKPOINT_PREFILL_KEY).checkpointId, 'cp-2')
+  assert.equal(stored.get(gridScope.PUBLISH_TASK_CHECKPOINT_PREFILL_KEY).buildingName, '一教')
+  assert.equal(stored.get(gridScope.PUBLISH_TASK_CHECKPOINT_PREFILL_KEY).roomNum, '102')
+  assert.equal(navigated[navigated.length - 1], '/pages/work/publishtask/publishtask')
+
+  table.onInspectFixedRow(model.items[0])
+  assert.equal(stored.get(gridScope.PUBLISH_TASK_CHECKPOINT_PREFILL_KEY).checkpointId, 'cp-1')
+
+  // 打开「选择零报告检查点」弹层：已安全检查点位锁定不可勾选，支持按网格员筛选与单独/全选勾选
+  table.openZeroPicker()
+  assert.equal(table.zeroPickerOpen.value, true)
+  assert.deepEqual([...table.zeroOwnerOptions.value], ['网格员甲', '网格员乙'])
+  assert.equal(table.zeroOwnerChipItems.value.length, 3)
+  assert.ok(parseInt(table.zeroOwnersWidth.value, 10) > 400)
+  assert.equal(table.draftZeroCount.value, 0)
+  assert.equal(table.draftPendingCount.value, 2)
+
+  // 点击已检查点位 cp-1 → 拒绝并提示，不加入草稿勾选
+  table.onZeroPointToggle(table.filteredZeroPoints.value[0])
+  assert.equal(table.draftZeroCount.value, 0)
+  assert.equal(toasts[toasts.length - 1], '该检查点今日已完成安全检查，不可设为零报告')
+
+  // 按「网格员乙」筛选并点「全选未检」→ 仅勾选 cp-2，cp-3 仍保持待检查
+  table.setZeroOwnerFilter('网格员乙')
+  assert.equal(table.filteredZeroPoints.value.length, 1)
+  table.selectAllFilteredZeroPoints()
+  assert.equal(table.draftZeroCount.value, 1)
+  assert.equal(table.draftPendingCount.value, 1)
+  table.confirmZeroPicker()
+
+  assert.equal(table.zeroPickerOpen.value, false)
+  assert.deepEqual([...model.zeroReportCheckpointIds], ['cp-2'])
+  assert.equal(model.zeroReport, true)
+  assert.equal(table.scopeSummary.value.zeroReportCount, 1)
+  assert.equal(table.scopeSummary.value.pendingCount, 1)
+  assert.equal(table.cellText(statusCol, model.items[1]), '零报告')
+  assert.equal(table.cellText(levelCol, model.items[1]), '零报告')
+  assert.equal(table.cellText(statusCol, model.items[2]), '待检查')
+  // 范围外额外任务行 EXTRA-1 在本地确认零报告后不丢失
+  assert.equal(model.items.length, 4)
+  assert.equal(model.items[3].recordId, 'EXTRA-1')
+
+  // 表格筛选：按状态筛选行，且在筛选视图下删除范围外额外行仍精确定位
+  table.setScopeFilter('zero')
+  assert.equal(table.filteredRecordRows.value.length, 1)
+  assert.equal(table.filteredRecordRows.value[0].checkpointId, 'cp-2')
+  table.setScopeFilter('pending')
+  assert.equal(table.filteredRecordRows.value.length, 1)
+  assert.equal(table.filteredRecordRows.value[0].checkpointId, 'cp-3')
+  table.setScopeFilter('hazard')
+  assert.equal(table.filteredRecordRows.value.length, 1)
+  assert.equal(table.filteredRecordRows.value[0].recordId, 'EXTRA-1')
+  table.onRemoveTargetRow(dailyBlock, table.filteredRecordRows.value[0], 0)
+  assert.equal(model.items.length, 3)
+  table.setScopeFilter('all')
+
+  // 固定检查点不可手动删除
+  table.onRemoveRow(dailyBlock, 0)
+  assert.equal(model.items.length, 3)
+  assert.equal(toasts[toasts.length - 1], '固定检查点由后台分配，不可移除')
+
+  // 2. 角色表单：固定范围模式下首屏保留「零报告」选择入口（不再隐藏 zeroReport）
+  const roleSource = fs.readFileSync(path.join(root, 'components/app-safety-role-form/app-safety-role-form.uvue'), 'utf8')
+  const roleSetup = roleSource.match(/^<script setup>\r?\n([\s\S]*?)<\/script>/m)[1]
+    .replace(/^\s*import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+  const roleProps = { roleKey: 'safety_officer', taskId: '', taskFormKey: '', gateLocked: false, gateLockedReason: '', identityShown: true }
+  const rolePage = {
+    formKey: 'daily',
+    formReadonly: false,
+    canNewDailyForm: false,
+    draftRestored: false,
+    linkTaskId: '',
+    linkTaskFormKey: '',
+    model: { items: model.items, scopeConfigured: true, zeroReport: true, zeroReportCheckpointIds: ['cp-2'] },
+    syncActiveForm() {}
+  }
+  const roleForm = vm.runInNewContext(roleSetup + '\n;({ hiddenFieldKeys, actionRows, buttonLabel })', {
+    ...roles,
+    ...forms,
+    ...linkage,
+    ...constants,
+    useSafetyFormPage: () => rolePage,
+    ref: value => ({ value }),
+    computed: getter => ({ get value() { return getter() } }),
+    watch() {},
+    defineProps: () => roleProps,
+    defineExpose() {}
+  })
+  assert.deepEqual([...roleForm.hiddenFieldKeys.value], [])
+  assert.equal(roleForm.buttonLabel({ action: 'aggregateFromSub', label: '汇总网格员日检表' }), '刷新总进度')
+  rolePage.formReadonly = true
+  rolePage.canNewDailyForm = true
+  const flatLabels = roleForm.actionRows.value.flat().map(btn => btn.label)
+  assert.equal(flatLabels.includes('更新今日日检表'), true)
+
+  // 3. 提交全覆盖强校验 + 真实巡查自动覆盖零报告 + 同日补查覆盖更新
+  const writes = []
+  const notified = []
+  const pageRuntime = await createFormRuntime('2', {
+    submit: async payload => {
+      writes.push(structuredClone(payload))
+      return {
+        formId: payload.formId || 'scoped-daily-1',
+        formStatus: '2',
+        version: String(writes.length),
+        clientSubmissionId: payload.clientSubmissionId
+      }
+    }
+  })
+  const { page } = pageRuntime
+  page.model.scopeConfigured = true
+  page.model.zeroReportCheckpointIds = model.zeroReportCheckpointIds.slice()
+  page.model.zeroReport = true
+  page.model.scopePoints = model.scopePoints.slice()
+  page.model.scopeSummary = table.scopeSummary.value
+  page.model.items = model.items.slice()
+  page.model.inspectorSign = 'data:image/png;base64,iVBORw0KGgo='
+  page.confirmToRecords = () => {}
+  page.notify = msg => notified.push(msg)
+
+  // cp-3 仍处于「待检查」→ 强校验拦截，不允许提交
+  await page.onSubmit()
+  assert.equal(writes.length, 0)
+  assert.equal(notified.length, 1)
+  assert.ok(notified[0].includes('还有 1 个检查点未处理'))
+
+  // 在零报告弹层中把剩余的 cp-3 也勾选为零报告 → 全部处理完毕，提交放行
+  table.openZeroPicker()
+  table.selectAllFilteredZeroPoints()
+  table.confirmZeroPicker()
+  assert.deepEqual([...model.zeroReportCheckpointIds], ['cp-2', 'cp-3'])
+  assert.equal(table.scopeSummary.value.pendingCount, 0)
+
+  page.model.zeroReportCheckpointIds = model.zeroReportCheckpointIds.slice()
+  page.model.scopePoints = model.scopePoints.slice()
+  page.model.scopeSummary = table.scopeSummary.value
+  page.model.items = model.items.slice()
+  await page.onSubmit()
+  assert.equal(writes.length, 1)
+  assert.deepEqual(JSON.parse(writes[0].contentJson).zeroReportCheckpointIds, ['cp-2', 'cp-3'])
+  assert.equal(page.remoteFormId, 'scoped-daily-1')
+  assert.equal(page.formReadonly, true)
+
+  // 当日补查：原先选了零报告的 cp-2 去现场完成了「安全检查（无隐患）」，刷新后自动从 zeroReportCheckpointIds 剔除并覆盖更新原表
+  remoteChecklistItems = [
+    remoteChecklistItems[0],
+    { ...remoteChecklistItems[1], checkMode: 'SCANNED_SAFE', scanned: true, scanTime: '2026-12-16 15:20:00' },
+    remoteChecklistItems[2]
+  ]
+  await table.loadCheckRows()
+  assert.deepEqual([...model.zeroReportCheckpointIds], ['cp-3'])
+  assert.equal(table.scopeSummary.value.scannedCount, 2)
+  assert.equal(table.scopeSummary.value.zeroReportCount, 1)
+  assert.equal(table.scopeSummary.value.pendingCount, 0)
+
+  page.onNewDailyForm()
+  assert.equal(page.formReadonly, false)
+  assert.equal(page.remoteFormId, 'scoped-daily-1')
+  assert.equal(page.remoteVersion, '1')
+  page.model.zeroReportCheckpointIds = model.zeroReportCheckpointIds.slice()
+  page.model.scopePoints = model.scopePoints.slice()
+  page.model.scopeSummary = table.scopeSummary.value
+  page.model.items = model.items.slice()
+  await page.onSubmit()
+  assert.equal(writes.length, 2)
+  assert.equal(writes[1].formId, 'scoped-daily-1')
+  assert.equal(writes[1].version, '1')
+  assert.deepEqual(JSON.parse(writes[1].contentJson).zeroReportCheckpointIds, ['cp-3'])
+  assert.notEqual(writes[1].clientSubmissionId, writes[0].clientSubmissionId)
+})
+
+test('grid-scope local preview selects representative department checkpoints on 404 and overlays live today tasks without duplicate rows', async () => {
+  const runtime = createRuntime()
+  const gridScopeApi = await runtime.moduleOf('@/api/gridScope')
+  const gridScope = await runtime.moduleOf('@/utils/safety-grid-scope')
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+
+  const rawPool = [
+    { checkpointId: 'cp-dorm-1', deptId: 201, deptName: '软件学院', buildingName: '诚朴园6号楼', roomNum: '422', pointPurpose: '学生宿舍', chargePerson: '193', effectiveChargePersonName: '董安忆', effectiveChargePersonPhone: '15531279850' },
+    { checkpointId: 'cp-own-lab', deptId: 201, deptName: '软件学院', buildingName: '理科群楼B座', roomNum: 'C204', pointPurpose: '实训室', chargePerson: '20', effectiveChargePersonName: '胡国欣', effectiveChargePersonPhone: '17732173006' },
+    { checkpointId: 'cp-room-pc', deptId: 201, deptName: '软件学院', buildingName: '理科群楼B座', roomNum: 'C304', pointPurpose: '机房', chargePerson: '192', effectiveChargePersonName: '刘兴梅', effectiveChargePersonPhone: '15032726633' },
+    { checkpointId: 'cp-office', deptId: 201, deptName: '软件学院', buildingName: '理科群楼B座', roomNum: 'B103', pointPurpose: '办公室', chargePerson: '194', effectiveChargePersonName: '胡晗萌', effectiveChargePersonPhone: '13932144778' },
+    { checkpointId: 'cp-invalid', deptId: 201, deptName: '软件学院', buildingName: '111', roomNum: '999', pointPurpose: '学生宿舍', chargePerson: '99' }
+  ]
+
+  const selected = gridScopeApi.selectPreviewScopeCheckpoints(rawPool, {
+    maxPoints: 4,
+    userId: '20',
+    userName: '胡国欣',
+    deptId: '201',
+    deptName: '软件学院',
+    roleKey: 'safety_officer'
+  })
+  assert.equal(selected.length, 4)
+  assert.equal(selected[0].checkpointId, 'cp-own-lab')
+  assert.equal(selected[0].roomNum, 'C204')
+  assert.equal(selected[0].assignedUserName, '胡国欣')
+  assert.equal(selected.some(pt => pt.checkpointId === 'cp-invalid'), false)
+
+  const model = forms.createSafetyFormModel('daily')
+  model.zeroReportCheckpointIds = ['cp-own-lab', 'cp-dorm-1']
+  const applied = gridScope.applyScopeChecklistToDailyModel(
+    model,
+    { scopeConfigured: true, localPreview: true, totalCount: selected.length, items: selected },
+    [
+      // 模拟旧版 /issue/published/list 返回无 checkpointId、仅带房间号 C204 的当日无隐患检查
+      { recordId: 'TASK-SAFE-1', point: 'C204', noHazard: true, checkDate: '2026-12-16', checkTime: '17:05', problem: '无隐患', handle: '无隐患', handler: '胡国欣', status: '2' },
+      // 模拟点击表格「安全检查」后提交的隐患任务（仅带楼宇+房间号）
+      { recordId: 'TASK-HAZ-1', point: '理科群楼B座 C304', checkDate: '2026-12-16', checkTime: '17:08', problem: '插线板串联过载', level: 'general', handle: '', handler: '刘兴梅', status: '0' },
+      // 模拟范围外新增检查任务
+      { recordId: 'TASK-EXTRA-9', point: '南门车棚', checkDate: '2026-12-16', checkTime: '17:10', problem: '通道堆物', level: 'general', handle: '', handler: '值班员', status: '0' }
+    ],
+    { roleKey: 'safety_officer' }
+  )
+
+  assert.equal(applied.summary.totalCount, 4)
+  assert.equal(applied.summary.scannedSafeCount, 1)
+  assert.equal(applied.summary.scannedHazardCount, 1)
+  assert.equal(applied.summary.zeroReportCount, 1)
+  assert.equal(applied.summary.pendingCount, 1)
+  // C204 完成现场检查后自动从零报告勾选集合移除，且不产生重复额外行（4 个固定点位 + 1 条南门车棚额外任务 = 5 行）
+  assert.deepEqual([...model.zeroReportCheckpointIds], ['cp-dorm-1'])
+  assert.equal(model.items.length, 5)
+  assert.equal(model.items[4].recordId, 'TASK-EXTRA-9')
+})
+
+test('all horizontal scroll-view tab bars across the app bind explicit inner row widths for Vapor native scrolling', () => {
+  const checks = [
+    { file: 'components/app-safety-form-table/app-safety-form-table.uvue', patterns: ['class="sf-tbl-tabs__inner" :style="\'width:\' + scopeTabsWidth"', 'class="sf-zp-owners__inner" :style="\'width:\' + zeroOwnersWidth"', 'height: 82%;'] },
+    { file: 'pages/safety/dailyReview/index.uvue', patterns: ['class="dr__chips" :style="\'width:\' + submitterChipsWidth"'] },
+    { file: 'pages/ledger/index.uvue', patterns: ['class="lg__status-list" :style="\'width:\' + statusListWidth"'] },
+    { file: 'pages/index.uvue', patterns: ['class="wc__secondary-row" :style="\'width:\' + secondaryRowWidth"'] },
+    { file: 'pages/work/index.uvue', patterns: ['height: 82%;'] }
+  ]
+  for (const entry of checks) {
+    const src = fs.readFileSync(path.join(root, entry.file), 'utf8')
+    for (const pat of entry.patterns) {
+      assert.equal(src.includes(pat), true, `${entry.file} must include ${pat}`)
+    }
+  }
+})
+
+test('weekly and monthly forms support confirmed clearing of content and drafts alongside back navigation', async () => {
+  const modalAnswers = []
+  const modalCalls = []
+  const toasts = []
+  const runtime = await createFormRuntime('0', {
+    context: {
+      setTimeout: fn => { fn(); return 1 }
+    },
+    uni: {
+      showModal: opts => {
+        modalCalls.push(opts)
+        const confirm = modalAnswers.shift() === true
+        opts.success && opts.success({ confirm, cancel: !confirm })
+      },
+      showToast: opts => {
+        toasts.push(opts.title)
+      }
+    }
+  })
+  const forms = await runtime.moduleOf('@/utils/safety-forms')
+  const { page, memory } = runtime
+
+  // 1. 周巡表：取消时不清空，确认后重置内容与本地草稿并保留本周预填周期
+  page.staticRoleKey = 'safety_director'
+  page.formKey = 'weekly'
+  page.model = forms.createSafetyFormModel('weekly')
+  page.model.organizer = '张总监'
+  page.model.analysis = '本周已发现两处隐患'
+  page.model.directorSign = 'data:image/png;base64,c2lnbg=='
+  page.model.issues = [{ point: '教学楼', problem: '灭火器欠压', level: 'general', rectify: '更换', owner: '李某', closed: '0' }]
+  page.pendingDailyCount = 2
+  assert.equal(page.onSaveDraft(), true)
+  const weeklyDraftKey = page.draftKey()
+  assert.equal(memory.has(weeklyDraftKey), true)
+
+  modalAnswers.push(false)
+  assert.equal(await page.onClearForm(), false)
+  assert.equal(page.model.organizer, '张总监')
+  assert.equal(memory.has(weeklyDraftKey), true)
+
+  modalAnswers.push(true)
+  assert.equal(await page.onClearForm(), true)
+  assert.equal(page.model.organizer, '')
+  assert.equal(page.model.analysis, '')
+  assert.equal(page.model.directorSign, '')
+  assert.equal(page.model.issues.every(row => !row.point && !row.problem), true)
+  assert.ok(page.model.reportStart)
+  assert.ok(page.model.reportEnd)
+  assert.equal(page.pendingDailyCount, 0)
+  assert.equal(page.draftRestored, false)
+  assert.equal(memory.has(weeklyDraftKey), false)
+  assert.equal(toasts[toasts.length - 1], '已清空周巡表内容')
+
+  // 2. 周巡表存在服务端可编辑草稿时：清空正文但保留 formId/Status/Version 并写入空白快照防止回显复活
+  page.remoteFormId = 'wf-draft-1'
+  page.remoteFormStatus = '0'
+  page.remoteVersion = '5'
+  page.model.organizer = '服务端旧草稿'
+  modalAnswers.push(true)
+  assert.equal(await page.onClearForm(), true)
+  assert.equal(page.model.organizer, '')
+  assert.equal(page.model.formId, 'wf-draft-1')
+  assert.equal(page.model.formStatus, '0')
+  assert.equal(page.model.formVersion, '5')
+  assert.equal(page.draftRestored, true)
+  assert.equal(memory.has(weeklyDraftKey), true)
+
+  // 3. 只读态禁止清空且不弹窗
+  const beforeCalls = modalCalls.length
+  page.remoteFormStatus = '2'
+  assert.equal(await page.onClearForm(), false)
+  assert.equal(modalCalls.length, beforeCalls)
+
+  // 4. 月调度表：清空正文与本地草稿并保留当月默认会议名称
+  page.remoteFormId = ''
+  page.remoteFormStatus = ''
+  page.remoteVersion = ''
+  page.staticRoleKey = 'first_responsible'
+  page.formKey = 'monthly'
+  page.model = forms.createSafetyFormModel('monthly')
+  page.model.meetingPlace = '综合楼 301'
+  page.model.host = '王校长'
+  page.model.secSituation = '整体平稳'
+  assert.equal(page.onSaveDraft(), true)
+  const monthlyDraftKey = page.draftKey()
+  assert.equal(memory.has(monthlyDraftKey), true)
+
+  modalAnswers.push(true)
+  assert.equal(await page.onClearForm(), true)
+  assert.equal(page.model.meetingPlace, '')
+  assert.equal(page.model.host, '')
+  assert.equal(page.model.secSituation, '')
+  assert.match(page.model.meetingName, /学校安全专题调度会议$/)
+  assert.equal(memory.has(monthlyDraftKey), false)
+  assert.equal(toasts[toasts.length - 1], '已清空月调度表内容')
+
+  // 5. 页面模板与组件契约：周巡表 / 月调度表弹层和独立角色页同时提供返回键与清空按钮
+  const workSrc = fs.readFileSync(path.join(root, 'pages/work/index.uvue'), 'utf8')
+  assert.equal(workSrc.includes('class="sheet__back" @click="closeFormCard"'), true)
+  assert.equal(workSrc.includes('v-if="canClearSheetForm" class="sheet__clear" @click="onClearSheetForm"'), true)
+  assert.equal(workSrc.includes('ref="sheetFormRef"'), true)
+
+  const rolePageSrc = fs.readFileSync(path.join(root, 'pages/safetyInspection/roleForm/index.uvue'), 'utf8')
+  assert.equal(rolePageSrc.includes('class="role-page__back" @click="goBack"'), true)
+  assert.equal(rolePageSrc.includes('v-if="canClearForm" class="role-page__clear" @click="onClearForm"'), true)
+  assert.equal(rolePageSrc.includes('ref="roleFormRef"'), true)
+
+  const roleFormSrc = fs.readFileSync(path.join(root, 'components/app-safety-role-form/app-safety-role-form.uvue'), 'utf8')
+  assert.equal(roleFormSrc.includes('defineExpose({ page, clearForm })'), true)
 })

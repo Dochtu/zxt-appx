@@ -331,7 +331,7 @@ const DAILY_FORM = {
         //   否则汇总表无法追溯、也无法追责。`mergedOnly` 的含义：
         //   附件 1-1 原表**没有**这一列，只有真的汇总出数据时才渲染/导出（见 visibleTableColumns），
         //   网格员本人、以及当天没做汇总的安全员，看到的仍是原版 9 列。
-        { key: 'source', label: '来源网格员', inputType: 'text', width: 150, readonly: true, mergedOnly: true }
+        { key: 'source', label: '巡查人', inputType: 'text', width: 150, readonly: true, mergedOnly: true }
       ],
       // 纸面模板行数（导出时补空白行用）；屏幕上一个空行都不铺 —— 见 createSafetyFormModel
       rowCount: 5
@@ -573,13 +573,230 @@ export function isFormOwnerRole(roleKey) {
   return getFormOwnerRoleKeys().indexOf(key) !== -1
 }
 
-/** 网格员暂不开放日检表「零报告」勾选，统一收口角色别名与前缀归一化 */
-const ZERO_REPORT_HIDDEN_ROLES = ['network_inspector']
+/** 日检表「零报告」隐藏角色名单（网格员与安全员统一开放无限制零报告，保持为空） */
+const ZERO_REPORT_HIDDEN_ROLES = []
 
 export function isZeroReportHiddenForRole(roleKey) {
   const key = normalizeFormRoleKey(roleKey)
   if (!key) return false
   return ZERO_REPORT_HIDDEN_ROLES.indexOf(key) !== -1
+}
+
+export const NO_HAZARD_TEXT = '无隐患'
+export const ZERO_REPORT_UNFILLED_TEXT = '未填写'
+export const ZERO_REPORT_SCOPE_TEXT = '零报告'
+export const PENDING_SCOPE_TEXT = '待检查'
+
+const DAILY_ITEM_COLUMN_KEYS = [
+  'point',
+  'checkDate',
+  'checkTime',
+  'problem',
+  'level',
+  'handle',
+  'handler',
+  'handleTime',
+  'status'
+]
+
+/** 生成 1 条零报告「未填写」只读占位行 */
+export function createZeroReportPlaceholderRow(overrides = {}) {
+  const row = {
+    zeroReportPlaceholder: true
+  }
+  DAILY_ITEM_COLUMN_KEYS.forEach(key => {
+    row[key] = ZERO_REPORT_UNFILLED_TEXT
+  })
+  if (overrides && typeof overrides === 'object') {
+    Object.keys(overrides).forEach(key => {
+      if (overrides[key] !== undefined) row[key] = overrides[key]
+    })
+  }
+  return row
+}
+
+/** 是否为后端固定检查范围生成的点位行（顺序固定、不允许在表内手动删除） */
+export function isFixedScopeRow(row) {
+  return !!(row && typeof row === 'object' && row.fixedScope === true)
+}
+
+/** 是否为固定检查范围下未检查的「零报告」点位行 */
+export function isUnscannedZeroRow(row) {
+  if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+  if (row.unscannedZero === true) return true
+  if (row.unscannedPending === true) return false
+  if (isZeroReportPlaceholderRow(row) || isNoHazardCheckRow(row)) return false
+  const level = cellText(row, 'level')
+  const problem = cellText(row, 'problem')
+  return level === '' && problem === ZERO_REPORT_SCOPE_TEXT
+}
+
+/** 是否为固定检查范围下尚未现场检查、也尚未勾选零报告的「待检查」点位行 */
+export function isUnscannedPendingRow(row) {
+  if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+  return row.unscannedPending === true
+}
+
+/** 是否为零报告「未填写」占位行（含本人占位行及汇总带入的下级未扫码零报告行） */
+export function isZeroReportPlaceholderRow(row) {
+  if (!row || typeof row !== 'object') return false
+  if (row.zeroReportPlaceholder === true) return true
+  if (cellText(row, 'recordId') || cellText(row, 'sourceRecordId')) return false
+  return cellText(row, 'point') === ZERO_REPORT_UNFILLED_TEXT
+    && cellText(row, 'problem') === ZERO_REPORT_UNFILLED_TEXT
+}
+
+/** 是否为本人零报告占位行（不含带 source 的下级汇总行） */
+export function isOwnZeroReportPlaceholderRow(row) {
+  return isZeroReportPlaceholderRow(row) && !isMergedRow(row)
+}
+
+/** 是否为实质检查记录行（非空且非本人零报告占位行；下级汇总带入的占位行属于真实汇总记录） */
+export function isSubstantiveCheckRow(row) {
+  return !isTableRowEmpty(row) && !isOwnZeroReportPlaceholderRow(row)
+}
+
+/** 是否为扫码「无隐患」检查行 */
+export function isNoHazardCheckRow(row) {
+  if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+  if (isZeroReportPlaceholderRow(row)) return false
+  if (row.noHazard === true) return true
+  const level = cellText(row, 'level')
+  const problem = cellText(row, 'problem')
+  return level === '' && (problem === NO_HAZARD_TEXT || problem === '无')
+}
+
+/** 是否为有隐患记录行（非空、非占位行、非无隐患、非未检零报告、非待检查，且填有隐患等级或有效问题描述） */
+export function isEffectiveHazardRow(row) {
+  if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+  if (
+    isZeroReportPlaceholderRow(row)
+    || isNoHazardCheckRow(row)
+    || isUnscannedZeroRow(row)
+    || isUnscannedPendingRow(row)
+  ) return false
+  const level = cellText(row, 'level')
+  const problem = cellText(row, 'problem')
+  return level !== '' || (
+    problem !== ''
+    && problem !== '无'
+    && problem !== NO_HAZARD_TEXT
+    && problem !== ZERO_REPORT_SCOPE_TEXT
+    && problem !== PENDING_SCOPE_TEXT
+  )
+}
+
+const HAZARD_LEVEL_RANK = {
+  especially_major: 4,
+  major: 3,
+  relatively_major: 2,
+  general: 1
+}
+
+function hazardLevelRankOf(row) {
+  const normalized = normalizeHazardLevel(row && row.level)
+  return HAZARD_LEVEL_RANK[normalized] || 0
+}
+
+function dailyCheckTimeText(row) {
+  if (!row || typeof row !== 'object') return ''
+  const d = cellText(row, 'checkDate')
+  const t = cellText(row, 'checkTime')
+  const datePart = d === ZERO_REPORT_UNFILLED_TEXT ? '' : d
+  const timePart = t === ZERO_REPORT_UNFILLED_TEXT ? '' : t
+  return `${datePart} ${timePart}`.trim()
+}
+
+function compareCheckTimeDesc(leftRow, rightRow) {
+  const left = dailyCheckTimeText(leftRow)
+  const right = dailyCheckTimeText(rightRow)
+  if (!left && !right) return 0
+  if (!left) return 1
+  if (!right) return -1
+  return left < right ? 1 : (left > right ? -1 : 0)
+}
+
+function dailyRowPriority(row) {
+  if (isTableRowEmpty(row)) return 4
+  if (isZeroReportPlaceholderRow(row)) return 3
+  if (isUnscannedPendingRow(row)) return 2.9
+  if (isUnscannedZeroRow(row)) return 2.8
+  if (isEffectiveHazardRow(row)) return 1
+  if (isNoHazardCheckRow(row)) return 2
+  return 2.5
+}
+
+function sortNonFixedDailyRows(list) {
+  if (list.length <= 1) return list.slice()
+  return list
+    .map((row, index) => ({ row, index, priority: dailyRowPriority(row) }))
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority
+      if (a.priority === 1) {
+        const rankDiff = hazardLevelRankOf(b.row) - hazardLevelRankOf(a.row)
+        if (rankDiff !== 0) return rankDiff
+        const timeDiff = compareCheckTimeDesc(a.row, b.row)
+        if (timeDiff !== 0) return timeDiff
+        return a.index - b.index
+      }
+      if (a.priority === 2 || a.priority === 2.5) {
+        const timeDiff = compareCheckTimeDesc(a.row, b.row)
+        if (timeDiff !== 0) return timeDiff
+        return a.index - b.index
+      }
+      return a.index - b.index
+    })
+    .map(entry => entry.row)
+}
+
+/**
+ * 日检表行排序：
+ *   - 含固定检查范围行（fixedScope === true）时：严格保持后端传入的固定检查点顺序，
+ *     范围外通过「安全检查」额外新增的记录按隐患优先排列并追加在后；
+ *   - 自由模式时：按三段式（有隐患等级+时间倒序 → 扫码无隐患 → 零报告未填写）排列。
+ */
+export function sortDailyCheckRows(rows) {
+  const list = Array.isArray(rows) ? rows : []
+  if (list.length <= 1) return list.slice()
+  if (list.some(row => isFixedScopeRow(row))) {
+    const fixed = list.filter(row => isFixedScopeRow(row))
+    const extra = list.filter(row => !isFixedScopeRow(row))
+    return fixed.concat(sortNonFixedDailyRows(extra))
+  }
+  return sortNonFixedDailyRows(list)
+}
+
+/**
+ * 同步本人零报告「未填写」占位行生命周期并保持排序：
+ *   - 固定检查范围模式（scopeConfigured === true）下不生成本人「未填写」占位行，保持固定点位顺序；
+ *   - 自由模式下：zeroReport === true 且无实质记录生成 1 条「未填写」占位行，否则移除本人占位行。
+ */
+export function syncZeroReportPlaceholderRows(model) {
+  if (!model || typeof model !== 'object') return { rows: [], changed: false }
+  const current = Array.isArray(model.items) ? model.items : []
+  const withoutOwnPlaceholder = current.filter(row => !isOwnZeroReportPlaceholderRow(row))
+
+  let next
+  if (model.scopeConfigured === true) {
+    next = sortDailyCheckRows(withoutOwnPlaceholder)
+  } else {
+    const hasSubstantive = withoutOwnPlaceholder.some(row => !isTableRowEmpty(row))
+    if (model.zeroReport === true && !hasSubstantive) {
+      const existingOwn = current.find(row => isOwnZeroReportPlaceholderRow(row))
+      next = [existingOwn || createZeroReportPlaceholderRow()]
+    } else {
+      next = sortDailyCheckRows(withoutOwnPlaceholder)
+    }
+  }
+
+  const same = Array.isArray(model.items)
+    && next.length === current.length
+    && next.every((row, idx) => row === current[idx])
+
+  if (!same) {
+    model.items = next
+  }
+  return { rows: model.items, changed: !same }
 }
 
 /* =====================================================================
@@ -612,6 +829,9 @@ export function createSafetyFormModel(formKey) {
   if (!form) return { formKey: String(formKey || ''), updatedAt: '' }
 
   const model = { formKey: form.key, updatedAt: '' }
+  if (form.key === 'daily') {
+    model.zeroReportCheckpointIds = []
+  }
 
   ;(form.headerFields || []).forEach(field => {
     model[field.key] = ''
@@ -731,14 +951,58 @@ export function validateSafetyForm(formKey, model, options = {}) {
   const hideZeroReport = isZeroReportHiddenForRole(options && options.roleKey)
 
   if (form.key === 'daily') {
-    const rows = Array.isArray(model.items) ? model.items.filter(row => !isTableRowEmpty(row)) : []
-    if (hideZeroReport) {
-      if (rows.length === 0) {
-        errors.push({ key: 'items', message: '请至少完成一次安全检查' })
+    const hasScopedPoints = model.scopeConfigured === true
+      && ((Array.isArray(model.scopePoints) && model.scopePoints.length > 0)
+        || (Array.isArray(model.items) && model.items.some(row => isFixedScopeRow(row))))
+    const rows = Array.isArray(model.items) ? model.items.filter(row => isSubstantiveCheckRow(row)) : []
+    if (hasScopedPoints) {
+      const pendingNames = []
+      const zeroSet = new Set(
+        (Array.isArray(model.zeroReportCheckpointIds) ? model.zeroReportCheckpointIds : [])
+          .map(id => text(id))
+          .filter(Boolean)
+      )
+      if (Array.isArray(model.scopePoints) && model.scopePoints.length > 0) {
+        model.scopePoints.forEach(pt => {
+          if (!pt || typeof pt !== 'object') return
+          const mode = text(pt.checkMode).toUpperCase()
+          const scanned = pt.scanned === true
+            || pt.hasHazard === true
+            || mode === 'SCANNED_HAZARD'
+            || mode === 'SCANNED_SAFE'
+            || (Array.isArray(pt.issues) && pt.issues.length > 0)
+          if (scanned) return
+          const cpId = text(pt.checkpointId)
+          const selectedZero = (cpId && zeroSet.has(cpId)) || pt.zeroReported === true
+          if (!selectedZero) {
+            pendingNames.push(text(pt.displayName || pt.pointName || pt.roomNum || cpId) || '未命名检查点')
+          }
+        })
+      } else if (Array.isArray(model.items)) {
+        model.items.forEach(row => {
+          if (isUnscannedPendingRow(row)) {
+            pendingNames.push(text(row.point || row.checkpointId) || '未命名检查点')
+          }
+        })
+      }
+      if (pendingNames.length > 0) {
+        const sample = pendingNames.slice(0, 2).join('、')
+        const more = pendingNames.length > 2 ? ' 等' : ''
+        const sampleText = sample ? `（如：${sample}${more}）` : ''
+        errors.push({
+          key: 'items',
+          message: `还有 ${pendingNames.length} 个检查点未处理${sampleText}，请先在检查表格点击「安全检查」完成巡查，或在「零报告」中勾选对应检查点`
+        })
       }
     } else {
-      if (!model.zeroReport && rows.length === 0) {
-        errors.push({ key: 'items', message: '请至少完成一次安全检查，或勾选零报告' })
+      if (hideZeroReport) {
+        if (rows.length === 0) {
+          errors.push({ key: 'items', message: '请至少完成一次安全检查' })
+        }
+      } else {
+        if (!model.zeroReport && rows.length === 0) {
+          errors.push({ key: 'items', message: '请至少完成一次安全检查，或勾选零报告' })
+        }
       }
     }
     // ★ 2026-10-25 移除「待审核记录不允许交表」的阻断。
@@ -813,9 +1077,22 @@ export function validateSafetyForm(formKey, model, options = {}) {
 export function isSafetyFormBlank(model) {
   if (!model) return true
   return Object.keys(model).every(key => {
-    if (key === 'formKey' || key === 'updatedAt' || key === 'removedRecordIds') return true
+    if (
+      key === 'formKey'
+      || key === 'updatedAt'
+      || key === 'removedRecordIds'
+      || key === 'scopeConfigured'
+      || key === 'scopePoints'
+      || key === 'scopeSummary'
+      || key === '_hasZeroReportCheckpointIds'
+    ) return true
     const value = model[key]
-    if (Array.isArray(value)) return value.every(isTableRowEmpty)
+    if (key === 'zeroReportCheckpointIds') {
+      return !Array.isArray(value) || value.every(id => !String(id === undefined || id === null ? '' : id).trim())
+    }
+    if (Array.isArray(value)) {
+      return value.every(row => isTableRowEmpty(row) || (!model.zeroReport && isOwnZeroReportPlaceholderRow(row)))
+    }
     if (typeof value === 'boolean') return value === false
     if (value && typeof value === 'object') {
       return Object.keys(value).every(inner => !String(value[inner] || '').trim())
@@ -851,11 +1128,22 @@ export function formatSafetyFormText(formKey, model) {
         lines.push(block.text)
         break
       case 'table': {
-        const rows = (model[block.key] || []).filter(row => !isTableRowEmpty(row))
+        const rawRows = (model[block.key] || []).filter(row => !isTableRowEmpty(row))
+        const rows = isRecordBlock(block) ? sortDailyCheckRows(rawRows) : rawRows
         if (!rows.length) break
-        lines.push((block.columns || []).map(col => col.label).join(' | '))
+        const cols = visibleTableColumns(block, rows)
+        lines.push(cols.map(col => col.label).join(' | '))
         rows.forEach((row, index) => {
-          const cells = (block.columns || []).map(col => {
+          const cells = cols.map(col => {
+            if (col.key === 'level' && isNoHazardCheckRow(row) && !text(row[col.key])) {
+              return NO_HAZARD_TEXT
+            }
+            if ((col.key === 'level' || col.key === 'status') && isUnscannedZeroRow(row) && !text(row[col.key])) {
+              return ZERO_REPORT_SCOPE_TEXT
+            }
+            if (col.key === 'status' && isUnscannedPendingRow(row) && !text(row[col.key])) {
+              return PENDING_SCOPE_TEXT
+            }
             // ★ 判据是 inputType（下拉一律取值域的 label），取值表由**列自带的 options**提供。
             //   不要在这里写 hazardLevelLabel —— 处置状态也是 select，取值域却不同。
             return col.inputType === 'select'

@@ -38,7 +38,7 @@
       <text class="srf__readonly-text">{{ readonlyTip }}</text>
     </view>
     <view v-if="isDailyForm && !page.formReadonly" class="srf__readonly">
-      <text class="srf__readonly-text">每天至少提交一张日检表，可继续新增提交；每次提交单独留档。</text>
+      <text class="srf__readonly-text">{{ dailyEditableTip }}</text>
     </view>
 
     <view v-if="gateLocked" class="srf__linkage">
@@ -53,6 +53,8 @@
         :editable-rows="!page.formReadonly"
         :preserve-records="page.draftRestored"
         :hidden-field-keys="hiddenFieldKeys"
+        :collapse-records="isDailyForm"
+        :role-key="props.roleKey"
         @change="page.onFormChange"
       />
     </view>
@@ -211,6 +213,15 @@
 
   const isDailyForm = computed(() => page.formKey === 'daily')
 
+  const isScopedDaily = computed(() => Boolean(isDailyForm.value && page.model && page.model.scopeConfigured === true))
+
+  const dailyEditableTip = computed(() => {
+    if (isScopedDaily.value) {
+      return '可在检查表格点击检查点后的「安全检查」前往巡查，或点击「零报告」选择未检检查点；全部检查点处理后即可提交。'
+    }
+    return '每天至少提交一张日检表，可继续新增提交；每次提交单独留档。'
+  })
+
   const hideZeroReport = computed(() => isDailyForm.value && isZeroReportHiddenForRole(props.roleKey))
 
   const hiddenFieldKeys = computed(() => {
@@ -239,7 +250,11 @@
       .map(row => row.filter(button => READONLY_HIDDEN_ACTIONS.indexOf(button.action) === -1))
       .filter(row => row.length > 0)
     if (page.canNewDailyForm) {
-      rows.push([{ action: 'newDailyForm', label: '再填一张日检表', style: 'primary' }])
+      rows.push([{
+        action: 'newDailyForm',
+        label: isScopedDaily.value ? '更新今日日检表' : '再填一张日检表',
+        style: 'primary'
+      }])
     }
     return rows
   })
@@ -298,14 +313,15 @@
   }
 
   function buttonClass(button) {
-    if (button && button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return 'srf__btn--success'
+    if (button && button.action === 'submit' && isDailyForm.value && !isScopedDaily.value && !hideZeroReport.value && page.model.zeroReport) return 'srf__btn--success'
     const style = (button && button.style) || 'ghost'
     return style === 'primary' ? 'srf__btn--primary' : 'srf__btn--ghost'
   }
 
   function buttonLabel(button) {
     if (isButtonLoading(button)) return button.loadingLabel || '处理中...'
-    if (button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return '提交零报告'
+    if (button.action === 'aggregateFromSub' && isScopedDaily.value) return '刷新总进度'
+    if (button.action === 'submit' && isDailyForm.value && !isScopedDaily.value && !hideZeroReport.value && page.model.zeroReport) return '提交零报告'
     return button.label
   }
 
@@ -340,7 +356,14 @@
     return false
   }
 
-  defineExpose({ page })
+  function clearForm() {
+    if (typeof page.onClearForm === 'function') {
+      return page.onClearForm()
+    }
+    return Promise.resolve(false)
+  }
+
+  defineExpose({ page, clearForm })
 </script>
 
 <style lang="scss">
