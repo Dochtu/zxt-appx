@@ -63,6 +63,29 @@ export function latestDailyRecords(items) {
   }))
 }
 
+const SUMMARY_ROW_COMPARE_KEYS = [
+  'point',
+  'checkDate',
+  'checkTime',
+  'problem',
+  'level',
+  'handle',
+  'handler',
+  'handleTime',
+  'status',
+  'source',
+  'checkpointId',
+  'noHazard',
+  'unscannedZero',
+  'zeroReportPlaceholder'
+]
+
+function sameSummaryRowContent(left, right) {
+  const a = left || {}
+  const b = right || {}
+  return SUMMARY_ROW_COMPARE_KEYS.every(key => text(a[key]) === text(b[key]))
+}
+
 /** 重复点汇总只更新有来源的任务；本人自动行仍由任务接口维护，手工行不按文字合并。 */
 export function mergeDailySummaryRows(existing, incoming, limit) {
   const cap = Number.isFinite(limit) && limit > 0 ? limit : Infinity
@@ -84,11 +107,14 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
     const index = key ? positions.get(key) : undefined
     if (index !== undefined) {
       const previous = rows[index]
-      const newer = instant(row.sourceSubmitTime) > instant(previous.sourceSubmitTime)
-        || (instant(row.sourceSubmitTime) === instant(previous.sourceSubmitTime)
-          && text(row.sourceFormId) > text(previous.sourceFormId))
-      if (!previous.recordId && row.sourceRecordId
-          && newer) {
+      const leftTime = instant(row.sourceSubmitTime)
+      const rightTime = instant(previous.sourceSubmitTime)
+      const newer = leftTime > rightTime
+        || (leftTime === rightTime && text(row.sourceFormId) > text(previous.sourceFormId))
+      const sameSnapshotChanged = leftTime === rightTime
+        && text(row.sourceFormId) === text(previous.sourceFormId)
+        && !sameSummaryRowContent(previous, row)
+      if (!previous.recordId && ((row.sourceRecordId && newer) || sameSnapshotChanged)) {
         rows[index] = row
         updated += 1
       } else skipped += 1

@@ -44,7 +44,7 @@
           <text class="td__info-label">{{ item.label }}</text>
           <view v-if="item.phone" class="td__info-phone-wrap">
             <text class="td__info-value">{{ item.value }}</text>
-            <view class="td__call-chip" @click="callPhone(item.phone)">
+            <view class="td__call-chip" @click.stop="callPhone(item.phone)">
               <text class="td__call-num">{{ item.phone }}</text>
               <text class="td__call-action">拨打</text>
             </view>

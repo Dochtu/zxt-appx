@@ -19,9 +19,16 @@
   -->
   <view class="wc" :class="hideHeader ? 'wc--embedded' : ''">
     <!-- inset-status-bar：本页 navigationStyle 是 custom，页面从 y=0 开始画，必须自己让出状态栏 -->
-    <app-header v-if="!hideHeader" :inset-status-bar="true" />
+    <app-header v-if="!hideHeader" :inset-status-bar="true" :refreshing="isRefreshing" />
 
-    <scroll-view class="wc__scroll" direction="vertical">
+    <scroll-view
+      class="wc__scroll"
+      direction="vertical"
+      :refresher-enabled="true"
+      refresher-background="#f5f6fa"
+      :refresher-triggered="isRefreshing"
+      @refresherrefresh="onRefresh"
+    >
       <view v-if="canViewLedgerEntry" class="wc__entry" @click="goCreatorLedger">
         <text class="wc__entry-text">我发起的任务</text>
         <text class="wc__entry-arrow">›</text>
@@ -121,10 +128,12 @@
 <script setup>
   import { ref, computed, onMounted, onUnmounted } from 'vue'
   import { getInfo } from '@/api/login'
+  import { getSessionVersion } from '@/utils/auth'
   import { getNoticeStats, invalidateNoticeStats } from '@/utils/notice-stats'
   import { NOTICE_READ_STATUS_EVENT, NOTICE_DIRTY_EVENT, readNoticeDirtySeq } from '@/utils/notice-read'
   import { PAGE_SIZE, TASK_STATUS_TABS, appendUniqueTasks, fetchTaskPage, resolveHasMore } from '@/utils/task-list'
   import {
+    OVERVIEW_CARD_MAP,
     WORK_TASK_TAB,
     buildTimeFilterParams,
     createEmptyTaskStats,
@@ -137,8 +146,10 @@
   } from '@/utils/task-stats'
   import { createEmptyPointStats, getPointStats, openCycleInspection } from '@/utils/point-stats'
   import { cacheTaskDetail, canCompleteTask } from '@/utils/task-detail'
+  import { TASK_READ_STATUS_EVENT, isTaskRead, resetTaskRead } from '@/utils/task-read'
   import { canReviewTaskCard } from '@/utils/task-form-linkage'
   import { VERIFY_PASS, applyVerifyResult, getVerifyRemark, submitVerify } from '@/utils/task-verify'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
   import { canViewLedger } from '@/utils/role'
   import { useUserStore } from '@/store'
   import { confirmDialog, promptDialog } from '@/utils/app-dialog'
@@ -158,6 +169,7 @@
   const noticeUnreadState = ref('idle')
   let noticeReadHandler = null
   let noticeDirtyHandler = null
+  let taskReadHandler = null
   /** 最近一次处理过的脏序号，避免同一次脏标记被反复消费 */
   let lastDirtySeq = 0
   let noticeEventsBound = false
@@ -167,8 +179,15 @@
   let deptLoaded = false
 
   // ---- 任务 ----
+  const LIST_COUNT_KEYS = OVERVIEW_CARD_MAP.filter(card => card.countFrom === 'list').map(card => card.key)
   const tasks = ref([])
   const taskStats = ref(createEmptyTaskStats())
+  const listCountOverrides = ref({})
+  const listCountStatsSeq = new Map()
+  let statsSeq = 0
+  let appliedStatsSeq = 0
+  let lastFilterSignature = ''
+  const isRefreshing = ref(false)
   /** 待巡检统计：不跟随时间筛选（接口只有 level/t） */
   const pointStats = ref(createEmptyPointStats())
   const pointStatsLoading = ref(false)
@@ -225,11 +244,11 @@
   const filteredTasks = computed(() => tasks.value.filter(task => task.statusKey === currentStatus.value))
 
   const taskTotalCount = computed(() => {
-    const mine = taskStats.value.mine || {}
     const keys = ['unprocessed', 'pending', 'completed', 'overdue']
+    const values = keys.map(key => getStatusTasks(key))
     // 任一分项未知 → 总数也未知，交给 countText 显示 --，不能把 null 当 0 相加
-    if (keys.some(key => typeof mine[key] !== 'number' || !Number.isFinite(mine[key]))) return null
-    return keys.reduce((sum, key) => sum + mine[key], 0)
+    if (values.some(value => typeof value !== 'number' || !Number.isFinite(value))) return null
+    return values.reduce((sum, value) => sum + value, 0)
   })
 
   const emptyText = computed(() => {
@@ -276,9 +295,36 @@
     return total + 'rpx'
   })
 
+  function resetListCountOverrides() {
+    listCountOverrides.value = {}
+    listCountStatsSeq.clear()
+    appliedStatsSeq = 0
+  }
+
+  function syncListCount(status, total, seq) {
+    if (!status) return
+    if (typeof total !== 'number' || !Number.isFinite(total)) return
+    const nextSeq = typeof seq === 'number' ? seq : statsSeq
+    const prevSeq = listCountStatsSeq.get(status) || 0
+    if (nextSeq < prevSeq) return
+    listCountStatsSeq.set(status, nextSeq)
+    if (listCountOverrides.value[status] === total && prevSeq === nextSeq) return
+    listCountOverrides.value = Object.assign({}, listCountOverrides.value, { [status]: total })
+  }
+
   function getStatusTasks(status) {
-    // 与首页「我的任务」横排栏位同一份数据；保留 null（未知与 0 必须能分开）
+    // 与首页「我的任务」横排栏位同一份口径：
+    // 非 listAligned 后端下，unprocessed / pending 以列表接口 total 为准；
+    // listAligned 或其余栏位下，若当前/更新轮次已拿到列表 total，优先展示列表 total。
     const mine = taskStats.value.mine || {}
+    const override = listCountOverrides.value[status]
+    const hasOverride = typeof override === 'number' && Number.isFinite(override)
+    if (!taskStats.value.listAligned && LIST_COUNT_KEYS.includes(status)) {
+      return hasOverride ? override : null
+    }
+    if (hasOverride && (listCountStatsSeq.get(status) || 0) >= appliedStatsSeq) {
+      return override
+    }
     return mine[status]
   }
 
@@ -316,9 +362,24 @@
     noticeDirtyHandler = () => {
       syncNoticeDirtySeq()
     }
+    taskReadHandler = (payload) => {
+      const targetId = payload && payload.taskId ? String(payload.taskId) : ''
+      let changed = false
+      const next = tasks.value.map(item => {
+        if (!item) return item
+        const id = String(taskKeyOf(item))
+        if (targetId && id !== targetId) return item
+        const nextRead = isTaskRead(item)
+        if (Boolean(item.isRead) === nextRead) return item
+        changed = true
+        return Object.assign({}, item, { isRead: nextRead })
+      })
+      if (changed) tasks.value = next
+    }
     if (typeof uni.$on === 'function') {
       uni.$on(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
       uni.$on(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
+      uni.$on(TASK_READ_STATUS_EVENT, taskReadHandler)
     }
     syncNoticeDirtySeq()
   }
@@ -327,9 +388,11 @@
     if (typeof uni.$off === 'function') {
       if (noticeReadHandler) uni.$off(NOTICE_READ_STATUS_EVENT, noticeReadHandler)
       if (noticeDirtyHandler) uni.$off(NOTICE_DIRTY_EVENT, noticeDirtyHandler)
+      if (taskReadHandler) uni.$off(TASK_READ_STATUS_EVENT, taskReadHandler)
     }
     noticeReadHandler = null
     noticeDirtyHandler = null
+    taskReadHandler = null
     noticeEventsBound = false
   }
 
@@ -378,10 +441,43 @@
     ])
   }
 
-  function loadTaskStats(params) {
-    return getTaskStats(params || {}).then(result => {
+  function probeListCounts(query, seq, includeActive) {
+    const version = getSessionVersion()
+    const targets = LIST_COUNT_KEYS.filter(key => (
+      includeActive === true || currentTab.value === 'notice' || key !== currentStatus.value
+    ))
+    if (!targets.length) return Promise.resolve()
+    return Promise.all(targets.map(key => (
+      fetchTaskPage({
+        status: key,
+        params: query,
+        pageSize: 1,
+        source: 'task-center:count'
+      }).then(page => {
+        if (seq === statsSeq && version === getSessionVersion()) {
+          syncListCount(key, page.total, seq)
+        }
+      }).catch(() => {
+        console.warn('[WorkCircle] 栏位计数暂不可用:', key)
+      })
+    )))
+  }
+
+  function loadTaskStats(params, options) {
+    const version = getSessionVersion()
+    const seq = ++statsSeq
+    const query = params || {}
+    const includeActive = Boolean(options && options.includeActive === true)
+    return getTaskStats(query).then(result => {
+      if (seq !== statsSeq || version !== getSessionVersion()) return
+      appliedStatsSeq = seq
       taskStats.value = result
+      if (!result.listAligned) {
+        return probeListCounts(query, seq, includeActive)
+      }
     }).catch(() => {
+      if (seq !== statsSeq || version !== getSessionVersion()) return
+      appliedStatsSeq = seq
       // 兜到底也必须是「未知」而不是「全 0」：0 会让用户以为今天真没有待办
       taskStats.value = createUnknownTaskStats()
     })
@@ -424,6 +520,8 @@
     if (isAppend && isListLoading.value) return Promise.resolve()
     const pageNum = isAppend ? currentPage.value + 1 : 1
     const requestKey = ++listRequestKey
+    const targetStatus = currentStatus.value
+    const listStatsSeq = typeof statsSeq === 'number' ? statsSeq : 0
     isListLoading.value = true
     firstPageError.value = false
     appendError.value = false
@@ -431,7 +529,7 @@
 
     const baseIndex = isAppend ? tasks.value.length : 0
     return fetchTaskPage({
-      status: currentStatus.value,
+      status: targetStatus,
       params: params || {},
       pageNum,
       pageSize: pageSize,
@@ -439,6 +537,7 @@
       source: 'task-center:tasks'
     }).then(res => {
       if (requestKey !== listRequestKey) return
+      if (typeof syncListCount === 'function') syncListCount(targetStatus, res.total, listStatsSeq)
       const merged = isAppend
         ? appendUniqueTasks(tasks.value, res.list)
         : { list: res.list, added: res.list.length }
@@ -549,8 +648,13 @@
   function applyVerifyLocally(issueId, result, remark) {
     const target = tasks.value.find(task => taskKeyOf(task) === issueId)
     if (target) {
-      // 同步详情缓存：否则随即点进详情仍会看到「待审核」
-      cacheTaskDetail(applyVerifyResult(target, result, remark))
+      const rawUpdated = applyVerifyResult(target, result, remark)
+      const isPass = result === VERIFY_PASS
+      if (!isPass) {
+        resetTaskRead(rawUpdated)
+      }
+      const updated = Object.assign({}, rawUpdated, { isRead: isPass })
+      cacheTaskDetail(updated)
     }
     // 该条已不再是待审核 → 立即移出当前列表
     tasks.value = tasks.value.filter(task => taskKeyOf(task) !== issueId)
@@ -575,12 +679,13 @@
       verifyResult.value = result
       return submitVerify({ issueId, verifyResult: result, remark }).then(() => {
         applyVerifyLocally(issueId, result, remark)
+        if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
         uni.showToast({
           title: result === VERIFY_PASS ? '已审核通过' : '已驳回，退回未处理',
           icon: 'success'
         })
         // 与首页板块同源刷新：否则会出现「列表少了一条、待审核计数没变」的错位
-        return loadTaskStats(dateParams.value)
+        return loadTaskStats(dateParams.value, { includeActive: true })
       }).catch(error => {
         uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
       }).then(() => {
@@ -593,6 +698,11 @@
   // ---- 筛选 ----
   function syncFilterFromShared() {
     const ui = getTaskFilterUIState()
+    const signature = getSessionVersion() + '|' + ui.startDate + '|' + ui.endDate + '|' + ui.isAllTime
+    if (lastFilterSignature && lastFilterSignature !== signature) {
+      resetListCountOverrides()
+    }
+    lastFilterSignature = signature
     startDate.value = ui.startDate
     endDate.value = ui.endDate
     isAllTime.value = ui.isAllTime
@@ -608,6 +718,8 @@
     startDate.value = start <= end ? start : end
     endDate.value = start <= end ? end : start
     isAllTime.value = false
+    lastFilterSignature = getSessionVersion() + '|' + startDate.value + '|' + endDate.value + '|false'
+    resetListCountOverrides()
     refreshPageTasks()
     // 改时间筛选属于明确的用户意图，重置通知首屏是预期行为
     setTimeout(() => {
@@ -621,11 +733,35 @@
     startDate.value = ''
     endDate.value = ''
     isAllTime.value = true
+    lastFilterSignature = getSessionVersion() + '|||true'
+    resetListCountOverrides()
     refreshPageTasks()
     setTimeout(() => {
       const list = noticeListRef.value
       if (list && typeof list.reloadList === 'function') list.reloadList('all-time')
     }, 0)
+  }
+
+  async function onRefresh() {
+    if (isRefreshing.value) return
+    isRefreshing.value = true
+    try {
+      invalidateNoticeStats()
+      const jobs = [refreshPageTasks()]
+      if (currentTab.value === 'notice') {
+        const list = noticeListRef.value
+        if (list && typeof list.reloadList === 'function') {
+          jobs.push(Promise.resolve(list.reloadList('pull-down')))
+        }
+      } else {
+        jobs.push(loadPointStats())
+      }
+      await Promise.all(jobs)
+    } catch (error) {
+      console.error('[WorkCircle] 下拉刷新失败:', error)
+    } finally {
+      isRefreshing.value = false
+    }
   }
 
   function handleUpload() {

@@ -18,11 +18,16 @@ import {
   NO_HAZARD_TEXT,
   PENDING_SCOPE_TEXT,
   ZERO_REPORT_SCOPE_TEXT,
+  currentZeroReportTimestamp,
+  hasCompletedDailySafetyCheck,
+  hasDailyFormHazards,
+  isEffectiveHazardRow,
   isFixedScopeRow,
   isOwnZeroReportPlaceholderRow,
   isTableRowEmpty,
   isUnscannedPendingRow,
   isUnscannedZeroRow,
+  isZeroReportPlaceholderRow,
   normalizeCheckRecordStatus,
   normalizeHazardLevel,
   sortDailyCheckRows
@@ -77,6 +82,33 @@ export function isScopePointScanned(item) {
   return false
 }
 
+/** 读取检查点对象的唯一主键（兼容 checkpointId / pointId / id） */
+export function resolveScopeCheckpointId(item) {
+  if (!item || typeof item !== 'object') return ''
+  return cleanText(pickValue(item.checkpointId, item.pointId, item.id))
+}
+
+/**
+ * 提取当前负责检查点清单中所有未完成现场安全检查（可自动设为零报告）的检查点 ID 列表。
+ * @param {Array<Object>} points
+ * @returns {Array<string>}
+ */
+export function collectUnscannedScopeCheckpointIds(points) {
+  const list = Array.isArray(points) ? points : []
+  const seen = new Set()
+  const ids = []
+  for (let i = 0; i < list.length; i += 1) {
+    const pt = list[i]
+    if (!pt || typeof pt !== 'object') continue
+    if (isScopePointScanned(pt)) continue
+    const cpId = resolveScopeCheckpointId(pt)
+    if (!cpId || seen.has(cpId)) continue
+    seen.add(cpId)
+    ids.push(cpId)
+  }
+  return ids
+}
+
 function toIdSet(ids) {
   if (!ids) return null
   if (ids instanceof Set) return ids
@@ -97,6 +129,26 @@ function toIdSet(ids) {
  * @param {Array<Object>|null} [points]
  * @returns {Array<string>}
  */
+/**
+ * 归一化并补齐各零报告检查点的点击时间映射 `{ [checkpointId]: 'YYYY-MM-DD HH:mm:ss' }`：
+ *   - 已勾选的检查点若已有历史点击时间则保留原时间，新勾选的检查点自动写入 `fallbackTime`；
+ *   - 已取消零报告或已转为现场检查的检查点自动剔除。
+ */
+export function sanitizeZeroReportCheckpointTimes(rawTimes, zeroIds, fallbackTime = '') {
+  const ids = Array.isArray(zeroIds) ? zeroIds : []
+  if (!ids.length) return {}
+  const src = rawTimes && typeof rawTimes === 'object' && !Array.isArray(rawTimes) ? rawTimes : {}
+  const defaultStamp = formatDateTime(fallbackTime) || cleanText(fallbackTime) || currentZeroReportTimestamp()
+  const map = {}
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = cleanText(ids[i])
+    if (!id) continue
+    const prev = cleanText(src[id])
+    map[id] = (prev ? (formatDateTime(prev) || prev) : '') || defaultStamp
+  }
+  return map
+}
+
 export function sanitizeZeroReportCheckpointIds(rawIds, points = null) {
   const source = rawIds instanceof Set
     ? Array.from(rawIds)
@@ -108,7 +160,7 @@ export function sanitizeZeroReportCheckpointIds(rawIds, points = null) {
       const pt = points[i]
       if (!pt || typeof pt !== 'object') continue
       if (isScopePointScanned(pt)) continue
-      const cpId = cleanText(pt.checkpointId)
+      const cpId = resolveScopeCheckpointId(pt)
       if (cpId) eligible.add(cpId)
     }
   }
@@ -146,9 +198,15 @@ export function normalizeScopeCheckMode(item, options = {}) {
 
   const opts = options && typeof options === 'object' ? options : {}
   const zeroSet = toIdSet(opts.zeroReportCheckpointIds)
-  const cpId = cleanText(item.checkpointId)
+  const cpId = resolveScopeCheckpointId(item)
   if (zeroSet !== null) {
-    return (cpId && zeroSet.has(cpId)) ? SCOPE_CHECK_MODE.ZERO : SCOPE_CHECK_MODE.PENDING
+    if (cpId) {
+      return zeroSet.has(cpId) ? SCOPE_CHECK_MODE.ZERO : SCOPE_CHECK_MODE.PENDING
+    }
+    if (opts.defaultUnscannedZero === true) {
+      return SCOPE_CHECK_MODE.ZERO
+    }
+    return SCOPE_CHECK_MODE.PENDING
   }
   if (typeof item.zeroReported === 'boolean') {
     return item.zeroReported ? SCOPE_CHECK_MODE.ZERO : SCOPE_CHECK_MODE.PENDING
@@ -186,13 +244,29 @@ function normalizeScopeIssueItem(issue, parentPoint) {
   const parent = parentPoint && typeof parentPoint === 'object' ? parentPoint : {}
   const issueId = cleanText(pickValue(src.issueId, src.taskId))
   const discoverTime = formatDateTime(pickValue(src.discoverTime, src.scanTime, src.createTime, parent.scanTime))
-  const handleTime = formatDateTime(pickValue(src.verifyTime, src.handleTime, src.finishTime))
+  const handleTime = formatDateTime(pickValue(
+    src.verifyTime,
+    src.handleTime,
+    src.replyTime,
+    src.finishTime,
+    src.completeTime,
+    src.updateTime
+  ))
   const rawLevel = cleanText(pickValue(src.issueLevel, src.issueLevelDesc, parent.issueLevel, parent.issueLevelDesc))
   const levelKey = rawLevel ? (normalizeHazardLevel(rawLevel) || rawLevel) : ''
   const status = normalizeCheckRecordStatus(pickValue(src.issueStatus, parent.issueStatus, '0'))
     || CHECK_RECORD_STATUS.UNPROCESSED
   const assignees = Array.isArray(src.assignees) ? src.assignees : []
   const assigneeNames = cleanText(pickValue(formatAssigneeNames(src), src.assigneeNames, src.chargePersonName))
+  const actualReply = cleanText(pickValue(
+    src.handleRemark,
+    src.replyText,
+    src.replyContent,
+    src.finishDesc,
+    src.finishRemark,
+    src.handleNote,
+    src.rectify
+  ))
   return {
     issueId,
     issueDesc: cleanText(pickValue(src.issueDesc, src.resultText, src.description)),
@@ -201,7 +275,7 @@ function normalizeScopeIssueItem(issue, parentPoint) {
     issueLevelDesc: cleanText(src.issueLevelDesc),
     levelKey,
     issueStatus: status,
-    handleRemark: cleanText(pickValue(src.handleRemark, src.issueSol, src.handleNote)),
+    handleRemark: cleanText(pickValue(actualReply, src.issueSol)),
     handleTime,
     discoverTime,
     assignees,
@@ -221,7 +295,7 @@ function normalizeScopeIssueItem(issue, parentPoint) {
 export function normalizeScopePointCard(raw, options = {}) {
   const item = raw && typeof raw === 'object' ? raw : {}
   const checkMode = normalizeScopeCheckMode(item, options)
-  const checkpointId = cleanText(item.checkpointId)
+  const checkpointId = resolveScopeCheckpointId(item)
   const displayName = formatScopePointName(item)
   const pointName = cleanText(pickValue(item.pointName, item.checkpointName, item.roomNum))
   const unitName = cleanText(pickValue(item.unitName, item.deptName))
@@ -278,6 +352,18 @@ export function normalizeScopePointCard(raw, options = {}) {
 
   const scanned = checkMode === SCOPE_CHECK_MODE.HAZARD || checkMode === SCOPE_CHECK_MODE.SAFE
   const zeroReported = checkMode === SCOPE_CHECK_MODE.ZERO
+  const optsObj = options && typeof options === 'object' ? options : {}
+  const timeMap = optsObj.zeroReportCheckpointTimes && typeof optsObj.zeroReportCheckpointTimes === 'object'
+    ? optsObj.zeroReportCheckpointTimes
+    : null
+  const rawZeroTime = zeroReported
+    ? pickValue(
+        checkpointId && timeMap ? timeMap[checkpointId] : '',
+        item.zeroReportTime,
+        optsObj.zeroReportTime
+      )
+    : ''
+  const zeroReportTime = rawZeroTime ? (formatDateTime(rawZeroTime) || cleanText(rawZeroTime)) : ''
 
   return {
     checkpointId,
@@ -299,6 +385,7 @@ export function normalizeScopePointCard(raw, options = {}) {
     scanned,
     hasHazard: checkMode === SCOPE_CHECK_MODE.HAZARD,
     zeroReported,
+    zeroReportTime,
     scanTime,
     issueId: topIssueId || (issues[0] ? issues[0].issueId : ''),
     issueCount: checkMode === SCOPE_CHECK_MODE.HAZARD ? Math.max(1, issues.length) : 0,
@@ -390,7 +477,10 @@ export function buildRowsFromScopePoints(rawPoints, options = {}) {
   const list = Array.isArray(rawPoints) ? rawPoints : []
   const opts = options && typeof options === 'object' ? options : {}
   const includeSource = isSafetyOfficerScopeRole(opts.roleKey)
-  const hasExplicitZeroOption = opts.zeroReportCheckpointIds !== undefined || opts.defaultUnscannedZero === true
+  const hasExplicitZeroOption = opts.zeroReportCheckpointIds !== undefined
+    || opts.defaultUnscannedZero === true
+    || opts.zeroReportTime !== undefined
+    || opts.zeroReportCheckpointTimes !== undefined
   const rows = []
 
   list.forEach((raw, pointIdx) => {
@@ -468,6 +558,14 @@ export function buildRowsFromScopePoints(rawPoints, options = {}) {
     }
 
     if (card.checkMode === SCOPE_CHECK_MODE.ZERO) {
+      const timeMap = opts.zeroReportCheckpointTimes && typeof opts.zeroReportCheckpointTimes === 'object'
+        ? opts.zeroReportCheckpointTimes
+        : null
+      const zeroAt = splitDateTime(pickValue(
+        card.zeroReportTime,
+        checkpointId && timeMap ? timeMap[checkpointId] : '',
+        opts.zeroReportTime
+      ))
       rows.push({
         recordId: '',
         checkpointId,
@@ -475,13 +573,13 @@ export function buildRowsFromScopePoints(rawPoints, options = {}) {
         unscannedZero: true,
         scopeRowKey: `cp:${checkpointId || pointIdx}:zero`,
         point,
-        checkDate: '',
-        checkTime: '',
+        checkDate: zeroAt.date,
+        checkTime: zeroAt.time,
         problem: ZERO_REPORT_SCOPE_TEXT,
         level: '',
         handle: ZERO_REPORT_SCOPE_TEXT,
         handler: ownerNames,
-        handleTime: '',
+        handleTime: zeroAt.date ? `${zeroAt.date} ${zeroAt.time}`.trim() : '',
         status: '',
         source
       })
@@ -523,7 +621,7 @@ export function mergeScopeAndExtraTaskRows(scopeRows, candidateRows, options = {
   const seenPointNames = new Set()
 
   fixedList.forEach(row => {
-    const rid = cleanText(row && row.recordId)
+    const rid = cleanText(row && (row.recordId || row.sourceRecordId))
     const cid = cleanText(row && row.checkpointId)
     const pt = cleanText(row && row.point)
     if (rid) seenRecordIds.add(rid)
@@ -545,13 +643,14 @@ export function mergeScopeAndExtraTaskRows(scopeRows, candidateRows, options = {
       || isUnscannedZeroRow(row)
       || isUnscannedPendingRow(row)
     ) return
-    const rid = cleanText(row.recordId)
+    const rid = cleanText(row.recordId || row.sourceRecordId)
     const cid = cleanText(row.checkpointId)
     const pt = cleanText(row.point)
+    const hasTaskIdentity = isAutoRow(row) || Boolean(cleanText(row.sourceRecordId))
     if (rid && seenRecordIds.has(rid)) return
     // 同属固定检查点清单的任务以 today-checklist 权威聚合为准；仅保留范围外额外新增检查任务
     if (cid && seenCheckpointIds.has(cid)) return
-    if (!cid && !isAutoRow(row) && pt && seenPointNames.has(pt)) return
+    if (!cid && !hasTaskIdentity && pt && seenPointNames.has(pt)) return
     if (rid) seenRecordIds.add(rid)
     extra.push(row)
   })
@@ -563,26 +662,135 @@ function normalizeMatchAlias(value) {
   return cleanText(value).replace(/\s+/g, ' ').toLowerCase()
 }
 
+function combineCandidateAndSubordinateRows(candidateRows, subordinateRows) {
+  if (!Array.isArray(subordinateRows)) return candidateRows
+  const base = Array.isArray(candidateRows)
+    ? candidateRows.map(r => (r && typeof r === 'object' ? { ...r } : r))
+    : []
+  const byTaskId = new Map()
+  base.forEach((row, idx) => {
+    const tid = cleanText(row && (row.recordId || row.sourceRecordId))
+    if (tid && !byTaskId.has(tid)) byTaskId.set(tid, idx)
+  })
+
+  subordinateRows.forEach(subRow => {
+    if (!subRow || typeof subRow !== 'object' || isTableRowEmpty(subRow)) return
+    if (isUnscannedPendingRow(subRow) || isUnscannedZeroRow(subRow) || isZeroReportPlaceholderRow(subRow)) return
+    const tid = cleanText(subRow.recordId || subRow.sourceRecordId)
+    if (tid && byTaskId.has(tid)) {
+      const idx = byTaskId.get(tid)
+      const target = base[idx]
+      if (!cleanText(target.source) && cleanText(subRow.source)) target.source = cleanText(subRow.source)
+      if (!cleanText(target.checkpointId) && cleanText(subRow.checkpointId)) target.checkpointId = cleanText(subRow.checkpointId)
+      if (!cleanText(target.handle) && cleanText(subRow.handle) && cleanText(target.status) !== CHECK_RECORD_STATUS.UNPROCESSED) {
+        target.handle = cleanText(subRow.handle)
+      }
+      if (!cleanText(target.handleTime) && cleanText(subRow.handleTime) && cleanText(target.status) !== CHECK_RECORD_STATUS.UNPROCESSED) {
+        target.handleTime = cleanText(subRow.handleTime)
+      }
+      if (!cleanText(target.handler) && cleanText(subRow.handler)) target.handler = cleanText(subRow.handler)
+      return
+    }
+    if (tid) byTaskId.set(tid, base.length)
+    base.push({ ...subRow })
+  })
+
+  return base
+}
+
+function enrichExistingScopePointIssues(pt, liveRowByTaskId) {
+  if (!pt || typeof pt !== 'object' || !liveRowByTaskId || !liveRowByTaskId.size) return pt
+  const rawIssues = Array.isArray(pt.issues) ? pt.issues : []
+  if (rawIssues.length > 0) {
+    let changed = false
+    const nextIssues = rawIssues.map(iss => {
+      if (!iss || typeof iss !== 'object') return iss
+      const id = cleanText(pickValue(iss.issueId, iss.taskId))
+      const live = id ? liveRowByTaskId.get(id) : null
+      if (!live) return iss
+      const next = { ...iss }
+      const liveStatus = normalizeCheckRecordStatus(live.status)
+      if (liveStatus && liveStatus !== cleanText(iss.issueStatus)) {
+        next.issueStatus = liveStatus
+        changed = true
+      }
+      const handled = (next.issueStatus || liveStatus) === CHECK_RECORD_STATUS.REVIEWING
+        || (next.issueStatus || liveStatus) === CHECK_RECORD_STATUS.COMPLETED
+      if (handled) {
+        if (cleanText(live.handle) && cleanText(live.handle) !== cleanText(iss.handleRemark)) {
+          next.handleRemark = cleanText(live.handle)
+          changed = true
+        }
+        if (cleanText(live.handleTime) && cleanText(live.handleTime) !== cleanText(iss.handleTime)) {
+          next.handleTime = cleanText(live.handleTime)
+          changed = true
+        }
+        if (cleanText(live.handler) && cleanText(live.handler) !== cleanText(iss.handleUserName)) {
+          next.handleUserName = cleanText(live.handler)
+          changed = true
+        }
+      }
+      return changed ? next : iss
+    })
+    return changed ? { ...pt, issues: nextIssues } : pt
+  }
+
+  const topId = cleanText(pt.issueId)
+  const live = topId ? liveRowByTaskId.get(topId) : null
+  if (!live) return pt
+  const liveStatus = normalizeCheckRecordStatus(live.status)
+  const handled = liveStatus === CHECK_RECORD_STATUS.REVIEWING || liveStatus === CHECK_RECORD_STATUS.COMPLETED
+  const next = { ...pt }
+  let changed = false
+  if (liveStatus && liveStatus !== cleanText(pt.issueStatus)) {
+    next.issueStatus = liveStatus
+    changed = true
+  }
+  if (handled) {
+    if (cleanText(live.handle) && cleanText(live.handle) !== cleanText(pt.handleRemark)) {
+      next.handleRemark = cleanText(live.handle)
+      changed = true
+    }
+    if (cleanText(live.handleTime) && cleanText(live.handleTime) !== cleanText(pt.handleTime)) {
+      next.handleTime = cleanText(live.handleTime)
+      changed = true
+    }
+    if (cleanText(live.handler) && cleanText(live.handler) !== cleanText(pt.handleUserName)) {
+      next.handleUserName = cleanText(live.handler)
+      changed = true
+    }
+  }
+  return changed ? next : pt
+}
+
 /**
- * 真机联调预览模式（`scopeData.localPreview === true`）下，将当日真实发起的任务行按检查点 ID 或点位名/唯一房间号
- * 回填到负责检查点清单上，使真机在后端尚未部署 `/safety/grid-scope/today-checklist` 时也能跑通完整的
- * 「待检查 → 跳转安全检查提交 → 返回自动变为无隐患/有隐患」实时联动，且避免同点任务重复落入范围外额外行。
+ * 将当日真实发起/下级网格员提交的任务行按检查点 ID 或点位名/唯一房间号回填到负责检查点清单上：
+ *   - 本地预览模式（`onlySupplementUnscanned !== true`）：全量按匹配任务驱动点位四态；
+ *   - 服务端清单模式（`onlySupplementUnscanned === true`）：补充尚未标记已检点位的下级已交任务，并用实时任务详情更新既有隐患的处理进度与整改说明。
  */
-export function overlayLocalPreviewTasks(rawItems, candidateRows) {
+export function overlayLocalPreviewTasks(rawItems, candidateRows, options = {}) {
   const points = Array.isArray(rawItems) ? rawItems : []
   const rows = Array.isArray(candidateRows) ? candidateRows : null
   if (!points.length || !rows || !rows.length) {
     return { items: points, candidateRows: rows }
   }
+  const onlySupplementUnscanned = Boolean(options && options.onlySupplementUnscanned === true)
 
   const byCheckpointId = new Map()
   const byFullAlias = new Map()
   const roomCounts = new Map()
   const roomFirstIdx = new Map()
+  const liveRowByTaskId = new Map()
+
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object') return
+    const tid = cleanText(row.recordId || row.sourceRecordId)
+    if (tid && !liveRowByTaskId.has(tid)) liveRowByTaskId.set(tid, row)
+  })
 
   points.forEach((pt, idx) => {
     if (!pt || typeof pt !== 'object') return
-    const cpId = cleanText(pt.checkpointId)
+    const cpId = resolveScopeCheckpointId(pt)
     if (cpId && !byCheckpointId.has(cpId)) byCheckpointId.set(cpId, idx)
 
     const building = cleanText(pickValue(pt.buildingName, pt.bcName, pt.bCName))
@@ -643,7 +851,7 @@ export function overlayLocalPreviewTasks(rawItems, candidateRows) {
 
     if (hitIdx >= 0) {
       matchedByIdx[hitIdx].push(row)
-      const targetCpId = cleanText(points[hitIdx] && points[hitIdx].checkpointId)
+      const targetCpId = resolveScopeCheckpointId(points[hitIdx])
       normalizedCandidates.push(targetCpId && !cid ? { ...row, checkpointId: targetCpId } : row)
     } else {
       normalizedCandidates.push(row)
@@ -651,22 +859,32 @@ export function overlayLocalPreviewTasks(rawItems, candidateRows) {
   })
 
   const enrichedItems = points.map((pt, idx) => {
+    if (onlySupplementUnscanned && isScopePointScanned(pt)) {
+      return enrichExistingScopePointIssues(pt, liveRowByTaskId)
+    }
     const matched = matchedByIdx[idx]
     if (!matched || !matched.length) return pt
+    const fallbackInspector = cleanText(matched.find(r => cleanText(r && r.source)) && matched.find(r => cleanText(r && r.source)).source)
     const hazardRows = matched.filter(r => r.noHazard !== true && cleanText(r.problem) !== NO_HAZARD_TEXT)
     if (hazardRows.length > 0) {
-      const issues = hazardRows.map(r => ({
-        issueId: cleanText(r.recordId),
-        issueDesc: cleanText(r.problem),
-        issueLevel: cleanText(r.level),
-        issueStatus: cleanText(r.status) || CHECK_RECORD_STATUS.UNPROCESSED,
-        handleRemark: cleanText(r.handle),
-        handleTime: cleanText(r.handleTime),
-        discoverTime: [cleanText(r.checkDate), cleanText(r.checkTime)].filter(Boolean).join(' '),
-        assigneeNames: cleanText(r.handler)
-      }))
+      const issues = hazardRows.map(r => {
+        const status = cleanText(r.status) || CHECK_RECORD_STATUS.UNPROCESSED
+        const handled = status === CHECK_RECORD_STATUS.REVIEWING || status === CHECK_RECORD_STATUS.COMPLETED
+        return {
+          issueId: cleanText(r.recordId || r.sourceRecordId),
+          issueDesc: cleanText(r.problem),
+          issueLevel: cleanText(r.level),
+          issueStatus: status,
+          handleRemark: cleanText(r.handle),
+          handleTime: cleanText(r.handleTime),
+          discoverTime: [cleanText(r.checkDate), cleanText(r.checkTime)].filter(Boolean).join(' '),
+          assigneeNames: cleanText(r.handler),
+          handleUserName: handled ? cleanText(r.handler) : ''
+        }
+      })
       return {
         ...pt,
+        assignedUserName: cleanText(pt.assignedUserName) || fallbackInspector,
         checkMode: SCOPE_CHECK_MODE.HAZARD,
         scanned: true,
         hasHazard: true,
@@ -680,11 +898,12 @@ export function overlayLocalPreviewTasks(rawItems, candidateRows) {
     const scanTime = [cleanText(firstSafe.checkDate), cleanText(firstSafe.checkTime)].filter(Boolean).join(' ')
     return {
       ...pt,
+      assignedUserName: cleanText(pt.assignedUserName) || fallbackInspector,
       checkMode: SCOPE_CHECK_MODE.SAFE,
       scanned: true,
       hasHazard: false,
       scanTime,
-      issueId: cleanText(firstSafe.recordId),
+      issueId: cleanText(firstSafe.recordId || firstSafe.sourceRecordId),
       issues: []
     }
   })
@@ -705,32 +924,147 @@ export function applyScopeChecklistToDailyModel(model, scopeData, candidateRows 
     ? scopeData.items
     : (Array.isArray(scopeData) ? scopeData : (Array.isArray(model.scopePoints) ? model.scopePoints : []))
   const isLocalPreview = Boolean(scopeData && !Array.isArray(scopeData) && scopeData.localPreview === true)
-  const overlaid = isLocalPreview
-    ? overlayLocalPreviewTasks(baseRawItems, candidateRows)
-    : { items: baseRawItems, candidateRows }
+  const hasFreshSubordinateSync = Array.isArray(opts.subordinateRows)
+  const mergedInputCandidates = combineCandidateAndSubordinateRows(candidateRows, opts.subordinateRows)
+  const overlaid = overlayLocalPreviewTasks(baseRawItems, mergedInputCandidates, {
+    onlySupplementUnscanned: !isLocalPreview
+  })
   const rawItems = overlaid.items
   const effectiveCandidateRows = overlaid.candidateRows
+  const current = Array.isArray(model[blockKey]) ? model[blockKey] : []
+  const retainedCurrentRows = current.filter(row => {
+    if (isFixedScopeRow(row)) return false
+    if (Array.isArray(effectiveCandidateRows)) {
+      if (isAutoRow(row)) return false
+      if (hasFreshSubordinateSync && row && (cleanText(row.sourceRecordId) || cleanText(row.sourceRowId))) {
+        return false
+      }
+    }
+    return true
+  })
+  const candidates = Array.isArray(effectiveCandidateRows)
+    ? effectiveCandidateRows.concat(retainedCurrentRows)
+    : retainedCurrentRows
+  const rawHasScannedPoint = rawItems.some(pt => isScopePointScanned(pt))
+  const candidateHasCheckedRow = candidates.some(row => (
+    row
+    && typeof row === 'object'
+    && !isTableRowEmpty(row)
+    && !isZeroReportPlaceholderRow(row)
+    && !isUnscannedZeroRow(row)
+    && !isUnscannedPendingRow(row)
+  ))
+  const shouldAutoExpandOuterZero = opts.zeroReportCheckpointIds === undefined
+    && model.zeroReport === true
+    && model._hasZeroReportCheckpointIds !== true
+    && !rawHasScannedPoint
+    && !candidateHasCheckedRow
+
+  let syncedSubZeroList = Array.isArray(model._syncedSubordinateZeroIds)
+    ? model._syncedSubordinateZeroIds.map(id => cleanText(id)).filter(Boolean)
+    : []
+  let baseModelZeroIds = Array.isArray(model.zeroReportCheckpointIds)
+    ? model.zeroReportCheckpointIds.slice()
+    : []
+  const subZeroTimeAdditions = {}
+  if (
+    opts.zeroReportCheckpointIds === undefined
+    && Array.isArray(opts.subordinateZeroCheckpointIds)
+    && opts.subordinateZeroCheckpointIds.length > 0
+  ) {
+    const syncedSet = new Set(syncedSubZeroList)
+    const subTimes = opts.subordinateZeroCheckpointTimes && typeof opts.subordinateZeroCheckpointTimes === 'object'
+      ? opts.subordinateZeroCheckpointTimes
+      : {}
+    opts.subordinateZeroCheckpointIds.forEach(rawId => {
+      const id = cleanText(rawId)
+      if (!id || syncedSet.has(id)) return
+      syncedSet.add(id)
+      syncedSubZeroList.push(id)
+      if (baseModelZeroIds.indexOf(id) === -1) baseModelZeroIds.push(id)
+      const ts = cleanText(subTimes[id])
+      if (ts) subZeroTimeAdditions[id] = ts
+    })
+  }
+
   const rawZeroIds = opts.zeroReportCheckpointIds !== undefined
     ? opts.zeroReportCheckpointIds
-    : model.zeroReportCheckpointIds
+    : (shouldAutoExpandOuterZero ? collectUnscannedScopeCheckpointIds(rawItems) : baseModelZeroIds)
   const zeroReportCheckpointIds = sanitizeZeroReportCheckpointIds(rawZeroIds, rawItems)
-  const cards = rawItems.map(pt => normalizeScopePointCard(pt, { zeroReportCheckpointIds }))
+  const defaultUnscannedZero = opts.defaultUnscannedZero === true || shouldAutoExpandOuterZero
+  const hasAnyUnscanned = rawItems.some(pt => pt && typeof pt === 'object' && !isScopePointScanned(pt))
+  const hasZeroSelection = zeroReportCheckpointIds.length > 0 || (defaultUnscannedZero && hasAnyUnscanned)
+  const baseTimeMap = (opts.zeroReportCheckpointTimes && typeof opts.zeroReportCheckpointTimes === 'object')
+    ? opts.zeroReportCheckpointTimes
+    : (model.zeroReportCheckpointTimes && typeof model.zeroReportCheckpointTimes === 'object'
+      ? model.zeroReportCheckpointTimes
+      : {})
+  const existingTimeMap = Object.keys(subZeroTimeAdditions).length > 0
+    ? { ...subZeroTimeAdditions, ...baseTimeMap }
+    : baseTimeMap
+  const requestedTime = opts.zeroReportTime !== undefined
+    ? cleanText(opts.zeroReportTime)
+    : cleanText(model.zeroReportTime)
+  const fallbackStamp = requestedTime || currentZeroReportTimestamp()
+  const zeroReportCheckpointTimes = hasZeroSelection
+    ? sanitizeZeroReportCheckpointTimes(existingTimeMap, zeroReportCheckpointIds, fallbackStamp)
+    : {}
+  let nextZeroReportTime = ''
+  if (hasZeroSelection) {
+    const latestMappedTime = zeroReportCheckpointIds.length > 0
+      ? cleanText(zeroReportCheckpointTimes[zeroReportCheckpointIds[zeroReportCheckpointIds.length - 1]])
+      : ''
+    nextZeroReportTime = formatDateTime(requestedTime || latestMappedTime || fallbackStamp)
+      || cleanText(requestedTime || latestMappedTime || fallbackStamp)
+  }
+  const cards = rawItems.map(pt => normalizeScopePointCard(pt, {
+    zeroReportCheckpointIds,
+    defaultUnscannedZero,
+    zeroReportTime: nextZeroReportTime,
+    zeroReportCheckpointTimes
+  }))
   const summary = computeScopeSummary(cards, scopeData && !Array.isArray(scopeData) ? scopeData : null)
   const scopeRows = buildRowsFromScopePoints(cards, {
     roleKey: opts.roleKey,
-    zeroReportCheckpointIds
+    zeroReportCheckpointIds,
+    defaultUnscannedZero,
+    zeroReportTime: nextZeroReportTime,
+    zeroReportCheckpointTimes
   })
-  const current = Array.isArray(model[blockKey]) ? model[blockKey] : []
-  const candidates = Array.isArray(effectiveCandidateRows)
-    ? effectiveCandidateRows.concat(current.filter(row => !isAutoRow(row) && !isFixedScopeRow(row)))
-    : current.filter(row => !isFixedScopeRow(row))
   const nextRows = mergeScopeAndExtraTaskRows(scopeRows, candidates, {
     excludedIds: model.removedRecordIds
   })
+  const hasHazards = summary.scannedHazardCount > 0
+    || nextRows.some(row => isEffectiveHazardRow(row))
+    || (Array.isArray(model.hazards) && model.hazards.some(row => !isTableRowEmpty(row)))
+  const hasCompletedChecks = hasHazards
+    || summary.scannedCount > 0
+    || nextRows.some(row => (
+      !isTableRowEmpty(row)
+      && !isZeroReportPlaceholderRow(row)
+      && !isUnscannedZeroRow(row)
+      && !isUnscannedPendingRow(row)
+    ))
+  let nextZeroReport = false
+  if (!hasCompletedChecks && summary.pendingCount === 0) {
+    if (opts.zeroReport !== undefined) {
+      nextZeroReport = Boolean(opts.zeroReport)
+    } else if (summary.zeroReportCount > 0) {
+      nextZeroReport = true
+    } else {
+      nextZeroReport = Boolean(model.zeroReport)
+    }
+  }
+
+  if (nextZeroReport && !nextZeroReportTime) {
+    nextZeroReportTime = formatDateTime(requestedTime) || cleanText(requestedTime) || currentZeroReportTimestamp()
+  }
 
   const prevJson = JSON.stringify({
     scopeConfigured: Boolean(model.scopeConfigured),
     zeroIds: Array.isArray(model.zeroReportCheckpointIds) ? model.zeroReportCheckpointIds : [],
+    zeroTime: cleanText(model.zeroReportTime),
+    zeroTimes: model.zeroReportCheckpointTimes || {},
     zeroReport: Boolean(model.zeroReport),
     summary: model.scopeSummary || null,
     rows: current
@@ -738,8 +1072,13 @@ export function applyScopeChecklistToDailyModel(model, scopeData, candidateRows 
 
   model.scopeConfigured = true
   model.zeroReportCheckpointIds = zeroReportCheckpointIds
+  model.zeroReportTime = nextZeroReportTime
+  model.zeroReportCheckpointTimes = zeroReportCheckpointTimes
   model._hasZeroReportCheckpointIds = true
-  model.zeroReport = zeroReportCheckpointIds.length > 0
+  if (syncedSubZeroList.length > 0) {
+    model._syncedSubordinateZeroIds = syncedSubZeroList
+  }
+  model.zeroReport = nextZeroReport
   model.scopePoints = cards
   model.scopeSummary = summary
   model[blockKey] = nextRows
@@ -747,6 +1086,8 @@ export function applyScopeChecklistToDailyModel(model, scopeData, candidateRows 
   const nextJson = JSON.stringify({
     scopeConfigured: true,
     zeroIds: zeroReportCheckpointIds,
+    zeroTime: nextZeroReportTime,
+    zeroTimes: zeroReportCheckpointTimes,
     zeroReport: model.zeroReport,
     summary,
     rows: nextRows
@@ -757,7 +1098,82 @@ export function applyScopeChecklistToDailyModel(model, scopeData, candidateRows 
     summary,
     rows: nextRows,
     zeroReportCheckpointIds,
+    hasHazards,
+    hasCompletedChecks,
     changed: prevJson !== nextJson
+  }
+}
+
+/**
+ * 外围「零报告」一键切换（仅在当前未完成任何现场安全检查且无任何隐患时允许触发）：
+ *   - 若当前存在隐患记录，拒绝切换并返回 `{ ok: false, reason: 'has-hazard' }`；
+ *   - 若当前已有检查点完成了安全检查（含无隐患），拒绝切换并返回 `{ ok: false, reason: 'has-safety-check' }`；
+ *   - 若全部检查点均尚未做现场安全检查：点击自动将全部检查点设为「零报告」（无需手选），再次点击取消恢复为「待检查」。
+ */
+export function toggleScopeOuterZeroReport(model, options = {}) {
+  if (!model || typeof model !== 'object') {
+    return { ok: false, reason: 'invalid-model', active: false, zeroReportCount: 0, pendingCount: 0, changed: false }
+  }
+  const opts = options && typeof options === 'object' ? options : {}
+  const blockKey = cleanText(opts.blockKey) || 'items'
+  const rawPoints = Array.isArray(model.scopePoints) ? model.scopePoints : []
+
+  if (hasDailyFormHazards(model)) {
+    return { ok: false, reason: 'has-hazard', active: false, zeroReportCount: 0, pendingCount: 0, changed: false }
+  }
+  if (hasCompletedDailySafetyCheck(model)) {
+    return { ok: false, reason: 'has-safety-check', active: false, zeroReportCount: 0, pendingCount: 0, changed: false }
+  }
+
+  const currentSummary = computeScopeSummary(rawPoints, model.scopeSummary, {
+    zeroReportCheckpointIds: model.zeroReportCheckpointIds
+  })
+  const currentlyActive = currentSummary.pendingCount === 0
+    && (Boolean(model.zeroReport) || currentSummary.zeroReportCount > 0)
+
+  if (currentlyActive) {
+    const cleared = applyScopeChecklistToDailyModel(model, rawPoints, null, {
+      roleKey: opts.roleKey,
+      blockKey,
+      zeroReportCheckpointIds: [],
+      zeroReportTime: '',
+      zeroReportCheckpointTimes: {},
+      zeroReport: false
+    })
+    return {
+      ok: true,
+      active: false,
+      zeroReportTime: '',
+      zeroReportCount: cleared.summary.zeroReportCount,
+      pendingCount: cleared.summary.pendingCount,
+      totalCount: cleared.summary.totalCount,
+      changed: cleared.changed
+    }
+  }
+
+  const actionTime = cleanText(opts.actionTime) || currentZeroReportTimestamp()
+  const allUnscannedIds = collectUnscannedScopeCheckpointIds(rawPoints)
+  const freshTimes = {}
+  for (let i = 0; i < allUnscannedIds.length; i += 1) {
+    freshTimes[allUnscannedIds[i]] = actionTime
+  }
+  const applied = applyScopeChecklistToDailyModel(model, rawPoints, null, {
+    roleKey: opts.roleKey,
+    blockKey,
+    zeroReportCheckpointIds: allUnscannedIds,
+    zeroReportTime: actionTime,
+    zeroReportCheckpointTimes: freshTimes,
+    zeroReport: true,
+    defaultUnscannedZero: true
+  })
+  return {
+    ok: true,
+    active: true,
+    zeroReportTime: model.zeroReportTime,
+    zeroReportCount: applied.summary.zeroReportCount,
+    pendingCount: applied.summary.pendingCount,
+    totalCount: applied.summary.totalCount,
+    changed: applied.changed
   }
 }
 
@@ -809,27 +1225,62 @@ export function applyScopeSnapshotToDailyModel(model, detail, options = {}) {
     for (let i = 0; i < rawPoints.length; i += 1) {
       const pt = rawPoints[i]
       if (!pt || isScopePointScanned(pt)) continue
-      const cpId = cleanText(pt.checkpointId)
+      const cpId = resolveScopeCheckpointId(pt)
       if (cpId) legacyZeroIds.push(cpId)
     }
     zeroReportCheckpointIds = sanitizeZeroReportCheckpointIds(legacyZeroIds, rawPoints)
   }
 
   const defaultUnscannedZero = !hasExplicitZeroList && status !== '0'
+  const snapshotFallbackTime = cleanText(pickValue(
+    model.zeroReportTime,
+    status !== '0' ? pickValue(d.submitTime, d.updateTime, d.createTime) : ''
+  ))
+  const snapshotTimeMap = (zeroReportCheckpointIds.length > 0 && snapshotFallbackTime)
+    ? sanitizeZeroReportCheckpointTimes(model.zeroReportCheckpointTimes, zeroReportCheckpointIds, snapshotFallbackTime)
+    : (model.zeroReportCheckpointTimes && typeof model.zeroReportCheckpointTimes === 'object'
+      ? model.zeroReportCheckpointTimes
+      : {})
   const cards = rawPoints.map(pt => normalizeScopePointCard(pt, {
     zeroReportCheckpointIds: defaultUnscannedZero ? undefined : zeroReportCheckpointIds,
-    defaultUnscannedZero
+    defaultUnscannedZero,
+    zeroReportTime: snapshotFallbackTime,
+    zeroReportCheckpointTimes: snapshotTimeMap
   }))
   const summary = computeScopeSummary(cards, d.scopeSummary)
-  const scopeRows = buildRowsFromScopePoints(cards, { roleKey })
+  const scopeRows = buildRowsFromScopePoints(cards, {
+    roleKey,
+    zeroReportTime: snapshotFallbackTime,
+    zeroReportCheckpointTimes: snapshotTimeMap
+  })
   const existingItems = Array.isArray(model.items) ? model.items : []
+  const mergedItems = mergeScopeAndExtraTaskRows(scopeRows, existingItems)
+  const hasHazards = summary.scannedHazardCount > 0
+    || mergedItems.some(row => isEffectiveHazardRow(row))
+    || (Array.isArray(model.hazards) && model.hazards.some(row => !isTableRowEmpty(row)))
+  const hasCompletedChecks = hasHazards
+    || summary.scannedCount > 0
+    || mergedItems.some(row => (
+      !isTableRowEmpty(row)
+      && !isZeroReportPlaceholderRow(row)
+      && !isUnscannedZeroRow(row)
+      && !isUnscannedPendingRow(row)
+    ))
 
   model.scopeConfigured = true
   model.zeroReportCheckpointIds = zeroReportCheckpointIds
+  if (summary.zeroReportCount > 0 && snapshotFallbackTime) {
+    model.zeroReportTime = formatDateTime(snapshotFallbackTime) || snapshotFallbackTime
+    model.zeroReportCheckpointTimes = snapshotTimeMap
+  }
   model._hasZeroReportCheckpointIds = true
-  model.zeroReport = zeroReportCheckpointIds.length > 0 || summary.zeroReportCount > 0
+  model.zeroReport = !hasCompletedChecks && summary.pendingCount === 0 && (
+    Boolean(model.zeroReport)
+    || zeroReportCheckpointIds.length > 0
+    || summary.zeroReportCount > 0
+  )
   model.scopePoints = cards
   model.scopeSummary = summary
-  model.items = mergeScopeAndExtraTaskRows(scopeRows, existingItems)
+  model.items = mergedItems
   return model
 }

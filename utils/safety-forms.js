@@ -411,7 +411,7 @@ const WEEKLY_FORM = {
         { key: 'weekClosedCount', label: '本周整改销号', unit: '项', inputType: 'number' }
       ]
     },
-    { type: 'section', text: '三、本周检查发现问题清单（可附表）' },
+    { type: 'section', text: '三、本周检查发现问题清单（可附表）', tone: 'yellow' },
     {
       type: 'table',
       key: 'issues',
@@ -587,6 +587,31 @@ export const ZERO_REPORT_UNFILLED_TEXT = '未填写'
 export const ZERO_REPORT_SCOPE_TEXT = '零报告'
 export const PENDING_SCOPE_TEXT = '待检查'
 
+function pad2ZeroTime(value) {
+  return String(value).padStart(2, '0')
+}
+
+/** 生成当前本地零报告时间戳（YYYY-MM-DD HH:mm:ss） */
+export function currentZeroReportTimestamp(date = new Date()) {
+  const d = date instanceof Date && !isNaN(date.getTime()) ? date : new Date()
+  return `${d.getFullYear()}-${pad2ZeroTime(d.getMonth() + 1)}-${pad2ZeroTime(d.getDate())} ${pad2ZeroTime(d.getHours())}:${pad2ZeroTime(d.getMinutes())}:${pad2ZeroTime(d.getSeconds())}`
+}
+
+/** 解析零报告时间戳，返回表格与卡片所需的日期、时分与合并展示串 */
+export function parseZeroReportDateTime(value) {
+  const raw = value === undefined || value === null ? '' : String(value).trim()
+  if (!raw || raw === ZERO_REPORT_UNFILLED_TEXT) {
+    return { date: '', time: '', full: '' }
+  }
+  const normalized = raw.replace('T', ' ')
+  const parts = normalized.split(/\s+/)
+  const date = parts[0] || ''
+  const timeRaw = parts[1] || ''
+  const time = timeRaw ? timeRaw.slice(0, 5) : ''
+  const full = date && time ? `${date} ${time}` : (date || time)
+  return { date, time, full }
+}
+
 const DAILY_ITEM_COLUMN_KEYS = [
   'point',
   'checkDate',
@@ -686,6 +711,74 @@ export function isEffectiveHazardRow(row) {
   )
 }
 
+/**
+ * 判断日检表当前是否存在任何隐患记录（固定检查点已查出隐患、表内存在有效隐患行、或附加隐患块非空）。
+ */
+export function hasDailyFormHazards(model) {
+  if (!model || typeof model !== 'object') return false
+  if (Array.isArray(model.scopePoints) && model.scopePoints.length > 0) {
+    const hasPointHazard = model.scopePoints.some(pt => {
+      if (!pt || typeof pt !== 'object') return false
+      const mode = cellText(pt, 'checkMode').toUpperCase()
+      return pt.hasHazard === true
+        || mode === 'SCANNED_HAZARD'
+        || (Array.isArray(pt.issues) && pt.issues.length > 0)
+    })
+    if (hasPointHazard) return true
+  } else if (model.scopeConfigured === true && model.scopeSummary && Number(model.scopeSummary.scannedHazardCount) > 0) {
+    return true
+  }
+  if (Array.isArray(model.items) && model.items.some(row => isEffectiveHazardRow(row))) {
+    return true
+  }
+  if (Array.isArray(model.hazards) && model.hazards.some(row => !isTableRowEmpty(row))) {
+    return true
+  }
+  return false
+}
+
+/**
+ * 判断日检表当前是否已有检查点完成了现场「安全检查」（含「无隐患」或「有隐患」，以及范围外安全检查记录）。
+ * 业务规则：一旦在表格内完成了任何安全检查，外围「零报告」即不可再点击，剩余未检点位须在检查表格内处理。
+ */
+export function hasCompletedDailySafetyCheck(model) {
+  if (!model || typeof model !== 'object') return false
+  if (hasDailyFormHazards(model)) return true
+  if (Array.isArray(model.scopePoints) && model.scopePoints.length > 0) {
+    const hasScannedPoint = model.scopePoints.some(pt => {
+      if (!pt || typeof pt !== 'object') return false
+      const mode = cellText(pt, 'checkMode').toUpperCase()
+      return pt.scanned === true
+        || pt.hasHazard === true
+        || mode === 'SCANNED_HAZARD'
+        || mode === 'SCANNED_SAFE'
+        || (Array.isArray(pt.issues) && pt.issues.length > 0)
+    })
+    if (hasScannedPoint) return true
+  } else if (model.scopeConfigured === true && model.scopeSummary) {
+    if (
+      Number(model.scopeSummary.scannedCount) > 0
+      || Number(model.scopeSummary.scannedHazardCount) > 0
+      || Number(model.scopeSummary.scannedSafeCount) > 0
+    ) {
+      return true
+    }
+  }
+  if (Array.isArray(model.items)) {
+    const hasCheckedRow = model.items.some(row => {
+      if (!row || typeof row !== 'object' || isTableRowEmpty(row)) return false
+      if (
+        isZeroReportPlaceholderRow(row)
+        || isUnscannedZeroRow(row)
+        || isUnscannedPendingRow(row)
+      ) return false
+      return true
+    })
+    if (hasCheckedRow) return true
+  }
+  return false
+}
+
 const HAZARD_LEVEL_RANK = {
   especially_major: 4,
   major: 3,
@@ -775,16 +868,47 @@ export function syncZeroReportPlaceholderRows(model) {
   if (!model || typeof model !== 'object') return { rows: [], changed: false }
   const current = Array.isArray(model.items) ? model.items : []
   const withoutOwnPlaceholder = current.filter(row => !isOwnZeroReportPlaceholderRow(row))
+  let zeroReset = false
+  if (model.zeroReport === true && hasCompletedDailySafetyCheck(model)) {
+    model.zeroReport = false
+    zeroReset = true
+  }
 
   let next
+  let timeChanged = false
   if (model.scopeConfigured === true) {
     next = sortDailyCheckRows(withoutOwnPlaceholder)
   } else {
     const hasSubstantive = withoutOwnPlaceholder.some(row => !isTableRowEmpty(row))
     if (model.zeroReport === true && !hasSubstantive) {
+      if (!cellText(model, 'zeroReportTime')) {
+        model.zeroReportTime = currentZeroReportTimestamp()
+        timeChanged = true
+      }
+      const parsedTime = parseZeroReportDateTime(model.zeroReportTime)
+      const expectedDate = parsedTime.date || ZERO_REPORT_UNFILLED_TEXT
+      const expectedTime = parsedTime.time || ZERO_REPORT_UNFILLED_TEXT
+      const expectedHandleTime = parsedTime.full || ZERO_REPORT_UNFILLED_TEXT
       const existingOwn = current.find(row => isOwnZeroReportPlaceholderRow(row))
-      next = [existingOwn || createZeroReportPlaceholderRow()]
+      if (
+        existingOwn
+        && existingOwn.checkDate === expectedDate
+        && existingOwn.checkTime === expectedTime
+        && existingOwn.handleTime === expectedHandleTime
+      ) {
+        next = [existingOwn]
+      } else {
+        next = [createZeroReportPlaceholderRow({
+          checkDate: expectedDate,
+          checkTime: expectedTime,
+          handleTime: expectedHandleTime
+        })]
+      }
     } else {
+      if (model.zeroReport !== true && cellText(model, 'zeroReportTime')) {
+        model.zeroReportTime = ''
+        timeChanged = true
+      }
       next = sortDailyCheckRows(withoutOwnPlaceholder)
     }
   }
@@ -796,7 +920,7 @@ export function syncZeroReportPlaceholderRows(model) {
   if (!same) {
     model.items = next
   }
-  return { rows: model.items, changed: !same }
+  return { rows: model.items, changed: !same || zeroReset || timeChanged }
 }
 
 /* =====================================================================
@@ -831,6 +955,8 @@ export function createSafetyFormModel(formKey) {
   const model = { formKey: form.key, updatedAt: '' }
   if (form.key === 'daily') {
     model.zeroReportCheckpointIds = []
+    model.zeroReportTime = ''
+    model.zeroReportCheckpointTimes = {}
   }
 
   ;(form.headerFields || []).forEach(field => {
@@ -951,6 +1077,14 @@ export function validateSafetyForm(formKey, model, options = {}) {
   const hideZeroReport = isZeroReportHiddenForRole(options && options.roleKey)
 
   if (form.key === 'daily') {
+    const hasHazards = hasDailyFormHazards(model)
+    const hasCompletedChecks = hasCompletedDailySafetyCheck(model)
+    if (model.zeroReport && hasCompletedChecks) {
+      errors.push({
+        key: 'zeroReport',
+        message: hasHazards ? '当前存在隐患记录，不可勾选零报告' : '已有检查点完成安全检查，不可勾选外围零报告'
+      })
+    }
     const hasScopedPoints = model.scopeConfigured === true
       && ((Array.isArray(model.scopePoints) && model.scopePoints.length > 0)
         || (Array.isArray(model.items) && model.items.some(row => isFixedScopeRow(row))))
@@ -972,8 +1106,8 @@ export function validateSafetyForm(formKey, model, options = {}) {
             || mode === 'SCANNED_SAFE'
             || (Array.isArray(pt.issues) && pt.issues.length > 0)
           if (scanned) return
-          const cpId = text(pt.checkpointId)
-          const selectedZero = (cpId && zeroSet.has(cpId)) || pt.zeroReported === true
+          const cpId = text(pt.checkpointId || pt.pointId || pt.id)
+          const selectedZero = (cpId && zeroSet.has(cpId)) || pt.zeroReported === true || mode === 'UNSCANNED_ZERO'
           if (!selectedZero) {
             pendingNames.push(text(pt.displayName || pt.pointName || pt.roomNum || cpId) || '未命名检查点')
           }
@@ -989,9 +1123,12 @@ export function validateSafetyForm(formKey, model, options = {}) {
         const sample = pendingNames.slice(0, 2).join('、')
         const more = pendingNames.length > 2 ? ' 等' : ''
         const sampleText = sample ? `（如：${sample}${more}）` : ''
+        const actionGuide = hasCompletedChecks
+          ? '请在检查表格点击「安全检查」完成巡查，或在检查表格内「选择零报告」勾选未检检查点'
+          : '请点击外围「零报告」自动将全部检查点设为零报告，或在检查表格点击「安全检查」完成巡查'
         errors.push({
           key: 'items',
-          message: `还有 ${pendingNames.length} 个检查点未处理${sampleText}，请先在检查表格点击「安全检查」完成巡查，或在「零报告」中勾选对应检查点`
+          message: `还有 ${pendingNames.length} 个检查点未处理${sampleText}，${actionGuide}`
         })
       }
     } else {
@@ -1085,6 +1222,8 @@ export function isSafetyFormBlank(model) {
       || key === 'scopePoints'
       || key === 'scopeSummary'
       || key === '_hasZeroReportCheckpointIds'
+      || key === 'zeroReportTime'
+      || key === 'zeroReportCheckpointTimes'
     ) return true
     const value = model[key]
     if (key === 'zeroReportCheckpointIds') {

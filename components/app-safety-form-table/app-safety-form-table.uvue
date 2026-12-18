@@ -82,7 +82,7 @@
     </view>
 
     <view v-for="(block, blockIndex) in form.blocks" :key="'block-' + blockIndex">
-      <view v-if="block.type === 'section'" class="sf-section">
+      <view v-if="block.type === 'section'" class="sf-section" :class="block.tone === 'yellow' ? 'sf-section--yellow' : ''">
         <text class="sf-section__text">{{ block.text }}</text>
       </view>
 
@@ -179,7 +179,7 @@
           </view>
           <view v-else-if="recordSummary.zeroReportSelected" class="sf-reccard__pills">
             <view class="sf-pill sf-pill--zero">
-              <text class="sf-pill__text sf-pill__text--zero">已选零报告 · 表内记为“未填写”</text>
+              <text class="sf-pill__text sf-pill__text--zero">{{ zeroReportDisplayTime ? ('已选零报告 · ' + zeroReportDisplayTime) : '已选零报告 · 表内记为“未填写”' }}</text>
             </view>
           </view>
           <view v-else class="sf-reccard__empty">
@@ -343,13 +343,13 @@
                   <view class="sf-opbtn" @click="onInspectFixedRow(row)">
                     <text class="sf-opbtn__text">{{ block.actionLabel || '安全检查' }}</text>
                   </view>
-                  <text v-if="isAutoRow(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
+                  <text v-if="hasSourceTask(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
                 </view>
                 <view v-else class="sf-opgroup">
-                  <text v-if="isAutoRow(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
+                  <text v-if="hasSourceTask(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
                   <text
                     class="sf-rowbtn sf-rowbtn--danger"
-                    :class="isAutoRow(row) ? 'sf-rowbtn--gap' : ''"
+                    :class="hasSourceTask(row) ? 'sf-rowbtn--gap' : ''"
                     @click="onRemoveRow(block, rowIndex)"
                   >删除</text>
                 </view>
@@ -514,33 +514,30 @@
       <view
         v-else-if="block.type === 'check' && !isFieldHidden(block.key) && isScopeMode && block.key === 'zeroReport'"
         class="sf-check"
-        :class="scopeSummary.zeroReportCount > 0 ? 'sf-check--selected' : (readonly ? 'sf-check--readonly' : '')"
+        :class="scopeOuterZeroCardClass"
         @click="onZeroReportCardTap"
       >
-        <view class="sf-check__indicator" :class="scopeSummary.zeroReportCount > 0 ? 'sf-check__indicator--on' : ''">
-          <text v-if="scopeSummary.zeroReportCount > 0" class="sf-check__tick">✓</text>
+        <view class="sf-check__indicator" :class="scopeOuterZeroIndicatorClass">
+          <text v-if="isScopeOuterZeroSelected" class="sf-check__tick">✓</text>
         </view>
         <view class="sf-check__copy">
-          <text class="sf-check__label" :class="scopeSummary.zeroReportCount > 0 ? 'sf-check__label--selected' : ''">{{ scopeZeroCardTitle }}</text>
-          <text v-if="!readonly" class="sf-check__hint" :class="scopeSummary.zeroReportCount > 0 ? 'sf-check__hint--selected' : ''">{{ scopeZeroCardHint }}</text>
-        </view>
-        <view v-if="!readonly" class="sf-check__arrow">
-          <app-icon name="right" :size="24" :color="scopeSummary.zeroReportCount > 0 ? '#ffffff' : '#166534'" />
+          <text class="sf-check__label" :class="scopeOuterZeroLabelClass">{{ scopeZeroCardTitle }}</text>
+          <text v-if="scopeZeroCardHint" class="sf-check__hint" :class="scopeOuterZeroHintClass">{{ scopeZeroCardHint }}</text>
         </view>
       </view>
 
       <view
         v-else-if="block.type === 'check' && !isFieldHidden(block.key)"
         class="sf-check"
-        :class="model[block.key] ? 'sf-check--selected' : (readonly ? 'sf-check--readonly' : '')"
+        :class="checkCardClass(block.key)"
         @click="onToggleCheck(block.key)"
       >
-        <view class="sf-check__indicator" :class="model[block.key] ? 'sf-check__indicator--on' : ''">
-          <text v-if="model[block.key]" class="sf-check__tick">✓</text>
+        <view class="sf-check__indicator" :class="checkIndicatorClass(block.key)">
+          <text v-if="isCheckSelected(block.key)" class="sf-check__tick">✓</text>
         </view>
         <view class="sf-check__copy">
-          <text class="sf-check__label" :class="model[block.key] ? 'sf-check__label--selected' : ''">{{ readonly ? block.label : (block.title || block.label) }}</text>
-          <text v-if="!readonly && block.hint" class="sf-check__hint" :class="model[block.key] ? 'sf-check__hint--selected' : ''">{{ model[block.key] ? '已选择，点击可取消' : block.hint }}</text>
+          <text class="sf-check__label" :class="checkLabelClass(block.key)">{{ readonly ? block.label : (block.title || block.label) }}</text>
+          <text v-if="checkHintText(block)" class="sf-check__hint" :class="checkHintClass(block.key)">{{ checkHintText(block) }}</text>
         </view>
       </view>
 
@@ -628,7 +625,7 @@
             </view>
           </scroll-view>
           <view v-if="canEditRows" class="sf-tbl-zerobar">
-            <text class="sf-tbl-zerobar__hint">{{ scopeSummary.zeroReportCount > 0 ? ('已选 ' + scopeSummary.zeroReportCount + ' 个零报告 · 剩余 ' + scopeSummary.pendingCount + ' 个待检查') : ('待检查 ' + scopeSummary.pendingCount + ' 个，不现场检查可勾选零报告') }}</text>
+            <text class="sf-tbl-zerobar__hint">{{ scopeTableZeroBarHint }}</text>
             <view class="sf-tbl-zerobtn" @click="openZeroPicker">
               <text class="sf-tbl-zerobtn__text">{{ scopeSummary.zeroReportCount > 0 ? '调整零报告' : '选择零报告' }}</text>
             </view>
@@ -757,13 +754,13 @@
                       <view class="sf-opbtn" @click="onInspectFixedRow(row)">
                         <text class="sf-opbtn__text">{{ recordBlock.actionLabel || '安全检查' }}</text>
                       </view>
-                      <text v-if="isAutoRow(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
+                      <text v-if="hasSourceTask(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
                     </view>
                     <view v-else class="sf-opgroup">
-                      <text v-if="isAutoRow(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
+                      <text v-if="hasSourceTask(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
                       <text
                         class="sf-rowbtn sf-rowbtn--danger"
-                        :class="isAutoRow(row) ? 'sf-rowbtn--gap' : ''"
+                        :class="hasSourceTask(row) ? 'sf-rowbtn--gap' : ''"
                         @click="onRemoveTargetRow(recordBlock, row, rowIndex)"
                       >删除</text>
                     </view>
@@ -936,6 +933,7 @@
                 <text class="sf-zp-name">{{ ptIdx + 1 }}. {{ pt.displayName || pt.pointName || '未命名检查点' }}</text>
                 <text class="sf-zp-meta">用途：{{ pt.roomPurpose || '—' }} · 负责人：{{ pt.responsibleName || '—' }}</text>
                 <text v-if="showAssignedGridUser(pt)" class="sf-zp-owner">负责网格员：{{ pt.assignedUserName }}</text>
+                <text v-if="!pt.scanned && pt.zeroReportTime && isDraftZeroSelected(pt.checkpointId)" class="sf-zp-time">零报告时间：{{ formatZeroTimeShort(pt.zeroReportTime) }}</text>
               </view>
 
               <view
@@ -972,7 +970,11 @@
     addTableRow,
     removeTableRow,
     computeFieldMap,
+    currentZeroReportTimestamp,
+    parseZeroReportDateTime,
     selectOptionLabel,
+    hasCompletedDailySafetyCheck,
+    hasDailyFormHazards,
     isRecordBlock,
     isMergedRow,
     isFixedScopeRow,
@@ -997,11 +999,15 @@
     CHECK_ROWS_REFRESH_EVENT,
     fetchCheckRows,
     filterExcludedCheckRows,
+    getCheckRowExcludeKey,
+    getCheckRowTaskId,
     mergeCheckRows,
+    reconcileAutoAndSubordinateRows,
     upsertCheckRows,
     isAutoRow,
     checkStatusTone
   } from '@/utils/safety-check-rows'
+  import { fetchSubordinateDailySync } from '@/utils/safety-daily-summary'
   import { getTodayChecklist, isGridScopeUnsupportedError } from '@/api/gridScope'
   import {
     PUBLISH_TASK_CHECKPOINT_PREFILL_KEY,
@@ -1011,7 +1017,8 @@
     computeScopeSummary,
     isSafetyOfficerScopeRole,
     normalizeScopePointCard,
-    normalizeScopeRoleKey
+    normalizeScopeRoleKey,
+    toggleScopeOuterZeroReport
   } from '@/utils/safety-grid-scope'
   import { dayKey, dayRange } from '@/utils/safety-form-period'
 
@@ -1065,6 +1072,8 @@
   const freshIds = ref([])
   const updatedIds = ref([])
   let freshTimer = null
+  let checkReloadQueued = false
+  let activeCheckLoadPromise = null
 
   const form = computed(() => {
     return getSafetyForm(props.formKey) || {
@@ -1147,10 +1156,18 @@
     const zeroIds = Array.isArray(props.model && props.model.zeroReportCheckpointIds)
       ? props.model.zeroReportCheckpointIds
       : undefined
+    const zeroTime = props.model && props.model.zeroReportTime ? props.model.zeroReportTime : ''
+    const zeroTimeMap = props.model && props.model.zeroReportCheckpointTimes
+      ? props.model.zeroReportCheckpointTimes
+      : undefined
     return raw.map(pt => (
       pt && pt.displayName !== undefined && typeof pt.zeroReported === 'boolean' && Array.isArray(pt.issues)
         ? pt
-        : normalizeScopePointCard(pt, { zeroReportCheckpointIds: zeroIds })
+        : normalizeScopePointCard(pt, {
+            zeroReportCheckpointIds: zeroIds,
+            zeroReportTime: zeroTime,
+            zeroReportCheckpointTimes: zeroTimeMap
+          })
     ))
   })
 
@@ -1259,29 +1276,193 @@
     return emptyRowText(recordBlock.value)
   })
 
+  const hasDailyHazards = computed(() => {
+    if (!isDailyForm.value || !props.model) return false
+    if (isScopeMode.value) {
+      if (scopeSummary.value.scannedHazardCount > 0) return true
+      if (tableFilterCounts.value.hazard > 0) return true
+    }
+    return hasDailyFormHazards(props.model)
+  })
+
+  const hasCompletedSafetyCheck = computed(() => {
+    if (!isDailyForm.value || !props.model) return false
+    if (hasDailyHazards.value) return true
+    if (isScopeMode.value) {
+      if (scopeSummary.value.scannedCount > 0) return true
+      if (tableFilterCounts.value.safe > 0 || extraScopeRowCount.value > 0) return true
+    }
+    return hasCompletedDailySafetyCheck(props.model)
+  })
+
+  function outerZeroBlockedToast() {
+    if (hasDailyHazards.value) {
+      return '当前存在隐患记录，不可点击零报告'
+    }
+    return '已有检查点完成安全检查，不可点击外围零报告'
+  }
+
+  const isScopeOuterZeroSelected = computed(() => {
+    if (!isScopeMode.value || hasCompletedSafetyCheck.value) return false
+    const s = scopeSummary.value
+    if (s.pendingCount > 0) return false
+    return Boolean((props.model && props.model.zeroReport) || s.zeroReportCount > 0)
+  })
+
+  const isScopeOuterZeroDisabled = computed(() => {
+    return Boolean(!props.readonly && isScopeMode.value && hasCompletedSafetyCheck.value)
+  })
+
+  const scopeOuterZeroCardClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check--selected'
+    if (props.readonly) return 'sf-check--readonly'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroIndicatorClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__indicator--on'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__indicator--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroLabelClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__label--selected'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__label--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroHintClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__hint--selected'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__hint--disabled'
+    return ''
+  })
+
+  function formatZeroTimeShort(value) {
+    return parseZeroReportDateTime(value).full
+  }
+
+  const zeroReportDisplayTime = computed(() => {
+    if (!isDailyForm.value || !props.model) return ''
+    const direct = formatZeroTimeShort(props.model.zeroReportTime)
+    if (direct) return direct
+    if (isScopeMode.value) {
+      const pts = scopePoints.value
+      for (let i = 0; i < pts.length; i += 1) {
+        if (pts[i] && pts[i].zeroReported && pts[i].zeroReportTime) {
+          const formatted = formatZeroTimeShort(pts[i].zeroReportTime)
+          if (formatted) return formatted
+        }
+      }
+    }
+    const rb = recordBlock.value
+    const rows = rb ? rowsOf(rb) : []
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]
+      if (isUnscannedZeroRow(r) || isOwnZeroReportPlaceholderRow(r)) {
+        const d = text(r && r.checkDate).trim()
+        const t = text(r && r.checkTime).trim()
+        const combined = formatZeroTimeShort((d + ' ' + t).trim())
+        if (combined) return combined
+      }
+    }
+    return ''
+  })
+
+  const scopeTableZeroBarHint = computed(() => {
+    const s = scopeSummary.value
+    if (s.zeroReportCount > 0) {
+      const timeSuffix = zeroReportDisplayTime.value ? ('（' + zeroReportDisplayTime.value + '）') : ''
+      return '已选 ' + s.zeroReportCount + ' 个零报告' + timeSuffix + ' · 剩余 ' + s.pendingCount + ' 个待检查'
+    }
+    return '待检查 ' + s.pendingCount + ' 个，不现场检查可勾选零报告'
+  })
+
   const scopeZeroCardTitle = computed(() => {
     const z = scopeSummary.value.zeroReportCount
-    if (z > 0) return '零报告（已选 ' + z + ' 个检查点）'
-    if (props.readonly) return '零报告（本次未勾选零报告检查点）'
+    if (isScopeOuterZeroSelected.value) {
+      return z > 0 ? ('零报告（已自动零报告 ' + z + ' 个检查点）') : '零报告（今日未发现隐患、无异常）'
+    }
+    if (props.readonly) {
+      if (hasDailyHazards.value) return '零报告（今日存在隐患记录）'
+      if (hasCompletedSafetyCheck.value) return '零报告（今日已执行现场安全检查）'
+      return '零报告（本次未启用零报告）'
+    }
     return '零报告'
   })
 
   const scopeZeroCardHint = computed(() => {
+    if (props.readonly) {
+      if (isScopeOuterZeroSelected.value && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value
+      }
+      return ''
+    }
     const s = scopeSummary.value
-    if (s.zeroReportCount > 0) {
+    if (hasDailyHazards.value) {
       return s.pendingCount > 0
-        ? ('点击可修改零报告点位 · 还有 ' + s.pendingCount + ' 个待检查')
-        : '点击可修改或取消已选的零报告检查点'
+        ? ('当前存在隐患记录，不可点击外围零报告；剩余 ' + s.pendingCount + ' 个待检查点位请在检查表格内处理')
+        : '当前存在隐患记录，不可点击外围零报告'
+    }
+    if (hasCompletedSafetyCheck.value) {
+      return s.pendingCount > 0
+        ? ('已有检查点完成安全检查，不可点击外围零报告；剩余 ' + s.pendingCount + ' 个待检查点位请在检查表格内处理')
+        : '已有检查点完成安全检查，不可点击外围零报告'
+    }
+    if (isScopeOuterZeroSelected.value) {
+      const timePrefix = zeroReportDisplayTime.value ? ('零报告时间：' + zeroReportDisplayTime.value + ' · ') : ''
+      return s.zeroReportCount > 0
+        ? (timePrefix + '全部检查点已自动设为零报告，点击可取消')
+        : (timePrefix + '已选择零报告，点击可取消')
+    }
+    if (s.zeroReportCount > 0 && s.pendingCount > 0) {
+      return '已选 ' + s.zeroReportCount + ' 个零报告，点击自动将剩余 ' + s.pendingCount + ' 个检查点全部设为零报告'
     }
     if (s.pendingCount > 0) {
-      return '不现场检查的点位，点击选择哪些检查点零报告（待检查 ' + s.pendingCount + ' 个）'
+      return '今日未发现隐患？点击自动将全部 ' + s.pendingCount + ' 个检查点设为零报告，无需手选'
     }
-    return '全部负责检查点均已完成现场安全检查'
+    return '今日未发现隐患？点击选择零报告'
   })
 
   function onZeroReportCardTap() {
     if (props.readonly || !isScopeMode.value) return
-    openZeroPicker()
+    if (checkLoading.value && !scopePoints.value.length) {
+      uni.showToast({ title: '正在同步检查点进度，请稍候', icon: 'none' })
+      return
+    }
+    if (checkError.value && !scopePoints.value.length) {
+      uni.showToast({ title: '检查点进度加载失败，请先刷新重试', icon: 'none' })
+      return
+    }
+    if (hasCompletedSafetyCheck.value) {
+      uni.showToast({ title: outerZeroBlockedToast(), icon: 'none' })
+      return
+    }
+    const rb = recordBlock.value
+    const blockKey = rb ? rb.key : 'items'
+    const toggled = toggleScopeOuterZeroReport(props.model, {
+      roleKey: props.roleKey,
+      blockKey
+    })
+    if (!toggled.ok) {
+      if (toggled.reason === 'has-hazard') {
+        uni.showToast({ title: '当前存在隐患记录，不可点击零报告', icon: 'none' })
+      } else if (toggled.reason === 'has-safety-check') {
+        uni.showToast({ title: '已有检查点完成安全检查，不可点击外围零报告', icon: 'none' })
+      }
+      return
+    }
+    if (toggled.changed) emitChange()
+    if (toggled.active) {
+      uni.showToast({
+        title: toggled.zeroReportCount > 0
+          ? ('已自动将 ' + toggled.zeroReportCount + ' 个检查点设为零报告')
+          : '已选择零报告',
+        icon: 'none'
+      })
+    } else {
+      uni.showToast({ title: '已取消零报告', icon: 'none' })
+    }
   }
 
   function openZeroPicker() {
@@ -1469,9 +1650,12 @@
     if (props.readonly || !isScopeMode.value) return
     const rb = recordBlock.value
     const blockKey = rb ? rb.key : 'items'
+    const actionTime = draftZeroIds.value.length > 0 ? currentZeroReportTimestamp() : ''
     const applied = applyScopeChecklistToDailyModel(props.model, props.model.scopePoints, null, {
       roleKey: props.roleKey,
       zeroReportCheckpointIds: draftZeroIds.value,
+      zeroReportTime: actionTime,
+      zeroReport: draftZeroIds.value.length > 0 ? undefined : false,
       blockKey
     })
     zeroPickerOpen.value = false
@@ -1694,15 +1878,50 @@
     goSafetyCheckFromRecordSheet()
   }
 
-  /** 自动行「查看」→ 任务详情（审核入口在那里，不在台账里重复实现） */
+  function resolveRowTaskId(row) {
+    if (!row || typeof row !== 'object') return ''
+    if (typeof getCheckRowTaskId === 'function') return getCheckRowTaskId(row)
+    return String(row.recordId || row.sourceRecordId || '').trim()
+  }
+
+  function resolveRowExcludeKey(row) {
+    if (!row || typeof row !== 'object') return ''
+    if (typeof getCheckRowExcludeKey === 'function') return getCheckRowExcludeKey(row)
+    return String(row.recordId || row.sourceRecordId || row.sourceRowId || '').trim()
+  }
+
+  function hasSourceTask(row) {
+    return Boolean(resolveRowTaskId(row))
+  }
+
+  /** 自动行 / 下级同步任务行「查看」→ 任务详情（审核入口在那里，不在台账里重复实现） */
   function openSourceTask(row) {
-    const id = row && String(row.recordId || '').trim()
+    const id = resolveRowTaskId(row)
     if (!id) return
     openTaskById(id)
   }
 
   function emitChange() {
     emit('change', { formKey: props.formKey, model: props.model })
+  }
+
+  function isOfficerRole() {
+    if (typeof isSafetyOfficerScopeRole === 'function') {
+      return isSafetyOfficerScopeRole(props.roleKey)
+    }
+    const raw = String(props.roleKey || '').trim().toLowerCase().replace(/^role_/, '')
+    return raw === 'safety_officer' || raw === 'school_safety_officer'
+  }
+
+  function fetchSubordinateSyncSafe(range, knownTaskRows) {
+    if (!isDailyForm.value || !isOfficerRole() || typeof fetchSubordinateDailySync !== 'function') {
+      return Promise.resolve(null)
+    }
+    return fetchSubordinateDailySync({
+      beginTime: range && range.beginTime,
+      endTime: range && range.endTime,
+      knownTaskRows: Array.isArray(knownTaskRows) ? knownTaskRows : []
+    })
   }
 
   function fetchTodayScopeSafe() {
@@ -1722,34 +1941,50 @@
       })
   }
 
-  function applyScopedChecklistToModel(block, scopeData, taskRows) {
+  function applyScopedChecklistToModel(block, scopeData, taskRows, subSync) {
+    const hasSub = Boolean(subSync && subSync.error !== true)
     return applyScopeChecklistToDailyModel(props.model, scopeData, taskRows, {
       roleKey: props.roleKey,
-      blockKey: block.key
+      blockKey: block.key,
+      subordinateRows: hasSub ? subSync.rows : undefined,
+      subordinateZeroCheckpointIds: hasSub ? subSync.zeroReportCheckpointIds : undefined,
+      subordinateZeroCheckpointTimes: hasSub ? subSync.zeroReportCheckpointTimes : undefined
     })
   }
 
-  /** 拉取当日固定检查范围三态进度（或降级自由模式任务记录）并合并成表格行 */
+  /** 拉取当日固定检查范围三态进度（或降级自由模式任务记录）及安全员名下网格员已交任务并合并成表格行 */
   function loadCheckRows() {
     const block = recordBlock.value
-    if (!block || checkLoading.value) return Promise.resolve()
+    if (!block) return Promise.resolve()
+    if (checkLoading.value) {
+      checkReloadQueued = true
+      return activeCheckLoadPromise || Promise.resolve()
+    }
 
     checkLoading.value = true
+    checkReloadQueued = false
     checkError.value = false
     const targetModel = props.model
+    const range = dayRange(dayKey())
 
     // ★ 只取「今天」的记录：日检表是按天的台账，不限定时间窗会把历史检查全铺进来
-    return Promise.all([
+    activeCheckLoadPromise = Promise.all([
       fetchTodayScopeSafe(),
-      fetchCheckRows({ range: dayRange(dayKey()) })
+      fetchCheckRows({ range, roleKey: props.roleKey })
     ]).then(results => {
+      const scopeRes = results[0]
+      const result = results[1]
+      return fetchSubordinateSyncSafe(range, result && result.rows).then(subSync => [scopeRes, result, subSync])
+    }).then(results => {
       if (!checkLive.value || targetModel !== props.model) return
       const scopeRes = results[0]
       const result = results[1]
+      const subSync = results[2]
+      const subRows = subSync && subSync.error !== true ? subSync.rows : undefined
 
       if (!scopeRes.unsupported && !scopeRes.error && scopeRes.data && scopeRes.data.scopeConfigured === true) {
         checkError.value = false
-        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows)
+        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows, subSync)
         if (applied.changed) emitChange()
         return
       }
@@ -1773,7 +2008,8 @@
         : props.model[block.key]
       const merged = mergeCheckRows(current, result.rows, {
         preserveMissing: props.preserveRecords || checkError.value,
-        excludedIds: props.model && props.model.removedRecordIds
+        excludedIds: props.model && props.model.removedRecordIds,
+        subordinateRows: subRows
       })
       let changed = scopeCleared
       if (!Array.isArray(props.model[block.key]) || merged.changed || scopeCleared) {
@@ -1790,8 +2026,12 @@
       checkError.value = true
     }).then(() => {
       checkLoading.value = false
-      if (targetModel !== props.model && checkLive.value) return loadCheckRows()
+      activeCheckLoadPromise = null
+      const needFollowUp = checkReloadQueued || targetModel !== props.model
+      checkReloadQueued = false
+      if (needFollowUp && checkLive.value) return loadCheckRows()
     })
+    return activeCheckLoadPromise
   }
 
   function onOneKeyFill() {
@@ -1801,16 +2041,23 @@
     if (!block) return Promise.resolve()
 
     fillLoading.value = true
+    const range = dayRange(dayKey())
 
     return Promise.all([
       fetchTodayScopeSafe(),
-      fetchCheckRows({ range: dayRange(dayKey()) })
+      fetchCheckRows({ range, roleKey: props.roleKey })
     ]).then(results => {
       const scopeRes = results[0]
       const result = results[1]
+      return fetchSubordinateSyncSafe(range, result && result.rows).then(subSync => [scopeRes, result, subSync])
+    }).then(results => {
+      const scopeRes = results[0]
+      const result = results[1]
+      const subSync = results[2]
+      const subRows = subSync && subSync.error !== true ? subSync.rows : undefined
 
       if (!scopeRes.unsupported && !scopeRes.error && scopeRes.data && scopeRes.data.scopeConfigured === true) {
-        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows)
+        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows, subSync)
         checkError.value = false
         if (applied.changed) emitChange()
         const s = applied.summary
@@ -1829,9 +2076,15 @@
 
       const incoming = Array.isArray(result.rows) ? result.rows : []
       const excludedIds = props.model && props.model.removedRecordIds
-      const activeIncoming = filterExcludedCheckRows(incoming, excludedIds)
+      const combinedIncoming = typeof reconcileAutoAndSubordinateRows === 'function'
+        ? reconcileAutoAndSubordinateRows(incoming, subRows)
+        : incoming.concat(Array.isArray(subRows) ? subRows : [])
+      const activeIncoming = filterExcludedCheckRows(combinedIncoming, excludedIds)
       const current = Array.isArray(props.model[block.key]) ? props.model[block.key] : []
-      const merged = upsertCheckRows(current, incoming, { excludedIds })
+      const merged = upsertCheckRows(current, incoming, {
+        excludedIds,
+        subordinateRows: subRows
+      })
 
       if (merged.added > 0 || merged.updated > 0) {
         props.model[block.key] = merged.rows
@@ -1882,16 +2135,16 @@
     return matchFlashId(row, updatedIds.value)
   }
 
-  /** 行是否命中给定的 recordId 集合（两侧都归一成 trim 后的字符串） */
+  /** 行是否命中给定的记录标识集合（兼容本人自动行 recordId 与下级同步行 sourceRecordId / sourceRowId） */
   function matchFlashId(row, ids) {
     if (!row || !ids.length) return false
-    const key = String(row.recordId || '').trim()
+    const key = resolveRowExcludeKey(row)
     return !!key && ids.indexOf(key) > -1
   }
 
   function flashRows(addedRows, updatedRows) {
     const toIds = (rows) => (Array.isArray(rows) ? rows : [])
-      .map(row => String(row && row.recordId ? row.recordId : '').trim())
+      .map(row => resolveRowExcludeKey(row))
       .filter(Boolean)
     clearFreshRows()
     const fresh = toIds(addedRows)
@@ -2095,6 +2348,9 @@
     const row = actualIndex >= 0 && rows ? rows[actualIndex] : null
     if (!row || isZeroReportPlaceholderRow(row)) return
     row[colKey] = readEventValue(event)
+    if (isDailyForm.value) {
+      syncZeroReportPlaceholderRows(props.model)
+    }
     emitChange()
   }
 
@@ -2107,13 +2363,74 @@
     const row = actualIndex >= 0 && rows ? rows[actualIndex] : null
     if (!row || !option || isZeroReportPlaceholderRow(row)) return
     row[colKey] = option.key
+    if (isDailyForm.value) {
+      syncZeroReportPlaceholderRows(props.model)
+    }
     emitChange()
+  }
+
+  function isCheckDisabled(key) {
+    return Boolean(!props.readonly && isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value)
+  }
+
+  function isCheckSelected(key) {
+    if (isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value) return false
+    return Boolean(props.model && props.model[key])
+  }
+
+  function checkCardClass(key) {
+    if (isCheckSelected(key)) return 'sf-check--selected'
+    if (props.readonly) return 'sf-check--readonly'
+    if (isCheckDisabled(key)) return 'sf-check--disabled'
+    return ''
+  }
+
+  function checkIndicatorClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__indicator--on'
+    if (isCheckDisabled(key)) return 'sf-check__indicator--disabled'
+    return ''
+  }
+
+  function checkLabelClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__label--selected'
+    if (isCheckDisabled(key)) return 'sf-check__label--disabled'
+    return ''
+  }
+
+  function checkHintClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__hint--selected'
+    if (isCheckDisabled(key)) return 'sf-check__hint--disabled'
+    return ''
+  }
+
+  function checkHintText(block) {
+    if (!block) return ''
+    if (props.readonly) {
+      if (isDailyForm.value && block.key === 'zeroReport' && isCheckSelected(block.key) && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value
+      }
+      return ''
+    }
+    if (isCheckDisabled(block.key)) return outerZeroBlockedToast()
+    if (isCheckSelected(block.key)) {
+      if (isDailyForm.value && block.key === 'zeroReport' && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value + ' · 已选择，点击可取消'
+      }
+      return '已选择，点击可取消'
+    }
+    return block.hint || ''
   }
 
   function onToggleCheck(key) {
     if (props.readonly || isFieldHidden(key)) return
-    props.model[key] = !props.model[key]
+    if (isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value) {
+      uni.showToast({ title: outerZeroBlockedToast(), icon: 'none' })
+      return
+    }
+    const nextVal = !props.model[key]
+    props.model[key] = nextVal
     if (isDailyForm.value && key === 'zeroReport') {
+      props.model.zeroReportTime = nextVal ? currentZeroReportTimestamp() : ''
       syncZeroReportPlaceholderRows(props.model)
     }
     emitChange()
@@ -2130,8 +2447,8 @@
   }
 
   function recordRemovedAutoRow(row) {
-    if (!props.model || !isAutoRow(row)) return
-    const id = String(row.recordId || '').trim()
+    if (!props.model) return
+    const id = resolveRowExcludeKey(row)
     if (!id) return
     const current = Array.isArray(props.model.removedRecordIds) ? props.model.removedRecordIds.slice() : []
     if (current.indexOf(id) === -1) {
@@ -2171,7 +2488,7 @@
       props.model.zeroReport = false
       syncZeroReportPlaceholderRows(props.model)
     } else if (isRecordBlock(block)) {
-      if (isAutoRow(targetRow)) {
+      if (resolveRowExcludeKey(targetRow)) {
         recordRemovedAutoRow(targetRow)
       }
       syncZeroReportPlaceholderRows(props.model)
@@ -2229,6 +2546,7 @@
     closeRecordSheet,
     openScopeSheet,
     closeScopeSheet,
+    onZeroReportCardTap,
     openZeroPicker,
     closeZeroPicker
   })
@@ -2393,6 +2711,10 @@
     padding: 16rpx;
     border-radius: 12rpx;
     background-color: #eef4fe;
+  }
+
+  .sf-section--yellow {
+    background-color: #fef08a;
   }
 
   .sf-section__text {
@@ -2819,6 +3141,11 @@
     background-color: #f7f8fa;
   }
 
+  .sf-check--disabled {
+    border-color: #dfe4ec;
+    background-color: #f5f7fa;
+  }
+
   .sf-check__indicator {
     width: 40rpx;
     height: 40rpx;
@@ -2836,6 +3163,11 @@
   .sf-check__indicator--on {
     background-color: #ffffff;
     border-color: #ffffff;
+  }
+
+  .sf-check__indicator--disabled {
+    border-color: #cbd5e1;
+    background-color: #eef1f6;
   }
 
   .sf-check__tick {
@@ -2859,6 +3191,10 @@
     color: #ffffff;
   }
 
+  .sf-check__label--disabled {
+    color: #8a94a6;
+  }
+
   .sf-check__hint {
     margin-top: 8rpx;
     font-size: 22rpx;
@@ -2868,6 +3204,10 @@
 
   .sf-check__hint--selected {
     color: #ffffff;
+  }
+
+  .sf-check__hint--disabled {
+    color: #9aa3b1;
   }
 
   .sf-check__arrow {
@@ -3857,6 +4197,13 @@
     line-height: 32rpx;
     color: #1d6df2;
     font-weight: 500;
+  }
+
+  .sf-zp-time {
+    margin-top: 4rpx;
+    font-size: 21rpx;
+    line-height: 30rpx;
+    color: #15803d;
   }
 
   .sf-zp-foot {

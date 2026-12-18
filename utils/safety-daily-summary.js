@@ -1,5 +1,6 @@
 
 import { getSubordinateInspectionForms, getInspectionFormDetail } from '@/api/inspectionForm'
+import { getIssueDetail } from '@/api/issue'
 import { FORM_KEY, FORM_STATUS, isValidFormKey } from '@/utils/inspection-constant'
 import {
   CHECK_RECORD_STATUS,
@@ -11,12 +12,14 @@ import {
   isEffectiveHazardRow,
   isNoHazardCheckRow,
   isTableRowEmpty,
+  isUnscannedPendingRow,
   isUnscannedZeroRow,
   isZeroReportPlaceholderRow,
   normalizeCheckRecordStatus,
   normalizeHazardLevel,
   sortDailyCheckRows
 } from '@/utils/safety-forms'
+import { buildCheckRow } from '@/utils/safety-check-rows'
 import { parseSafetyForm } from '@/utils/inspection-serialize'
 import { applyScopeSnapshotToDailyModel } from '@/utils/safety-grid-scope'
 import { dayKey, weekKey } from '@/utils/safety-form-period'
@@ -94,6 +97,9 @@ export function submitterNameOf(row) {
     row && row.submitUserName,
     row && row.createByName,
     row && row.submitByName,
+    row && row.createUserName,
+    row && row.nickName,
+    row && row.userName,
     row && row.createBy
   ]
   for (let i = 0; i < candidates.length; i += 1) {
@@ -243,6 +249,146 @@ export function dayWindow(date = new Date()) {
   }
 }
 
+const MAX_LIVE_TASK_ENRICH = 20
+
+function submitterBucketKey(row) {
+  if (!row || typeof row !== 'object') return ''
+  const uid = text(row.submitUserId || row.userId || row.createById || row.submitById || row.createUserId)
+  if (uid) return 'uid:' + uid
+  return 'name:' + submitterNameOf(row)
+}
+
+function extractSubordinateZeroReports(entries) {
+  const list = (Array.isArray(entries) ? entries : []).slice().sort((a, b) => {
+    const left = dailySubmissionTime(a)
+    const right = dailySubmissionTime(b)
+    if (left !== right) return right.localeCompare(left)
+    return readFormId(b.row).localeCompare(readFormId(a.row))
+  })
+
+  const scannedCpIds = new Set()
+  list.forEach(entry => {
+    const rows = Array.isArray(entry && entry.model && entry.model.items) ? entry.model.items : []
+    rows.forEach(item => {
+      if (!item || typeof item !== 'object' || isTableRowEmpty(item)) return
+      if (isUnscannedZeroRow(item) || isUnscannedPendingRow(item) || isZeroReportPlaceholderRow(item)) return
+      const cpId = text(item.checkpointId)
+      if (cpId) scannedCpIds.add(cpId)
+    })
+  })
+
+  const seenSubmitters = new Set()
+  const zeroIds = []
+  const seenZeroIds = new Set()
+  const zeroTimes = {}
+
+  list.forEach(entry => {
+    const bucketKey = submitterBucketKey(entry && entry.row)
+    if (bucketKey) {
+      if (seenSubmitters.has(bucketKey)) return
+      seenSubmitters.add(bucketKey)
+    }
+    const model = (entry && entry.model) || {}
+    const submitTime = dailySubmissionTime(entry)
+    const modelTimes = model.zeroReportCheckpointTimes && typeof model.zeroReportCheckpointTimes === 'object'
+      ? model.zeroReportCheckpointTimes
+      : {}
+    const modelFallbackTime = text(model.zeroReportTime) || submitTime
+
+    const recordZeroCp = (rawId, rowTime) => {
+      const cpId = text(rawId)
+      if (!cpId || scannedCpIds.has(cpId) || seenZeroIds.has(cpId)) return
+      seenZeroIds.add(cpId)
+      zeroIds.push(cpId)
+      const stamp = text(modelTimes[cpId]) || text(rowTime) || modelFallbackTime
+      if (stamp) zeroTimes[cpId] = stamp
+    }
+
+    if (Array.isArray(model.zeroReportCheckpointIds)) {
+      model.zeroReportCheckpointIds.forEach(id => recordZeroCp(id, ''))
+    }
+    const rows = Array.isArray(model.items) ? model.items : []
+    rows.forEach(item => {
+      if (!item || typeof item !== 'object' || !isUnscannedZeroRow(item)) return
+      const rowStamp = [text(item.checkDate), text(item.checkTime)].filter(Boolean).join(' ') || text(item.handleTime)
+      recordZeroCp(item.checkpointId, rowStamp)
+    })
+  })
+
+  return { zeroReportCheckpointIds: zeroIds, zeroReportCheckpointTimes: zeroTimes }
+}
+
+function applyLiveRowToSubordinateRow(subRow, liveRow) {
+  if (!subRow || !liveRow) return subRow
+  const next = { ...subRow }
+  if (liveRow.checkpointId && !next.checkpointId) next.checkpointId = liveRow.checkpointId
+  if (liveRow.status) next.status = liveRow.status
+  if (liveRow.noHazard === true) {
+    next.noHazard = true
+    next.level = ''
+    next.problem = liveRow.problem || next.problem
+    next.handle = liveRow.handle || next.handle
+  } else {
+    if (liveRow.problem) next.problem = liveRow.problem
+    if (liveRow.level) next.level = liveRow.level
+    if (liveRow.status === CHECK_RECORD_STATUS.UNPROCESSED || liveRow.status === CHECK_RECORD_STATUS.OVERDUE) {
+      next.handle = ''
+      next.handleTime = ''
+    } else {
+      if (liveRow.handle) next.handle = liveRow.handle
+      if (liveRow.handleTime) next.handleTime = liveRow.handleTime
+    }
+  }
+  if (liveRow.handler) next.handler = liveRow.handler
+  return next
+}
+
+async function enrichSubordinateRowsWithLiveTasks(rows, options = {}) {
+  const list = Array.isArray(rows) ? rows : []
+  if (!list.length) return list
+
+  const knownMap = new Map()
+  if (Array.isArray(options.knownTaskRows)) {
+    options.knownTaskRows.forEach(r => {
+      const tid = text(r && (r.recordId || r.sourceRecordId))
+      if (tid) knownMap.set(tid, r)
+    })
+  }
+
+  if (options.enrichLiveTasks === true) {
+    const detailFetcher = typeof options.fetchTaskDetail === 'function' ? options.fetchTaskDetail : getIssueDetail
+    const toFetch = []
+    const queued = new Set()
+    for (let i = 0; i < list.length && toFetch.length < MAX_LIVE_TASK_ENRICH; i += 1) {
+      const tid = text(list[i] && list[i].sourceRecordId)
+      if (!tid || knownMap.has(tid) || queued.has(tid)) continue
+      queued.add(tid)
+      toFetch.push(tid)
+    }
+    if (toFetch.length && typeof detailFetcher === 'function') {
+      await Promise.all(
+        toFetch.map(tid =>
+          Promise.resolve()
+            .then(() => detailFetcher(tid, { silent: true }))
+            .then(res => {
+              const detail = res && res.data !== undefined ? res.data : res
+              const built = buildCheckRow(detail)
+              if (built) knownMap.set(tid, built)
+            })
+            .catch(() => {})
+        )
+      )
+    }
+  }
+
+  if (!knownMap.size) return list
+  return list.map(row => {
+    const tid = text(row && row.sourceRecordId)
+    if (!tid || !knownMap.has(tid)) return row
+    return applyLiveRowToSubordinateRow(row, knownMap.get(tid))
+  })
+}
+
 /**
  * 拉取「我下属（网格员）当天提交的日检表」，逐行合并成一份可填入本表的数据。
  *
@@ -251,8 +397,8 @@ export function dayWindow(date = new Date()) {
  *  · 日检表是**记录明细**，汇总语义是"把几个人的记录拼成一张表"，
  *    所以这里返回的是可直接追加到 `items` 的行数组，不做任何聚合计算。
  *
- * @param {Object} [options] { beginTime, endTime, max }
- * @returns {Promise<{ rows: Array, formCount: number, sourceCount: number, duplicates: number, warnings: Array<string> }>}
+ * @param {Object} [options] { beginTime, endTime, max, allowPartial?, enrichLiveTasks?, knownTaskRows?, fetchTaskDetail? }
+ * @returns {Promise<{ rows: Array, zeroReportCheckpointIds: Array<string>, zeroReportCheckpointTimes: Object, formCount: number, sourceCount: number, duplicates: number, warnings: Array<string> }>}
  */
 export async function fetchDailySummaryFromSubordinates(options = {}) {
   const window = options.beginTime && options.endTime
@@ -276,7 +422,9 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
   })
 
   const loaded = await loadDailyModels(sourceRows, { max: options.max })
-  if (loaded.warnings.length) throw new Error('部分日检表明细读取失败，请重试')
+  if (loaded.warnings.length && options.allowPartial !== true) {
+    throw new Error('部分日检表明细读取失败，请重试')
+  }
   const warnings = (loaded.warnings || []).slice()
   const merged = []
   let duplicates = 0
@@ -298,16 +446,21 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
     return entry
   })
 
+  const zeroMeta = extractSubordinateZeroReports(normalizedEntries)
+
   latestDailyRecords(normalizedEntries).forEach(entry => {
     const who = submitterNameOf(entry.row)
     if (sources.indexOf(who) === -1) sources.push(who)
     const list = Array.isArray(entry.model && entry.model.items) ? entry.model.items : []
     list.forEach((item, index) => {
       if (!item || typeof item !== 'object' || isTableRowEmpty(item)) return
+      if (isUnscannedPendingRow(item)) return
       const row = {}
       copyKeys.forEach(key => {
         row[key] = text(item[key])
       })
+      const cpId = text(item.checkpointId)
+      if (cpId) row.checkpointId = cpId
       if (item.noHazard === true || isNoHazardCheckRow(item)) row.noHazard = true
       if (isUnscannedZeroRow(item)) row.unscannedZero = true
       if (isZeroReportPlaceholderRow(item)) row.zeroReportPlaceholder = true
@@ -321,22 +474,57 @@ export async function fetchDailySummaryFromSubordinates(options = {}) {
       merged.push(row)
     })
   })
+
+  const enrichedRows = await enrichSubordinateRowsWithLiveTasks(merged, options)
+
   const totalSourceRows = normalizedEntries.reduce(
-    (count, entry) => count + ((entry.model && entry.model.items) || []).filter(row => !isTableRowEmpty(row)).length,
+    (count, entry) => count + ((entry.model && entry.model.items) || [])
+      .filter(row => !isTableRowEmpty(row) && !isUnscannedPendingRow(row)).length,
     0
   )
-  duplicates = Math.max(0, totalSourceRows - merged.length)
+  duplicates = Math.max(0, totalSourceRows - enrichedRows.length)
 
   if (!loaded.items.length) {
     warnings.push('当天暂无可汇总的网格员日检表（草稿不计入）。')
   }
 
   return {
-    rows: sortDailyCheckRows(merged),
+    rows: sortDailyCheckRows(enrichedRows),
+    zeroReportCheckpointIds: zeroMeta.zeroReportCheckpointIds,
+    zeroReportCheckpointTimes: zeroMeta.zeroReportCheckpointTimes,
     formCount: loaded.items.length,
     sourceCount: sources.length,
     duplicates,
     warnings
+  }
+}
+
+/**
+ * 安全员日检表静默自动同步入口：拉取当日下属网格员已提交记录并对齐任务实时状态，异常时不阻断主流程。
+ */
+export async function fetchSubordinateDailySync(options = {}) {
+  try {
+    const res = await fetchDailySummaryFromSubordinates({
+      ...options,
+      allowPartial: true,
+      enrichLiveTasks: options.enrichLiveTasks !== false
+    })
+    return {
+      rows: Array.isArray(res && res.rows) ? res.rows : [],
+      zeroReportCheckpointIds: Array.isArray(res && res.zeroReportCheckpointIds) ? res.zeroReportCheckpointIds : [],
+      zeroReportCheckpointTimes: (res && res.zeroReportCheckpointTimes) || {},
+      formCount: Number(res && res.formCount) || 0,
+      error: false
+    }
+  } catch (error) {
+    console.warn('[safety-daily-summary] 自动同步下级网格员记录失败:', error)
+    return {
+      rows: [],
+      zeroReportCheckpointIds: [],
+      zeroReportCheckpointTimes: {},
+      formCount: 0,
+      error: true
+    }
   }
 }
 

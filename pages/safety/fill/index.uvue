@@ -71,7 +71,10 @@
   import { ref, computed } from 'vue'
   import { getIssueDetail } from '@/api/issue'
   import { cacheTaskDetail, getCachedTaskDetail, normalizeTaskDetail } from '@/utils/task-detail'
+  import { markTaskRead } from '@/utils/task-read'
+  import { syncNoticeReadByIssueId } from '@/utils/notice-read'
   import { LINKAGE_GATE, resolveLinkageGate } from '@/utils/task-form-linkage'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
   import { useUserStore } from '@/store'
 
   /** 门禁枚举 → 锁态卡的标题与视觉基调 */
@@ -151,13 +154,21 @@
     // 先吃本地缓存：详情页写过缓存时首帧就能渲染出任务卡，不白屏
     if (!task.value) {
       const cached = getCachedTaskDetail(taskId.value)
-      if (cached) task.value = cached
+      syncNoticeReadByIssueId(taskId.value)
+      if (cached) {
+        const marked = markTaskRead(cached, { currentUser: currentUser.value })
+        task.value = marked ? Object.assign({}, cached, { isRead: true }) : cached
+      }
     }
 
     return getIssueDetail(taskId.value, { silent }).then(res => {
       const detail = res && res.data ? res.data : res
-      cacheTaskDetail(detail)
-      task.value = normalizeTaskDetail(detail)
+      const marked = markTaskRead(detail, { fromDetail: true, currentUser: currentUser.value })
+      const detailToCache = (marked && detail && typeof detail === 'object')
+        ? Object.assign({}, detail, { isRead: true })
+        : detail
+      cacheTaskDetail(detailToCache)
+      task.value = normalizeTaskDetail(detailToCache)
     }).catch(() => {
       // ★ 静默刷新失败时保留已有数据，只标记错误（有数据还显示「加载失败」是误导）
       if (!task.value) loadError.value = true
@@ -190,8 +201,11 @@
   })
 
   onShow(() => {
-    // 首帧 onShow 紧随 onLoad，详情还在路上——跳过；之后每次返回都重新判定门禁
-    if (task.value) loadTask({ silent: true })
+    // 首帧 onShow 紧随 onLoad，详情还在路上——跳过；之后每次返回都重新判定门禁并同步检查表记录
+    if (task.value) {
+      loadTask({ silent: true })
+      if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
+    }
   })
 </script>
 

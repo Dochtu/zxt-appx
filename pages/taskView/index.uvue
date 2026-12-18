@@ -83,6 +83,8 @@
     normalizeTaskDetail,
     canCompleteTask
   } from '@/utils/task-detail'
+  import { isTaskRead, markTaskRead, resetTaskRead } from '@/utils/task-read'
+  import { syncNoticeReadByIssueId } from '@/utils/notice-read'
   import { useUserStore } from '@/store'
   import { confirmDialog } from '@/utils/app-dialog'
   import {
@@ -99,6 +101,7 @@
     isReviewTask,
     submitVerify as requestVerify
   } from '@/utils/task-verify'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
 
   /** 码值、文案、状态迁移全部取自 utils/task-verify.js，与列表内联审核共用同一份定义 */
   const VERIFY_ACTIONS = [
@@ -238,8 +241,18 @@
 
   // ---- 数据加载 ----
   function applyDetail(detail) {
-    const cachedTaskId = cacheTaskDetail(detail)
-    task.value = normalizeTaskDetail(detail)
+    const rawDetail = detail && typeof detail === 'object' ? detail : {}
+    const payload = Object.assign({}, rawDetail)
+    if (!payload.issueId && !payload.taskId && taskId.value) {
+      payload.issueId = taskId.value
+    }
+    // 仅当当前登录人是该任务「待办人」时才消除未读标识；发起人/其他非待办人查看保持原状
+    const marked = markTaskRead(payload, { fromDetail: true, currentUser: currentUser.value })
+    const detailToCache = (marked || isTaskRead(payload))
+      ? Object.assign({}, payload, { isRead: true })
+      : payload
+    const cachedTaskId = cacheTaskDetail(detailToCache)
+    task.value = normalizeTaskDetail(detailToCache)
     if (cachedTaskId && cachedTaskId !== taskId.value) {
       taskId.value = cachedTaskId
     }
@@ -253,10 +266,14 @@
     loading.value = true
     task.value = null
 
-    // 优先读缓存（通知列表点击时已预加载）
+    // 同步当前账号自身的通知红点（不影响任务上的「待办人是否已读」标识）
+    syncNoticeReadByIssueId(taskId.value)
+
+    // 优先读缓存（通知列表点击时已预加载）；仅当缓存含待办人信息且命中当前登录人时才标已读
     const cached = getCachedTaskDetail(taskId.value)
     if (cached) {
-      task.value = cached
+      const marked = markTaskRead(cached, { currentUser: currentUser.value })
+      task.value = marked ? Object.assign({}, cached, { isRead: true }) : cached
       loading.value = false
       silentRefresh()
       return Promise.resolve()
@@ -370,6 +387,7 @@
       uni.showToast({ title: '审核已提交', icon: 'success' })
       // 审核使未处理数变化，force=true 绕过 10s 节流立即刷新（否则要等 60s 定时器）
       updateBadgeCount(true)
+      if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
     }).catch(error => {
       uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
     }).then(() => {
@@ -380,7 +398,13 @@
 
   function updateVerifiedTask(verifyResult, remark) {
     // 状态迁移 + 意见归一都在共享模块内完成 → 与列表内联审核写入的缓存完全一致
-    const updatedTask = applyVerifyResult(task.value, verifyResult, remark)
+    const rawUpdated = applyVerifyResult(task.value, verifyResult, remark)
+    if (verifyResult === VERIFY_REJECT) {
+      resetTaskRead(rawUpdated)
+    }
+    const updatedTask = Object.assign({}, rawUpdated, {
+      isRead: verifyResult === VERIFY_REJECT ? false : true
+    })
     const cachedTaskId = cacheTaskDetail(updatedTask)
     task.value = normalizeTaskDetail(updatedTask)
     if (cachedTaskId && cachedTaskId !== taskId.value) {

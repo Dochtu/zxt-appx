@@ -412,6 +412,10 @@ export const OVERVIEW_CARD_MAP = [
   {
     key: 'pending',
     label: '待审核任务',
+    // ★ 旧后端未声明 countBasis=myList 时，/issue/statistics 的待审核数可能与
+    //   /issue/my/list?type=pending 漂移（例如 A 审核后 B 的统计仍停留在 1），
+    //   与未处理栏统一以本栏列表接口的 total 为准。
+    countFrom: 'list',
     tab: 'task',
     status: 'pending',
     icon: 'compose',

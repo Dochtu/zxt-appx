@@ -8,7 +8,8 @@ import { formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
 import { resolveImageUrls } from '@/utils/image-url'
 import storage from '@/utils/storage'
 import constant from '@/utils/constant'
-import { pickPhoneField } from '@/utils/phone-call'
+import { pickPhoneField } from '@/utils/phone-call-core'
+import { isTaskRead } from '@/utils/task-read'
 
 const STATUS_CLASS_MAP = {
   review: 'review',
@@ -579,7 +580,7 @@ export function normalizeTaskDetail(task = {}) {
       remark: verifyRemark,
       time: verifyTime
     },
-    isRead: normalizeReadStatus(task.isRead)
+    isRead: isTaskRead(task)
   }
 }
 

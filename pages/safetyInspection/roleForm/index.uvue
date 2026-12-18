@@ -50,10 +50,12 @@
 <script setup>
   import { ref, computed } from 'vue'
   import { getFormByRoleKey, isCardOnlyRole } from '@/utils/safety-forms'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
 
   /** 角色 key，由路由 query 传入：safety_officer / safety_director / first_responsible / network_inspector */
   const roleKey = ref('')
   const roleFormRef = ref(null)
+  let isFirstShow = true
 
   const roleForm = computed(() => (roleKey.value ? getFormByRoleKey(roleKey.value) : null))
 
@@ -94,6 +96,14 @@
   onLoad((options) => {
     const query = options || {}
     roleKey.value = String(query.role || '').trim()
+  })
+
+  onShow(() => {
+    if (isFirstShow) {
+      isFirstShow = false
+      return
+    }
+    if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
   })
 </script>
 

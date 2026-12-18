@@ -97,6 +97,7 @@
 
 <script setup>
   import { computed, onUnmounted, reactive, ref } from 'vue'
+  import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
   import { getUserProfile, updateUserProfile } from '@/api/system/user'
   import { useUserStore } from '@/store'
   import { DEFAULT_AVATAR, resolveAvatarUrl } from '@/utils/avatar'
@@ -169,7 +170,8 @@
         email: String(user.email ?? ''),
         sex: normalizeSex(user.sex)
       }
-      avatar.value = userStore.avatarPreview || resolveAvatarUrl(user.avatar)
+      const profileAvatar = resolveAvatarUrl(user.avatar)
+      avatar.value = userStore.avatarPreview || (profileAvatar !== DEFAULT_AVATAR ? profileAvatar : resolveAvatarUrl(userStore.avatar))
     } catch (error) {
       loadError.value = error?.message || '请检查网络后重试'
     } finally {

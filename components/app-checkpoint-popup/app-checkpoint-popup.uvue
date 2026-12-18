@@ -123,9 +123,11 @@
         <!-- 其余检查点信息（只读展示）：后台/二维码给了什么就完整展示什么 -->
         <view v-for="field in readonlyFields" :key="field.key" class="cp-info-item">
           <text class="cp-label">{{ field.label }}</text>
-          <view v-if="field.dialPhone" class="cp-phone-wrap" @click.stop="callContactPhone(field.dialPhone)">
+          <view v-if="field.dialPhone" class="cp-phone-wrap" @click.stop="callContactPhone(field.value)">
             <text class="cp-phone-text">{{ field.value }}</text>
-            <text class="cp-phone-btn">拨打</text>
+            <view class="cp-phone-btn" @click.stop="callContactPhone(field.value)">
+              <text class="cp-phone-btn-text">拨打</text>
+            </view>
           </view>
           <text v-else class="cp-value">{{ field.value || '-' }}</text>
         </view>
@@ -336,7 +338,7 @@
   })
 
   function callContactPhone(phone) {
-    dialPhoneNumber(phone)
+    dialPhoneNumber(phone, { chooseWhenMultiple: true })
   }
 
   const searchKeywordText = computed(() => String(checkpointSearchText.value || '').trim())
@@ -876,14 +878,21 @@
   .cp-phone-btn {
     flex-shrink: 0;
     margin-left: 12rpx;
-    padding: 2rpx 16rpx;
-    font-size: 22rpx;
-    line-height: 1.6;
-    color: #1d6df2;
-    font-weight: 600;
+    padding: 6rpx 20rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
     background-color: #eef6ff;
     border: 2rpx solid #cfe2ff;
     border-radius: 24rpx;
+  }
+
+  .cp-phone-btn-text {
+    font-size: 22rpx;
+    line-height: 1.4;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   /* 扫码进入时的只读名称行：值 + 「扫码自动填充」标记。

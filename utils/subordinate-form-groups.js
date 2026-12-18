@@ -1,6 +1,6 @@
 import { getSafetyRole, normalizeRole } from '@/utils/safety-role'
 import { readFormId } from '@/utils/safety-daily-summary'
-import { pickPhoneField } from '@/utils/phone-call'
+import { pickPhoneField } from '@/utils/phone-call-core'
 
 const SUBMITTER_PHONE_FIELDS = [
   'submitUserPhone',

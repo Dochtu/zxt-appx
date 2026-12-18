@@ -1,6 +1,7 @@
 import request from '@/utils/request'
 import config from '@/config'
 import { getDeptCheckpointList, getSelectableCheckpointPool } from '@/api/checkpoint'
+import { getLedgerPointList } from '@/api/ledger'
 import storage from '@/utils/storage'
 import constant from '@/utils/constant'
 
@@ -183,6 +184,25 @@ export function selectPreviewScopeCheckpoints(rawList, options = {}) {
   })
 }
 
+function extractLedgerDoneMap(res) {
+  const body = res && res.data !== undefined ? res.data : res
+  const list = Array.isArray(body)
+    ? body
+    : (Array.isArray(res && res.rows)
+      ? res.rows
+      : (body && Array.isArray(body.rows)
+        ? body.rows
+        : (body && Array.isArray(body.list) ? body.list : [])))
+  const map = new Map()
+  for (let i = 0; i < list.length; i += 1) {
+    const pt = list[i]
+    if (!pt || typeof pt !== 'object') continue
+    const cpId = cleanStr(pt.checkpointId || pt.pointId || pt.id)
+    if (cpId && !map.has(cpId)) map.set(cpId, pt)
+  }
+  return map
+}
+
 async function fetchPreviewChecklistFallback(params = {}) {
   const previewCfg = config && config.gridScopePreview
   if (!previewCfg || previewCfg.enabled !== true) return null
@@ -212,7 +232,7 @@ async function fetchPreviewChecklistFallback(params = {}) {
     }
   }
 
-  const items = selectPreviewScopeCheckpoints(rawList, {
+  let items = selectPreviewScopeCheckpoints(rawList, {
     maxPoints: previewCfg.maxPoints,
     userId,
     userName,
@@ -222,11 +242,128 @@ async function fetchPreviewChecklistFallback(params = {}) {
   })
   if (!items.length) return null
 
+  // 同步同部门当日已完成巡检点位（含网格员已提交安全检查的点位），后续有隐患任务行时由数据层升级为 SCANNED_HAZARD
+  const doneRes = await getLedgerPointList(1, true, { silent: true }).catch(() => null)
+  const doneMap = extractLedgerDoneMap(doneRes)
+  if (doneMap.size > 0) {
+    items = items.map(pt => {
+      const done = pt && pt.checkpointId ? doneMap.get(cleanStr(pt.checkpointId)) : null
+      if (!done) return pt
+      const scanTime = cleanStr(done.scanTime || done.discoverTime || done.checkTime || done.updateTime)
+      const inspector = cleanStr(done.inspectorName || done.discoverUserName || done.checkUserName || pt.assignedUserName)
+      return {
+        ...pt,
+        assignedUserName: inspector || pt.assignedUserName,
+        checkMode: 'SCANNED_SAFE',
+        scanned: true,
+        hasHazard: false,
+        scanTime
+      }
+    })
+  }
+
   return {
     scopeConfigured: true,
     localPreview: true,
     totalCount: items.length,
     items
+  }
+}
+
+function scopeItemRank(item) {
+  if (!item || typeof item !== 'object') return 0
+  const mode = cleanStr(item.checkMode).toUpperCase()
+  if (mode === 'SCANNED_HAZARD' || item.hasHazard === true || (Array.isArray(item.issues) && item.issues.length > 0)) {
+    return 3
+  }
+  if (mode === 'SCANNED_SAFE' || item.scanned === true) return 2
+  return 1
+}
+
+async function aggregateSubordinateChecklists(query = {}) {
+  if (cleanStr(query.roleKey) !== 'safety_officer' || cleanStr(query.gridUserId)) return null
+  let users = []
+  try {
+    const rawRes = await request({
+      url: '/inspectionForm/subordinate/users',
+      method: 'get',
+      params: { formKey: 'daily' },
+      silent: true
+    })
+    const body = unwrap(rawRes)
+    users = Array.isArray(body)
+      ? body
+      : (body && Array.isArray(body.rows)
+        ? body.rows
+        : (body && Array.isArray(body.list) ? body.list : []))
+  } catch (e) {
+    return null
+  }
+  const roster = Array.isArray(users) ? users : []
+  const targets = []
+  const seenUsers = new Set()
+  for (let i = 0; i < roster.length; i += 1) {
+    const u = roster[i]
+    if (!u || typeof u !== 'object') continue
+    const uid = cleanStr(u.userId || u.submitUserId || u.id)
+    if (!uid || seenUsers.has(uid)) continue
+    seenUsers.add(uid)
+    targets.push({
+      userId: uid,
+      userName: cleanStr(u.userName || u.nickName || u.submitUserName || u.name)
+    })
+  }
+  if (!targets.length) return null
+
+  const subResults = await Promise.all(
+    targets.map(sub => {
+      const subQuery = { gridUserId: sub.userId, roleKey: 'grid_member' }
+      if (query.date) subQuery.date = query.date
+      return request({
+        url: '/safety/grid-scope/today-checklist',
+        method: 'get',
+        params: subQuery,
+        silent: true
+      })
+        .then(unwrap)
+        .then(data => ({ sub, data }))
+        .catch(() => ({ sub, data: null }))
+    })
+  )
+
+  const mergedItems = []
+  const indexByCpId = new Map()
+  subResults.forEach(({ sub, data }) => {
+    if (!data || data.scopeConfigured !== true || !Array.isArray(data.items)) return
+    data.items.forEach(raw => {
+      if (!raw || typeof raw !== 'object') return
+      const enriched = {
+        ...raw,
+        assignedUserId: cleanStr(raw.assignedUserId) || sub.userId,
+        assignedUserName: cleanStr(raw.assignedUserName) || sub.userName
+      }
+      const cpId = cleanStr(enriched.checkpointId || enriched.pointId || enriched.id)
+      if (!cpId) {
+        mergedItems.push(enriched)
+        return
+      }
+      if (!indexByCpId.has(cpId)) {
+        indexByCpId.set(cpId, mergedItems.length)
+        mergedItems.push(enriched)
+        return
+      }
+      const idx = indexByCpId.get(cpId)
+      if (scopeItemRank(enriched) > scopeItemRank(mergedItems[idx])) {
+        mergedItems[idx] = enriched
+      }
+    })
+  })
+
+  if (!mergedItems.length) return null
+  return {
+    scopeConfigured: true,
+    totalCount: mergedItems.length,
+    items: mergedItems
   }
 }
 
@@ -245,7 +382,19 @@ export function getTodayChecklist(params = {}, options = {}) {
     method: 'get',
     params: query,
     silent: !!(options && options.silent === true)
-  }).then(unwrap).catch(async err => {
+  }).then(unwrap).then(async data => {
+    const hasConfiguredItems = Boolean(
+      data
+      && data.scopeConfigured === true
+      && Array.isArray(data.items)
+      && data.items.length > 0
+    )
+    if (!hasConfiguredItems && cleanStr(query.roleKey) === 'safety_officer' && !cleanStr(query.gridUserId)) {
+      const aggregated = await aggregateSubordinateChecklists(query)
+      if (aggregated && aggregated.scopeConfigured === true) return aggregated
+    }
+    return data
+  }).catch(async err => {
     if (isGridScopeUnsupportedError(err) && !(options && options.disablePreview === true)) {
       try {
         const preview = await fetchPreviewChecklistFallback(query)

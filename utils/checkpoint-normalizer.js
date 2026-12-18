@@ -140,6 +140,12 @@ export function normalizeCheckpoint(raw = {}, fallback = {}) {
   if (formattedOwnerNames) {
     result.responsibleUserName = formattedOwnerNames
   }
+  if (!result.responsibleUserPhone && responsibleUsers.length) {
+    const ownerPhones = responsibleUsers.map(item => item.phonenumber).filter(Boolean)
+    if (ownerPhones.length) {
+      result.responsibleUserPhone = ownerPhones.join(' / ')
+    }
+  }
 
   // 保留原始对象，便于兜底
   result._raw = source

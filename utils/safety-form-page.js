@@ -25,7 +25,8 @@ import {
 import {
   fetchWeeklySummaryFromSubordinates,
   fetchMonthlySummaryFromSubordinates,
-  fetchDailySummaryFromSubordinates
+  fetchDailySummaryFromSubordinates,
+  fetchSubordinateDailySync
 } from '@/utils/safety-daily-summary'
 import { mergeDailySummaryRows } from '@/utils/safety-daily-records'
 import { exportSafetyFormExcel } from '@/utils/safety-excel-export'
@@ -46,7 +47,7 @@ import {
 } from '@/utils/safety-form-period'
 // 页面 onShow 会广播这个事件（见 pages/work/index.vue 与安全员角色页），
 // 本 mixin 借它做"跨天"检查：组件拿不到页面级 onShow，事件是唯一可用的触发点。
-import { CHECK_ROWS_REFRESH_EVENT, fetchCheckRows } from '@/utils/safety-check-rows'
+import { CHECK_ROWS_REFRESH_EVENT, fetchCheckRows, notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
 import { getTodayChecklist, isGridScopeUnsupportedError } from '@/api/gridScope'
 import {
   applyScopeChecklistToDailyModel,
@@ -840,6 +841,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
         this.applyWriteResult(result)
         // ⑤ 提交成功才清草稿 —— 本文件头第 2 条约束到这里才真正落地
         this.clearDraft()
+        if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
         this.showSubmitResult(result)
       },
 
@@ -1182,16 +1184,28 @@ export function createSafetyPageMixin(defaultRoleKey) {
           uni.showLoading({ title: '刷新总进度...', mask: true })
           try {
             const today = dayKey()
+            const range = dayRange(today)
             const scopeRole = normalizeScopeRoleKey(this.activeFormRoleKey)
             const [scopeData, taskRes] = await Promise.all([
               getTodayChecklist({ date: today, roleKey: scopeRole }, { silent: true }),
-              fetchCheckRows({ range: dayRange(today) })
+              fetchCheckRows({ range, roleKey: this.activeFormRoleKey })
             ])
+            const subSync = scopeRole === 'safety_officer' && typeof fetchSubordinateDailySync === 'function'
+              ? await fetchSubordinateDailySync({
+                  beginTime: range && range.beginTime,
+                  endTime: range && range.endTime,
+                  knownTaskRows: taskRes && taskRes.rows
+                })
+              : null
             uni.hideLoading()
             this.aggregating = false
             if (scopeData && scopeData.scopeConfigured === true) {
+              const hasSub = Boolean(subSync && subSync.error !== true)
               const applied = applyScopeChecklistToDailyModel(this.model, scopeData, taskRes && taskRes.rows, {
-                roleKey: this.activeFormRoleKey
+                roleKey: this.activeFormRoleKey,
+                subordinateRows: hasSub ? subSync.rows : undefined,
+                subordinateZeroCheckpointIds: hasSub ? subSync.zeroReportCheckpointIds : undefined,
+                subordinateZeroCheckpointTimes: hasSub ? subSync.zeroReportCheckpointTimes : undefined
               })
               const summary = applied.summary
               this.persistDraft(true)
@@ -1233,7 +1247,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
           if (isDaily) {
             // 日检表没有"后端聚合"这条路：aggregate 接口的语义是指标汇总，
             // 一张按日生成的记录表不需要它，硬回退只会拿到空指标、把表清空。
-            data = await fetchDailySummaryFromSubordinates(range)
+            data = await fetchDailySummaryFromSubordinates({ ...range, enrichLiveTasks: true })
           } else {
             // 周巡表 ← 本周已确认的日检表；月调度表 ← 本月已确认的周巡表。
             // 周巡表优先用表里已填的报告周期（用户可能改了周期），取不到才用当前自然周。

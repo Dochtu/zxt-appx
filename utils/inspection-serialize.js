@@ -4,6 +4,7 @@ import {
   getSafetyForm,
   createSafetyFormModel,
   createZeroReportPlaceholderRow,
+  hasCompletedDailySafetyCheck,
   isEffectiveHazardRow,
   isOwnZeroReportPlaceholderRow,
   isTableRowEmpty,
@@ -11,8 +12,10 @@ import {
   normalizeCheckRecordStatus,
   getCheckRecordStatusLabel,
   getIssueStatusLabel,
+  parseZeroReportDateTime,
   sortDailyCheckRows,
-  ISSUE_STATUS
+  ISSUE_STATUS,
+  ZERO_REPORT_UNFILLED_TEXT
 } from '@/utils/safety-forms'
 
 /** contentJson 的结构版本号。便于将来 schema 演进时后端识别，不影响 issues */
@@ -43,7 +46,8 @@ const MANAGEMENT_KEYS = [
   'scopeConfigured',
   'scopePoints',
   'scopeSummary',
-  '_hasZeroReportCheckpointIds'
+  '_hasZeroReportCheckpointIds',
+  '_syncedSubordinateZeroIds'
 ]
 
 /** 空串安全取值 */
@@ -187,9 +191,18 @@ function resolveSerializedDailyItems(model) {
     return sortDailyCheckRows(withoutOwnPlaceholder)
   }
   const hasSubstantive = withoutOwnPlaceholder.some(row => !isTableRowEmpty(row))
-  if (model && model.zeroReport === true && !hasSubstantive) {
+  if (model && model.zeroReport === true && !hasSubstantive && !hasCompletedDailySafetyCheck(model)) {
     const existingOwn = current.find(row => isOwnZeroReportPlaceholderRow(row))
-    return [existingOwn || createZeroReportPlaceholderRow()]
+    if (existingOwn) return [existingOwn]
+    const parsedTime = parseZeroReportDateTime(model.zeroReportTime)
+    const overrides = parsedTime.date
+      ? {
+          checkDate: parsedTime.date,
+          checkTime: parsedTime.time || ZERO_REPORT_UNFILLED_TEXT,
+          handleTime: parsedTime.full || parsedTime.date
+        }
+      : {}
+    return [createZeroReportPlaceholderRow(overrides)]
   }
   return sortDailyCheckRows(withoutOwnPlaceholder)
 }
@@ -222,6 +235,9 @@ export function serializeSafetyForm(formKey, model) {
 
   if (form.key === 'daily') {
     payload.items = resolveSerializedDailyItems(model)
+    if (payload.zeroReport === true && hasCompletedDailySafetyCheck(model)) {
+      payload.zeroReport = false
+    }
   }
 
   // 周巡表的 model.issues 就是表格行（上面已被跳过）。派生数组**不能**直接顶上去：

@@ -40,7 +40,7 @@
         </view>
         <view v-if="submitterPhone" class="fd__row">
           <text class="fd__row-label">联系电话</text>
-          <view class="fd__phone-chip" @click="callPhone(submitterPhone)">
+          <view class="fd__phone-chip" @click.stop="callPhone(submitterPhone)">
             <text class="fd__phone-num">{{ submitterPhone }}</text>
             <text class="fd__phone-action">拨打</text>
           </view>
@@ -85,7 +85,7 @@
 
         <view v-if="detail.confirmUserName || detail.confirmTime" class="fd__confirm-info">
           <text class="fd__confirm-text">已由 {{ detail.confirmUserName || UNAVAILABLE }} 于 {{ formatDateTime(detail.confirmTime) || UNAVAILABLE }} 签字确认</text>
-          <view v-if="confirmUserPhone" class="fd__phone-chip fd__phone-chip--inline" @click="callPhone(confirmUserPhone)">
+          <view v-if="confirmUserPhone" class="fd__phone-chip fd__phone-chip--inline" @click.stop="callPhone(confirmUserPhone)">
             <text class="fd__phone-num">{{ confirmUserPhone }}</text>
             <text class="fd__phone-action">拨打</text>
           </view>

@@ -9,6 +9,7 @@ import { hazardLevelDisplay } from '@/utils/safety-forms'
 //   在这里另抄一份字段名，后端改字段时必然漏改一处 → 「去完成」静默消失或全都可点。
 import { ASSIGNEE_ID_FIELDS, getTaskAssigneeIds } from '@/utils/task-detail'
 import { formatAssigneeNames } from '@/utils/task-assignees'
+import { isTaskRead } from '@/utils/task-read'
 
 /** 列表分页大小（首页与任务中心共用；后端对 pageSize 有上限时以返回条数为准） */
 export const PAGE_SIZE = 10
@@ -304,7 +305,7 @@ export function normalizeTask(task = {}, index = 0) {
     // ★ 后端权威的动作标记（契约 §C7 / §B2）：有就透出，页面/判定函数优先读它
     canOperate: toOptionalBool(task.canOperate),
     canVerify: toOptionalBool(task.canVerify),
-    isRead: task.isRead === true || String(task.isRead) === '1'
+    isRead: isTaskRead(task)
   }
 }
 

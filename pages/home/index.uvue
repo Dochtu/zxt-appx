@@ -107,9 +107,11 @@
 
   onPullDownRefresh(() => {
     const dashboard = dashboardRef.value
+    clearPendingRefresh()
+    lastShowRefreshAt = Date.now()
     pullRefreshing.value = true
     const task = dashboard && typeof dashboard.refresh === 'function'
-      ? dashboard.refresh()
+      ? dashboard.refresh({ force: true })
       : Promise.resolve()
     Promise.resolve(task)
       .catch(error => {
