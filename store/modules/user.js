@@ -310,7 +310,7 @@ export const useUserStore = defineStore('user', () => {
           if (awaitingAvatarUrl && avatarUrl !== DEFAULT_AVATAR) {
             if (SET_AVATAR(avatarUrl, { persist: false })) changed = true
             awaitingAvatarUrl = false
-          } else if (!awaitingAvatarUrl && avatarUrl !== avatar.value) {
+          } else if (!awaitingAvatarUrl && avatarUrl !== avatar.value && !(avatarPreview.value && avatarUrl === DEFAULT_AVATAR)) {
             avatarPreview.value = ''
             if (SET_AVATAR(avatarUrl, { persist: false })) changed = true
           }

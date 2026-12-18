@@ -67,12 +67,16 @@ export async function getSelectableCheckpointPage(keyword, pageNum, pageSize) {
     silent: true
   })
   const body = res && res.data && Array.isArray(res.data.rows) ? res.data : res
-  if (!body || !Array.isArray(body.rows) || Number(body.pageNum) !== pageNum ||
-      !Number.isInteger(Number(body.pageSize)) || Number(body.pageSize) <= 0 ||
+  const hasExplicitPageNum = body && body.pageNum !== undefined && body.pageNum !== null && body.pageNum !== ''
+  const hasExplicitPageSize = body && body.pageSize !== undefined && body.pageSize !== null && body.pageSize !== ''
+  const resolvedPageSize = hasExplicitPageSize ? Number(body.pageSize) : Number(pageSize)
+  if (!body || !Array.isArray(body.rows) ||
+      (hasExplicitPageNum && Number(body.pageNum) !== pageNum) ||
+      !Number.isInteger(resolvedPageSize) || resolvedPageSize <= 0 ||
       body.total == null || !Number.isInteger(Number(body.total)) || Number(body.total) < 0) {
     throw new Error('检查点分页响应异常，请重试')
   }
-  return { list: body.rows, hasMore: body.rows.length > 0 && pageNum * Number(body.pageSize) < Number(body.total) }
+  return { list: body.rows, hasMore: body.rows.length > 0 && pageNum * resolvedPageSize < Number(body.total) }
 }
 
 /** 从任意形态的响应体里取出检查点数组。 */

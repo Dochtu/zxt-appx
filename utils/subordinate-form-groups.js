@@ -1,5 +1,17 @@
 import { getSafetyRole, normalizeRole } from '@/utils/safety-role'
 import { readFormId } from '@/utils/safety-daily-summary'
+import { pickPhoneField } from '@/utils/phone-call-core'
+
+const SUBMITTER_PHONE_FIELDS = [
+  'submitUserPhone',
+  'submitterPhone',
+  'inspectorPhone',
+  'phone',
+  'phonenumber',
+  'userPhone',
+  'mobile',
+  'createByPhone'
+]
 
 const FALLBACK_SUBMITTER_NAME = '未记录提交人'
 
@@ -73,6 +85,7 @@ export function normalizeSubordinateRoster(rawList) {
     const roleKey = normalizeRole(item.roleKey || item.submitRoleKey || item.positionKey)
     const roleName = resolveRoleName(roleKey, item.roleName || item.submitRoleName || item.positionName)
     const deptName = resolveDeptName(item)
+    const phone = pickPhoneField(item, SUBMITTER_PHONE_FIELDS)
 
     if (!userId && !name) continue
 
@@ -86,6 +99,7 @@ export function normalizeSubordinateRoster(rawList) {
       if (!existing.roleKey && roleKey) existing.roleKey = roleKey
       if (!existing.roleName && roleName) existing.roleName = roleName
       if (!existing.deptName && deptName) existing.deptName = deptName
+      if (!existing.phone && phone) existing.phone = phone
       continue
     }
 
@@ -95,7 +109,8 @@ export function normalizeSubordinateRoster(rawList) {
       name: name || roleName || FALLBACK_SUBMITTER_NAME,
       roleKey,
       roleName,
-      deptName
+      deptName,
+      phone
     }
     byKey[key] = entry
     result.push(entry)
@@ -117,7 +132,8 @@ export function extractSubmitterInfo(row) {
       hasExplicitName: false,
       roleKey: '',
       roleName: '',
-      deptName: ''
+      deptName: '',
+      phone: ''
     }
   }
 
@@ -131,6 +147,7 @@ export function extractSubmitterInfo(row) {
     row.createBy
   ])
   const deptName = resolveDeptName(row)
+  const phone = pickPhoneField(row, SUBMITTER_PHONE_FIELDS)
 
   return {
     userId,
@@ -138,7 +155,8 @@ export function extractSubmitterInfo(row) {
     hasExplicitName: !!explicitName,
     roleKey,
     roleName,
-    deptName
+    deptName,
+    phone
   }
 }
 
@@ -187,6 +205,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
       roleKey: seed.roleKey || '',
       roleName: seed.roleName || '',
       deptName: seed.deptName || '',
+      phone: seed.phone || '',
       fromRoster: !!seed.fromRoster,
       rosterIndex: typeof seed.rosterIndex === 'number' ? seed.rosterIndex : Number.MAX_SAFE_INTEGER,
       items: []
@@ -207,6 +226,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
       roleKey: person.roleKey,
       roleName: person.roleName,
       deptName: person.deptName,
+      phone: person.phone,
       fromRoster: true,
       rosterIndex: i
     })
@@ -240,6 +260,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
           roleKey: info.roleKey,
           roleName: info.roleName,
           deptName: info.deptName,
+          phone: info.phone,
           fromRoster: false
         })
       }
@@ -263,6 +284,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
           roleKey: info.roleKey,
           roleName: info.roleName,
           deptName: info.deptName,
+          phone: info.phone,
           fromRoster: false
         })
       }
@@ -272,6 +294,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
     if (!bucket.roleKey && info.roleKey) bucket.roleKey = info.roleKey
     if (!bucket.roleName && info.roleName) bucket.roleName = info.roleName
     if (!bucket.deptName && info.deptName) bucket.deptName = info.deptName
+    if (!bucket.phone && info.phone) bucket.phone = info.phone
   }
 
   const nameCounts = Object.create(null)
@@ -304,6 +327,7 @@ export function groupFormsBySubmitter(rows, roster = []) {
       roleKey: b.roleKey,
       roleName: b.roleName,
       deptName: b.deptName,
+      phone: b.phone || '',
       fromRoster: b.fromRoster,
       rosterIndex: b.rosterIndex,
       count: b.count,

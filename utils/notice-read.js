@@ -10,7 +10,9 @@ export const NOTICE_DIRTY_EVENT = 'notice-dirty-seq-changed'
 let dirtySeqLoaded = false
 let cachedDirtySeq = 0
 
-import { markNotifyRead } from '@/api/notice'
+import { getNoticeList, markNotifyRead } from '@/api/notice'
+import { getToken, getSessionVersion } from '@/utils/auth'
+import { extractRows } from '@/utils/notice-payload'
 
 /**
  * 标记「未读可能变了」。
@@ -321,6 +323,52 @@ export function markNoticeRead(notice = {}) {
 
   emitNoticeReadChanged()
   return hasKey
+}
+
+const syncedIssueNoticeSet = new Set()
+
+/**
+ * 从任务详情 / 办理页打开某条任务时，同步将该任务关联的未读通知标为已读（静默、单会话按任务去重）。
+ * @param {string|number} issueId
+ * @returns {Promise<boolean>}
+ */
+export function syncNoticeReadByIssueId(issueId) {
+  const targetId = String(issueId == null ? '' : issueId).trim()
+  if (!targetId) return Promise.resolve(false)
+
+  markNoticeReadLocal({ issueId: targetId })
+
+  if (!getToken()) return Promise.resolve(false)
+  const sessionVersion = getSessionVersion()
+  const dedupeKey = `${sessionVersion}:${targetId}`
+  if (syncedIssueNoticeSet.has(dedupeKey)) return Promise.resolve(false)
+  syncedIssueNoticeSet.add(dedupeKey)
+  if (syncedIssueNoticeSet.size > 200) {
+    syncedIssueNoticeSet.delete(syncedIssueNoticeSet.values().next().value)
+  }
+
+  return getNoticeList({ pageNum: 1, pageSize: 20 }, { silent: true })
+    .then(res => {
+      if (sessionVersion !== getSessionVersion()) return false
+      const rows = extractRows(res)
+      let changed = false
+      rows.forEach(item => {
+        const normalized = normalizeNoticeForRead(item)
+        if (String(normalized.issueId || '').trim() !== targetId) return
+        if (isNoticeRead(normalized)) return
+        markNoticeReadLocal(normalized)
+        if (normalized.notifyId) {
+          markNotifyRead(normalized.notifyId, { silent: true }).catch(() => {})
+        }
+        changed = true
+      })
+      if (changed) emitNoticeReadChanged()
+      return changed
+    })
+    .catch(() => {
+      syncedIssueNoticeSet.delete(dedupeKey)
+      return false
+    })
 }
 
 export function getUnreadNoticeCount(notices = []) {

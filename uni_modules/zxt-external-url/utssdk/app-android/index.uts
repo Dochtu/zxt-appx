@@ -1,0 +1,10 @@
+import { UTSAndroid } from 'io.dcloud.uts'
+
+export function openExternalUrl(url: string, callback: (ok: boolean) => void): void {
+  const ok = ExternalUrlNative.open(UTSAndroid.getUniActivity(), UTSAndroid.getAppContext(), url)
+  callback(ok)
+}
+
+export function openSystemDialer(phoneNumber: string): boolean {
+  return ExternalUrlNative.dial(UTSAndroid.getUniActivity(), UTSAndroid.getAppContext(), phoneNumber)
+}

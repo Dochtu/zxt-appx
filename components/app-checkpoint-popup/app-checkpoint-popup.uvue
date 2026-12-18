@@ -123,7 +123,13 @@
         <!-- 其余检查点信息（只读展示）：后台/二维码给了什么就完整展示什么 -->
         <view v-for="field in readonlyFields" :key="field.key" class="cp-info-item">
           <text class="cp-label">{{ field.label }}</text>
-          <text class="cp-value">{{ field.value || '-' }}</text>
+          <view v-if="field.dialPhone" class="cp-phone-wrap" @click.stop="callContactPhone(field.value)">
+            <text class="cp-phone-text">{{ field.value }}</text>
+            <view class="cp-phone-btn" @click.stop="callContactPhone(field.value)">
+              <text class="cp-phone-btn-text">拨打</text>
+            </view>
+          </view>
+          <text v-else class="cp-value">{{ field.value || '-' }}</text>
         </view>
       </scroll-view>
 
@@ -165,6 +171,7 @@
   } from '@/utils/checkpoint-normalizer'
   import { alertDialog, confirmDialog } from '@/utils/app-dialog'
   import { NFC_ENABLED } from '@/utils/app-nfc'
+  import { dialPhoneNumber, normalizePhoneNumber } from '@/utils/phone-call'
 
   const nfcEnabled = NFC_ENABLED
 
@@ -187,8 +194,11 @@
     { key: 'deptName', label: '所属部门：', suffix: '' },
     { key: 'pointLevelText', label: '检查点等级：', suffix: '' },
     { key: 'responsibleUserName', label: '责任人：', suffix: '' },
+    { key: 'responsibleUserPhone', label: '责任人电话：', suffix: '', isPhone: true },
     { key: 'responsibleLevel2UserName', label: '二级责任人：', suffix: '' },
+    { key: 'responsibleLevel2UserPhone', label: '二级责任人电话：', suffix: '', isPhone: true },
     { key: 'secretaryUserName', label: '学院领导：', suffix: '' },
+    { key: 'secretaryUserPhone', label: '学院领导电话：', suffix: '', isPhone: true },
     { key: 'maintainer', label: '维保人：', suffix: '' },
     { key: 'checkpointLocation', label: '检查点位置：', suffix: '' },
     { key: 'checkInspection', label: '检查要点：', suffix: '' },
@@ -321,10 +331,15 @@
         const tail = raw.slice(raw.length - field.suffix.length)
         if (tail !== field.suffix) value = raw + field.suffix
       }
-      out.push({ key: field.key, label: field.label, value: value })
+      const dialPhone = field.isPhone ? normalizePhoneNumber(value) : ''
+      out.push({ key: field.key, label: field.label, value: value, dialPhone: dialPhone })
     }
     return out
   })
+
+  function callContactPhone(phone) {
+    dialPhoneNumber(phone, { chooseWhenMultiple: true })
+  }
 
   const searchKeywordText = computed(() => String(checkpointSearchText.value || '').trim())
 
@@ -843,6 +858,41 @@
     color: #1f2533;
     font-weight: 500;
     word-break: break-all;
+  }
+
+  .cp-phone-wrap {
+    flex: 1;
+    min-width: 0rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .cp-phone-text {
+    color: #1d6df2;
+    font-weight: 500;
+    word-break: break-all;
+  }
+
+  .cp-phone-btn {
+    flex-shrink: 0;
+    margin-left: 12rpx;
+    padding: 6rpx 20rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    background-color: #eef6ff;
+    border: 2rpx solid #cfe2ff;
+    border-radius: 24rpx;
+  }
+
+  .cp-phone-btn-text {
+    font-size: 22rpx;
+    line-height: 1.4;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   /* 扫码进入时的只读名称行：值 + 「扫码自动填充」标记。

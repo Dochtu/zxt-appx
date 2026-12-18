@@ -16,6 +16,8 @@
     <array>
       <string>itms-services</string>
       <string>itms-apps</string>
+      <string>tel</string>
+      <string>telprompt</string>
     </array>
   </dict>
 </plist>

@@ -41,6 +41,23 @@ export function getNameAvatarLayout(name) {
   return { text, fontScale: Math.min(0.36, 0.8 / columns) }
 }
 
+const HTTP_RE = /^https?:\/\//i
+const PROTOCOL_RELATIVE_RE = /^\/\//
+const LOCAL_SCHEME_RE = /^(data|blob|file|unifile|content|internal|wxfile|ph|assets-library):/i
+
+/**
+ * 判定是否为设备本地路径 / 内联资源 / 包内静态资源（不可拼接后端 baseUrl）。
+ * 例如裁剪落盘的 `unifile://usr/avatar-*.png`、`/data/user/0/...`、`file://...`、`_doc/...`。
+ */
+function isLocalAvatarPath(url) {
+  if (LOCAL_SCHEME_RE.test(url)) return true
+  if (url.indexOf('/static/') === 0 || url.indexOf('static/') === 0) return true
+  if (/^_(doc|www|downloads|uni)\//.test(url)) return true
+  if (/^\/(storage|sdcard|mnt|data|system|private|var|tmp|Users|Applications|saved)\//.test(url)) return true
+  if (/^[a-zA-Z]:[\\/]/.test(url)) return true
+  return false
+}
+
 /** 从「字符串 / 接口响应体」中取出头像原始地址；取不到返回 ''。 */
 function pickAvatarRaw(source) {
   if (isEmpty(source)) return ''
@@ -51,6 +68,7 @@ function pickAvatarRaw(source) {
     typeof data === 'string' ? data : '',      // R<String>
     data && typeof data === 'object' ? data.imgUrl : '',
     data && typeof data === 'object' ? data.url : '',
+    data && typeof data === 'object' ? data.avatar : '',
     source.imgUrl,
     source.url,
     source.avatar,
@@ -61,14 +79,16 @@ function pickAvatarRaw(source) {
 }
 
 /**
- * 解析头像地址：空值回落默认头像，相对路径补齐后端域名。
+ * 解析头像地址：空值回落默认头像，本地预览路径原样保留，相对路径补齐后端域名。
  * @param {string|object} source 头像字符串，或整个上传/查询响应体
  * @returns {string} 可直接用于 <image src> 的地址
  */
 export function resolveAvatarUrl(source) {
   const raw = pickAvatarRaw(source)
   if (isEmpty(raw) || raw === defAva) return defAva
-  if (isHttp(raw)) return raw
+  if (isLocalAvatarPath(raw)) return raw
+  if (HTTP_RE.test(raw) || isHttp(raw)) return raw
+  if (PROTOCOL_RELATIVE_RE.test(raw)) return 'https:' + raw
   // 相对路径补齐域名；baseUrl 若已含 context-path 也在此一并带出（不要在别处再拼一次）
   const base = String(config.baseUrl || '').replace(/\/+$/, '')
   return base + (raw.charAt(0) === '/' ? raw : '/' + raw)
@@ -86,8 +106,9 @@ export function ensureLocalImagePath(src) {
       reject(new Error('缺少图片地址'))
       return
     }
-    if (!isHttp(src)) {
-      resolve(src)
+    const normalized = String(src).trim()
+    if (isLocalAvatarPath(normalized) || !HTTP_RE.test(normalized)) {
+      resolve(normalized)
       return
     }
     uni.downloadFile({

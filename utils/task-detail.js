@@ -1,5 +1,6 @@
 
 import { hazardLevelDisplay } from '@/utils/safety-forms'
+import { extractTaskAssigneeIds, formatAssigneeNames } from '@/utils/task-assignees'
 // 检查点名称统一口径（学院 · 楼宇 · 房间号）：与检查点选择弹窗共用同一实现，
 // 避免任务详情自己再拼一套、两处显示不一致
 import { formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
@@ -7,6 +8,8 @@ import { formatCheckpointAddress } from '@/utils/checkpoint-normalizer'
 import { resolveImageUrls } from '@/utils/image-url'
 import storage from '@/utils/storage'
 import constant from '@/utils/constant'
+import { pickPhoneField } from '@/utils/phone-call-core'
+import { isTaskRead } from '@/utils/task-read'
 
 const STATUS_CLASS_MAP = {
   review: 'review',
@@ -185,6 +188,36 @@ export const REVIEWER_ID_FIELDS = ['reviewerUserId', 'reviewUserId', 'auditUserI
  */
 export const CREATOR_ID_FIELDS = ['creatorUserId', 'createUserId', 'publishUserId', 'reportUserId']
 
+/** 任务载荷里「检查人/发起人电话」的候选字段名（按可靠性排序） */
+export const CREATOR_PHONE_FIELDS = [
+  'creatorPhone',
+  'createUserPhone',
+  'publishUserPhone',
+  'reportUserPhone',
+  'discoverUserPhone',
+  'inspectorPhone',
+  'inspectorPhonenumber'
+]
+
+/** 任务载荷里「被检查人/待办人/责任人电话」的候选字段名（按可靠性排序） */
+export const ASSIGNEE_PHONE_FIELDS = [
+  'assigneePhone',
+  'assigneeUserPhone',
+  'todoUserPhone',
+  'handleUserPhone',
+  'responsibleUserPhone',
+  'effectiveChargePersonPhone',
+  'chargePersonPhone',
+  'inspecteePhone'
+]
+
+/** 任务载荷里「实际完成整改的处理人 ID」候选字段名（多人共办时区分"派给谁"与"谁办完"） */
+export const HANDLER_ID_FIELDS = [
+  'handleUserId', 'handle_user_id',
+  'replyUserId', 'reply_user_id',
+  'finishUserId', 'finish_user_id'
+]
+
 /**
  * 该值是否「像」一个纯数字 ID。
  *
@@ -197,9 +230,24 @@ function looksLikeId(value) {
   return /^\d+$/.test(String(value == null ? '' : value).trim())
 }
 
-/** 从任务载荷里取「待办人 ID」（按 ASSIGNEE_ID_FIELDS 顺序），取不到返回 '' */
+/** 从任务载荷里取全部「待办人 ID」数组（去重），无则返回 [] */
+export function getTaskAssigneeIds(task = {}) {
+  const ids = extractTaskAssigneeIds(task)
+  if (ids.length) return ids
+  const single = String(pickValue(...ASSIGNEE_ID_FIELDS.map(field => task[field])) || '').trim()
+  return single ? [single] : []
+}
+
+/** 从任务载荷里取首位「待办人 ID」，取不到返回 ''（保持单值调用方兼容） */
 export function getTaskAssigneeId(task = {}) {
-  return String(pickValue(...ASSIGNEE_ID_FIELDS.map(field => task[field])) || '').trim()
+  const ids = getTaskAssigneeIds(task)
+  return ids[0] || ''
+}
+
+/** 从任务载荷里取「实际办理人 ID」（多人任务已提交整改后才有值），取不到返回 '' */
+export function getTaskHandlerId(task = {}) {
+  if (!task || typeof task !== 'object') return ''
+  return String(pickValue(...HANDLER_ID_FIELDS.map(field => task[field])) || '').trim()
 }
 
 /** 从任务载荷里取「审核人 ID」，取不到返回 '' */
@@ -213,20 +261,38 @@ export function getTaskCreatorId(task = {}) {
 }
 
 /**
- * 这条任务是否为「自派自办」—— 发起人就是处理人。
+ * 这条任务是否为「自派自办」—— 发起人就是实际处理人。
  *
- * 判据只认**两侧都是纯数字 ID**且相等：任一侧取不到 ID 时返回 false
- * （缺字段说明后端没下发，此时不该凭空断定"自派自办"，否则会把正常任务
- * 误判成"需要上级审核"，凭空多出一层流转）。
+ * 多人共办扩展规则：
+ *   1) 已产生实际处理人（handlerId）时，以 `creatorId === handlerId` 为准；
+ *   2) 尚未处理但指定了当前操作人（actorUserId，如任务办理页）时，
+ *      若当前操作人在待办人集合内且等于发起人，则本次提交免审核直接完成；
+ *   3) 静态视角（未处理且无 actorUserId）下，仅唯一待办人且等于发起人时才返回 true，
+ *      确保多人任务由非发起人办理后仍正常走发起人审核。
  *
  * @param {Object} task 任务载荷
+ * @param {string|number} [actorUserId=''] 当前操作人用户 ID（可选）
  * @returns {boolean}
  */
-export function isSelfDispatchedTask(task = {}) {
+export function isSelfDispatchedTask(task = {}, actorUserId = '') {
   if (!task) return false
   const creatorId = getTaskCreatorId(task)
-  const assigneeId = getTaskAssigneeId(task)
-  return looksLikeId(creatorId) && looksLikeId(assigneeId) && creatorId === assigneeId
+  if (!looksLikeId(creatorId)) return false
+
+  const handlerId = getTaskHandlerId(task)
+  if (looksLikeId(handlerId)) {
+    return creatorId === handlerId
+  }
+
+  const assigneeIds = getTaskAssigneeIds(task).filter(looksLikeId)
+  if (!assigneeIds.length) return false
+
+  const actorId = String(actorUserId == null ? '' : actorUserId).trim()
+  if (looksLikeId(actorId)) {
+    return assigneeIds.includes(actorId) && creatorId === actorId
+  }
+
+  return assigneeIds.length === 1 && creatorId === assigneeIds[0]
 }
 
 /**
@@ -288,9 +354,11 @@ export function canCompleteTask(task, currentUser = {}) {
   if (relation === 'assignee' || relation === 'both') return true
 
   const selfId = String(currentUser && currentUser.userId != null ? currentUser.userId : '').trim()
-  const assigneeId = getTaskAssigneeId(task)
+  const numericAssigneeIds = getTaskAssigneeIds(task).filter(looksLikeId)
 
-  if (looksLikeId(selfId) && looksLikeId(assigneeId) && selfId !== assigneeId) return false
+  if (looksLikeId(selfId) && numericAssigneeIds.length > 0 && !numericAssigneeIds.includes(selfId)) {
+    return false
+  }
 
   return true
 }
@@ -439,10 +507,18 @@ export function normalizeTaskDetail(task = {}) {
   const verifyTime = pickValue(task.verifyTime, task.auditTime, task.reviewTime, task.checkTime, task.approvalTime)
 
   const hasActualReply = task.hasReply === true || Boolean(replyText) || replyImages.length > 0
+  const formattedAssignees = formatAssigneeNames(task)
+  const handlerName = pickValue(task.replyUserName, task.handleUserName, task.finishUserName)
+  const displayAssignees = pickValue(
+    formattedAssignees,
+    task.assignee,
+    task.responsibleUserName,
+    task.chargePersonName
+  )
   const resolvedReply = {
     isNoHazard: noHazard && !hasActualReply,
     hasReply: noHazard ? true : hasActualReply,
-    assignee: pickValue(task.replyUserName, task.handleUserName, task.assignee, task.responsibleUserName, task.chargePersonName, '待办人'),
+    assignee: pickValue(handlerName, displayAssignees, '待办人'),
     content: replyText,
     images: replyImages,
     time: pickValue(task.replyTime, task.finishTime, task.completeTime, task.handleTime)
@@ -476,7 +552,12 @@ export function normalizeTaskDetail(task = {}) {
     ),
     issueCategory: pickValue(task.issueCategoryDesc, task.issueCategory),
     creator: pickValue(task.creator, task.discoverUserName, task.name, '未知'),
-    assignee: pickValue(task.assignee, task.responsibleUserName, task.chargePersonName, '未知'),
+    creatorPhone: pickPhoneField(task, CREATOR_PHONE_FIELDS),
+    assignee: pickValue(displayAssignees, '未知'),
+    assigneePhone: pickPhoneField(task, ASSIGNEE_PHONE_FIELDS),
+    assigneeUserIds: getTaskAssigneeIds(task),
+    handleUserId: getTaskHandlerId(task),
+    handleUserName: handlerName,
     checkpoint,
     deadline: pickValue(task.deadline, task.deadlineTime, task.time, '暂无截止时间'),
     createTime: pickValue(task.createTime, task.discoverTime, '未知'),
@@ -499,7 +580,7 @@ export function normalizeTaskDetail(task = {}) {
       remark: verifyRemark,
       time: verifyTime
     },
-    isRead: normalizeReadStatus(task.isRead)
+    isRead: isTaskRead(task)
   }
 }
 

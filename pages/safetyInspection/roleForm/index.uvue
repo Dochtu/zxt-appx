@@ -16,6 +16,23 @@
   <view class="role-page">
     <app-header :inset-status-bar="true" />
 
+    <view class="role-page__nav">
+      <view class="role-page__back" @click="goBack">
+        <app-icon name="left" :size="26" color="#1f2533" />
+        <text class="role-page__back-text">返回</text>
+      </view>
+      <view class="role-page__nav-center">
+        <text class="role-page__nav-title">{{ pageTitle }}</text>
+      </view>
+      <view class="role-page__nav-right">
+        <view v-if="canClearForm" class="role-page__clear" @click="onClearForm">
+          <app-icon name="clean" :size="30" color="#5f6b7d" />
+          <text class="role-page__clear-text">清空</text>
+        </view>
+        <view v-else class="role-page__nav-placeholder"></view>
+      </view>
+    </view>
+
     <view class="role-page__body">
       <view v-if="!roleKey" class="role-page__state">
         <text class="role-page__state-text">未指定角色，无法打开表单</text>
@@ -23,7 +40,7 @@
 
       <!-- 有固定表格的身份（含网格员）直接渲染表单并显示身份横幅；
            无固定表格的卡片型身份由组件内的「整改反馈」卡片承载，故不显示横幅。 -->
-      <app-safety-role-form v-else :role-key="roleKey" :identity-shown="!cardOnly" />
+      <app-safety-role-form v-else ref="roleFormRef" :role-key="roleKey" :identity-shown="!cardOnly" />
     </view>
 
     <app-dialog />
@@ -32,10 +49,17 @@
 
 <script setup>
   import { ref, computed } from 'vue'
-  import { isCardOnlyRole } from '@/utils/safety-forms'
+  import { getFormByRoleKey, isCardOnlyRole } from '@/utils/safety-forms'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
 
   /** 角色 key，由路由 query 传入：safety_officer / safety_director / first_responsible / network_inspector */
   const roleKey = ref('')
+  const roleFormRef = ref(null)
+  let isFirstShow = true
+
+  const roleForm = computed(() => (roleKey.value ? getFormByRoleKey(roleKey.value) : null))
+
+  const pageTitle = computed(() => (roleForm.value && roleForm.value.name) || '检查表')
 
   /** 该身份是否有固定检查表（无 → 只填任务卡片） */
   const cardOnly = computed(() => {
@@ -43,9 +67,43 @@
     return isCardOnlyRole(roleKey.value) === true
   })
 
+  /** 周巡表 / 月调度表在非只读态显示「清空」按钮 */
+  const canClearForm = computed(() => {
+    const form = roleForm.value
+    if (!form || (form.key !== 'weekly' && form.key !== 'monthly')) return false
+    const inst = roleFormRef.value
+    const page = inst && inst.page
+    if (!page || !page.formKey) return false
+    return page.formReadonly !== true
+  })
+
+  function goBack() {
+    const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : []
+    if (pages && pages.length > 1) {
+      uni.navigateBack()
+      return
+    }
+    uni.switchTab({ url: '/pages/work/index' })
+  }
+
+  function onClearForm() {
+    const inst = roleFormRef.value
+    if (inst && typeof inst.clearForm === 'function') {
+      inst.clearForm()
+    }
+  }
+
   onLoad((options) => {
     const query = options || {}
     roleKey.value = String(query.role || '').trim()
+  })
+
+  onShow(() => {
+    if (isFirstShow) {
+      isFirstShow = false
+      return
+    }
+    if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
   })
 </script>
 
@@ -56,11 +114,86 @@
     background-color: #f5f6fa;
   }
 
+  .role-page__nav {
+    padding: 18rpx 24rpx;
+    border-bottom: 1rpx solid #eef1f6;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .role-page__back {
+    height: 60rpx;
+    padding: 0 18rpx 0 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .role-page__back-text {
+    margin-left: 6rpx;
+    font-size: 25rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .role-page__nav-center {
+    flex: 1;
+    margin: 0 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .role-page__nav-title {
+    color: #1f2533;
+    font-size: 30rpx;
+    line-height: 42rpx;
+    font-weight: 600;
+  }
+
+  .role-page__nav-right {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .role-page__clear {
+    height: 60rpx;
+    padding: 0 18rpx 0 14rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .role-page__clear-text {
+    margin-left: 6rpx;
+    font-size: 25rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .role-page__nav-placeholder {
+    width: 112rpx;
+    height: 60rpx;
+  }
+
   /* 只给底部留白：横向留白交给表单组件自带的 24rpx 外边距，
      这样它与「安全管理」页里的其它卡片保持同一条左边线 */
   .role-page__body {
-    /* 顶部 24rpx：表单首块（.srf__banner）自带 margin 但上边为 0，不补会贴着头部 */
-    padding-top: 24rpx;
+    /* 顶部 20rpx：与顶部导航栏留出呼吸感 */
+    padding-top: 20rpx;
     padding-bottom: 60rpx;
   }
 

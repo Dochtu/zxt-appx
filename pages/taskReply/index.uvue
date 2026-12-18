@@ -106,13 +106,18 @@
 <script setup>
   import { ref, computed } from 'vue'
   import { cacheTaskDetail, getCachedTaskDetail, normalizeTaskDetail } from '@/utils/task-detail'
+  import { markTaskRead } from '@/utils/task-read'
+  import { syncNoticeReadByIssueId } from '@/utils/notice-read'
   import { getIssueDetail, handleIssue, uploadIssueImage as uploadIssueImageApi } from '@/api/issue'
   import { openFieldDraft, keepDraftPhoto, sendDraftPhoto, removeDraftPhotoFile } from '@/utils/field-draft'
   import { buildWatermarkPayload, notifyWatermarkMiss } from '@/utils/watermark-helper'
   import { updateBadgeCount } from '@/utils/badge'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
   import { VERIFY_MODE, resolveVerifyMode } from '@/utils/task-form-linkage'
   import { createSessionChangedError } from '@/utils/auth'
   import { SAFETY_DRAFT_FLUSH_EVENT } from '@/utils/app-visibility'
+  import { alertDialog } from '@/utils/app-dialog'
+  import { useUserStore } from '@/store'
 
   const LEGACY_REPLY_FORM_DRAFT_PREFIX = 'task-reply-form-draft:v1:'
 
@@ -190,11 +195,68 @@
     return !!reply && reply.isNoHazard === true
   })
 
+  const COMPLETABLE_ISSUE_STATUS = ['0', '3']
+
+  function readCurrentUserId() {
+    try {
+      if (typeof useUserStore === 'function') {
+        return String(useUserStore().id || '').trim()
+      }
+    } catch (e) {
+      // store 未就绪时回退空串
+    }
+    return ''
+  }
+
+  function isTaskAlreadyHandled(detail) {
+    if (!detail || typeof detail !== 'object') return false
+    const raw = detail.issueStatus
+    if (raw === undefined || raw === null || String(raw).trim() === '') return false
+    return COMPLETABLE_ISSUE_STATUS.indexOf(String(raw).trim()) < 0
+  }
+
+  function isConcurrentHandledError(error) {
+    if (!error) return false
+    const code = Number(error.bizCode || error.statusCode || error.code || 0)
+    if (code === 409) return true
+    const msg = String((error && error.message) || error || '')
+    return /已处理|已完成|已提交|无需重复|他人处理|状态已变/.test(msg)
+  }
+
+  function handleAlreadyCompletedByPeer(latestTask) {
+    if (!active()) return Promise.resolve()
+    finished = true
+    cancelPersistTimer()
+    const normalized = latestTask || task.value || {}
+    const handlerName = normalized.handleUserName ||
+      (normalized.reply && normalized.reply.hasReply ? normalized.reply.assignee : '') ||
+      '其他共同负责人'
+    const statusLabel = normalized.statusText ||
+      (String(normalized.issueStatus) === '2' ? '已完成' : '待审核')
+    const content = '该任务已由 ' + handlerName + ' 提交处理，整条任务状态已同步为「' + statusLabel + '」，无需重复办理。'
+
+    if (typeof updateBadgeCount === 'function') updateBadgeCount(true)
+    if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
+
+    const showNotice = typeof alertDialog === 'function'
+      ? alertDialog({ title: '任务已由他人完成', content: content, tone: 'primary', confirmText: '知道了' })
+      : Promise.resolve(uni.showToast({ title: content, icon: 'none' }))
+
+    return Promise.resolve(showNotice).then(() => {
+      if (draft && draft.active() && uni && typeof uni.navigateBack === 'function') {
+        uni.navigateBack()
+      }
+    })
+  }
+
   /** 是否强制拍照：模板标识与提交校验共用同一判定，避免两处漂移 */
   const photoRequired = computed(() => !isNoHazardTask.value)
 
-  /** 提交后是否没有审核环节（发起人 == 处理人）：true = 提交即完成 */
-  const selfDispatchNoVerify = computed(() => resolveVerifyMode(task.value) === VERIFY_MODE.NONE)
+  /** 提交后是否没有审核环节（本次实际办理人 == 发起人）：true = 提交即完成 */
+  const selfDispatchNoVerify = computed(() => {
+    if (typeof resolveVerifyMode !== 'function' || typeof VERIFY_MODE === 'undefined') return false
+    return resolveVerifyMode(task.value, { actorUserId: readCurrentUserId() }) === VERIFY_MODE.NONE
+  })
 
   function onReplyInput(e) {
     replyText.value = e.detail.value
@@ -214,14 +276,32 @@
     }
 
     loading.value = true
-    task.value = getCachedTaskDetail(taskId.value)
+    const cached = getCachedTaskDetail(taskId.value)
+    let cachedMarked = false
+    if (cached && typeof markTaskRead === 'function') {
+      cachedMarked = markTaskRead(cached)
+    }
+    if (typeof syncNoticeReadByIssueId === 'function') {
+      syncNoticeReadByIssueId(taskId.value)
+    }
+    task.value = cached ? (cachedMarked ? Object.assign({}, cached, { isRead: true }) : cached) : null
 
     return getIssueDetail(taskId.value).then(res => {
       if (!active()) return
       const detail = (res && res.data) || res
-      const cachedTaskId = cacheTaskDetail(detail)
-      task.value = normalizeTaskDetail(detail)
+      const marked = typeof markTaskRead === 'function'
+        ? markTaskRead(detail, { fromDetail: true })
+        : false
+      const detailToCache = (marked && detail && typeof detail === 'object')
+        ? Object.assign({}, detail, { isRead: true })
+        : detail
+      const cachedTaskId = cacheTaskDetail(detailToCache)
+      const normalized = normalizeTaskDetail(detailToCache)
+      task.value = normalized
       if (cachedTaskId && cachedTaskId !== taskId.value) taskId.value = cachedTaskId
+      if (isTaskAlreadyHandled(normalized) && !(normalized.reply && normalized.reply.isNoHazard)) {
+        return handleAlreadyCompletedByPeer(normalized)
+      }
     }).catch(error => {
       if (!task.value) {
         uni.showToast({ title: (error && error.message) || '任务详情加载失败', icon: 'none' })
@@ -400,12 +480,23 @@
         } catch (error) {
           console.warn('[taskReply] 已提交，清理本机草稿失败', error)
         }
-        cacheTaskDetail(Object.assign({}, task.value, {
+        const nextStatus = selfDispatchNoVerify.value ? '2' : '1'
+        const nextStatusText = selfDispatchNoVerify.value ? '已完成' : '待审核'
+        const actorId = readCurrentUserId()
+        const updatedSnapshot = Object.assign({}, task.value, {
+          issueStatus: nextStatus,
+          statusText: nextStatusText,
           hasReply: true,
+          handleUserId: actorId || (task.value && task.value.handleUserId) || '',
           replyText: remark,
           replyImages: imageUrls,
-          replyTime: formatNow()
-        }))
+          replyTime: formatNow(),
+          isRead: true
+        })
+        if (typeof markTaskRead === 'function') {
+          markTaskRead(updatedSnapshot, { fromDetail: true, force: true })
+        }
+        cacheTaskDetail(updatedSnapshot)
         clearLegacyFormDraft()
         // 自派自办没有审核环节，两种结论不能共用一句 toast
         uni.showToast({
@@ -413,12 +504,22 @@
           icon: 'success'
         })
         // 整改使未处理数变化，force=true 绕过 10s 节流立即刷新（否则要等 60s 定时器）
-        updateBadgeCount(true)
+        if (typeof updateBadgeCount === 'function') updateBadgeCount(true)
+        if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
         setTimeout(() => {
-          if (draft && draft.active()) uni.navigateBack()
+          if (draft && draft.active() && uni && typeof uni.navigateBack === 'function') uni.navigateBack()
         }, 800)
       })
     }).catch(e => {
+      if (isConcurrentHandledError(e)) {
+        return getIssueDetail(issueId).then(res => {
+          const detail = (res && res.data) || res
+          cacheTaskDetail(detail)
+          const normalized = normalizeTaskDetail(detail)
+          task.value = normalized
+          return handleAlreadyCompletedByPeer(normalized)
+        }).catch(() => handleAlreadyCompletedByPeer(task.value))
+      }
       uni.showToast({ title: (e && e.message) || '整改提交失败', icon: 'none' })
     }).then(() => {
       submitting.value = false

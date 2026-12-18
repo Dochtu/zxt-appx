@@ -62,6 +62,8 @@
   const ALIASES = {
     // 箭头族
     forward: { g: 'right' },
+    left: { g: 'right', r: 180 },
+    back: { g: 'right', r: 180 },
     down: { g: 'right', r: 90 },
     bottom: { g: 'right', r: 90 },
     up: { g: 'right', r: -90 },

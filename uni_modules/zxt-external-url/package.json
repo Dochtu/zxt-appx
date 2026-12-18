@@ -1,8 +1,8 @@
 {
   "id": "zxt-external-url",
-  "displayName": "系统外部链接跳转",
-  "version": "1.0.0",
-  "description": "在 iOS 端调用系统原生能力打开内部分发链接与 OTA 安装链接",
+  "displayName": "系统外部链接与拨号跳转",
+  "version": "1.1.0",
+  "description": "在 Android / iOS 端调用系统原生能力拉起系统拨号盘（ACTION_DIAL / tel:）与外部链接",
   "dcloudext": {
     "type": "uts"
   },

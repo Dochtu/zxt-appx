@@ -38,7 +38,7 @@
       <text class="srf__readonly-text">{{ readonlyTip }}</text>
     </view>
     <view v-if="isDailyForm && !page.formReadonly" class="srf__readonly">
-      <text class="srf__readonly-text">每天至少提交一张日检表，可继续新增提交；每次提交单独留档。</text>
+      <text class="srf__readonly-text">{{ dailyEditableTip }}</text>
     </view>
 
     <view v-if="gateLocked" class="srf__linkage">
@@ -53,6 +53,8 @@
         :editable-rows="!page.formReadonly"
         :preserve-records="page.draftRestored"
         :hidden-field-keys="hiddenFieldKeys"
+        :collapse-records="isDailyForm"
+        :role-key="props.roleKey"
         @change="page.onFormChange"
       />
     </view>
@@ -91,7 +93,7 @@
 <script setup>
   import { computed, watch } from 'vue'
   import { SAFETY_ROLES, getPermissionLevel } from '@/utils/safety-role'
-  import { isZeroReportHiddenForRole } from '@/utils/safety-forms'
+  import { hasCompletedDailySafetyCheck, isZeroReportHiddenForRole } from '@/utils/safety-forms'
   import { isTaskCardOnlyRole } from '@/utils/task-form-linkage'
   import { useSafetyFormPage } from '@/utils/use-safety-form-page'
   import {
@@ -211,6 +213,15 @@
 
   const isDailyForm = computed(() => page.formKey === 'daily')
 
+  const isScopedDaily = computed(() => Boolean(isDailyForm.value && page.model && page.model.scopeConfigured === true))
+
+  const dailyEditableTip = computed(() => {
+    if (isScopedDaily.value) {
+      return '未执行安全检查且无隐患时，可点击下方「零报告」一键将全部检查点自动零报告；若已在表格内完成安全检查，剩余未检点位请在检查表格内处理。'
+    }
+    return '每天至少提交一张日检表，可继续新增提交；每次提交单独留档。'
+  })
+
   const hideZeroReport = computed(() => isDailyForm.value && isZeroReportHiddenForRole(props.roleKey))
 
   const hiddenFieldKeys = computed(() => {
@@ -239,7 +250,11 @@
       .map(row => row.filter(button => READONLY_HIDDEN_ACTIONS.indexOf(button.action) === -1))
       .filter(row => row.length > 0)
     if (page.canNewDailyForm) {
-      rows.push([{ action: 'newDailyForm', label: '再填一张日检表', style: 'primary' }])
+      rows.push([{
+        action: 'newDailyForm',
+        label: isScopedDaily.value ? '更新今日日检表' : '再填一张日检表',
+        style: 'primary'
+      }])
     }
     return rows
   })
@@ -297,15 +312,23 @@
     uni.navigateTo({ url: '/pages/index' })
   }
 
+  const isOuterZeroSubmitActive = computed(() => {
+    if (!isDailyForm.value || hideZeroReport.value) return false
+    if (!page.model || !page.model.zeroReport) return false
+    if (hasCompletedDailySafetyCheck(page.model)) return false
+    return true
+  })
+
   function buttonClass(button) {
-    if (button && button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return 'srf__btn--success'
+    if (button && button.action === 'submit' && isOuterZeroSubmitActive.value) return 'srf__btn--success'
     const style = (button && button.style) || 'ghost'
     return style === 'primary' ? 'srf__btn--primary' : 'srf__btn--ghost'
   }
 
   function buttonLabel(button) {
     if (isButtonLoading(button)) return button.loadingLabel || '处理中...'
-    if (button.action === 'submit' && isDailyForm.value && !hideZeroReport.value && page.model.zeroReport) return '提交零报告'
+    if (button.action === 'aggregateFromSub' && isScopedDaily.value) return '刷新总进度'
+    if (button.action === 'submit' && isOuterZeroSubmitActive.value) return '提交零报告'
     return button.label
   }
 
@@ -340,7 +363,14 @@
     return false
   }
 
-  defineExpose({ page })
+  function clearForm() {
+    if (typeof page.onClearForm === 'function') {
+      return page.onClearForm()
+    }
+    return Promise.resolve(false)
+  }
+
+  defineExpose({ page, clearForm })
 </script>
 
 <style lang="scss">

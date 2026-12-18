@@ -8,9 +8,9 @@ import {
   formatSafetyFormText,
   getSafetyForm,
   getFormByRoleKey,
-  isZeroReportHiddenForRole,
   normalizeHazardLevel,
-  normalizeIssueStatus
+  normalizeIssueStatus,
+  syncZeroReportPlaceholderRows
 } from '@/utils/safety-forms'
 import { serializeSafetyForm, parseSafetyForm, collectIssueReport } from '@/utils/inspection-serialize'
 import { FORM_KEY, FORM_STATUS, isFormReadonly, needsUpperConfirm, submitsAsConfirmed } from '@/utils/inspection-constant'
@@ -25,7 +25,8 @@ import {
 import {
   fetchWeeklySummaryFromSubordinates,
   fetchMonthlySummaryFromSubordinates,
-  fetchDailySummaryFromSubordinates
+  fetchDailySummaryFromSubordinates,
+  fetchSubordinateDailySync
 } from '@/utils/safety-daily-summary'
 import { mergeDailySummaryRows } from '@/utils/safety-daily-records'
 import { exportSafetyFormExcel } from '@/utils/safety-excel-export'
@@ -40,11 +41,19 @@ import {
   readPeriodMarker,
   writePeriodMarker,
   prefillPeriod,
-  isFormModelBlank
+  isFormModelBlank,
+  dayKey,
+  dayRange
 } from '@/utils/safety-form-period'
 // 页面 onShow 会广播这个事件（见 pages/work/index.vue 与安全员角色页），
 // 本 mixin 借它做"跨天"检查：组件拿不到页面级 onShow，事件是唯一可用的触发点。
-import { CHECK_ROWS_REFRESH_EVENT } from '@/utils/safety-check-rows'
+import { CHECK_ROWS_REFRESH_EVENT, fetchCheckRows, notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
+import { getTodayChecklist, isGridScopeUnsupportedError } from '@/api/gridScope'
+import {
+  applyScopeChecklistToDailyModel,
+  applyScopeSnapshotToDailyModel,
+  normalizeScopeRoleKey
+} from '@/utils/safety-grid-scope'
 import { useUserStore } from '@/store'
 import { openDialog } from '@/utils/app-dialog'
 import { getSessionVersion, createSessionChangedError } from '@/utils/auth'
@@ -120,6 +129,8 @@ export function createSafetyPageMixin(defaultRoleKey) {
         sessionVersion: getSessionVersion(),
         /** 提交前置检查在途（周期一致性 / 汇总前置的确认框可能连点） */
         preSubmitBusy: false,
+        /** 清空确认弹窗在途（防连点） */
+        clearing: false,
         /** 上一次一键填充时「未确认的日检表」份数，提交前据此二次确认 */
         pendingDailyCount: 0,
 
@@ -155,8 +166,11 @@ export function createSafetyPageMixin(defaultRoleKey) {
         return isFormReadonly(this.remoteFormStatus)
       },
       canNewDailyForm() {
-        return this.formKey === FORM_KEY.DAILY && !this.hydrating && !this.remoteContentPending
-          && [FORM_STATUS.SUBMITTED, FORM_STATUS.CONFIRMED, FORM_STATUS.ARCHIVED].indexOf(this.remoteFormStatus) !== -1
+        if (this.formKey !== FORM_KEY.DAILY || this.hydrating || this.remoteContentPending) return false
+        if (this.model && this.model.scopeConfigured === true) {
+          return [FORM_STATUS.SUBMITTED, FORM_STATUS.CONFIRMED].indexOf(this.remoteFormStatus) !== -1
+        }
+        return [FORM_STATUS.SUBMITTED, FORM_STATUS.CONFIRMED, FORM_STATUS.ARCHIVED].indexOf(this.remoteFormStatus) !== -1
       }
     },
 
@@ -379,9 +393,9 @@ export function createSafetyPageMixin(defaultRoleKey) {
             // ★ 乐观锁版本随草稿恢复。键名用 model.formVersion（**不是** model.version）——
             //   model.version 是 contentJson 的结构版本号，两个 version 不可混用。
             this.remoteVersion = this.readId(this.model.formVersion)
-            if (this.formKey === FORM_KEY.DAILY && isZeroReportHiddenForRole(this.activeFormRoleKey)
-              && (!this.remoteFormStatus || !isFormReadonly(this.remoteFormStatus)) && this.model.zeroReport) {
-              this.model.zeroReport = false
+            if (this.formKey === FORM_KEY.DAILY
+              && (!this.remoteFormStatus || !isFormReadonly(this.remoteFormStatus))) {
+              syncZeroReportPlaceholderRows(this.model)
             }
             this.draftRestored = true
           }
@@ -390,9 +404,22 @@ export function createSafetyPageMixin(defaultRoleKey) {
         }
       },
 
-      /** 新一份不继承已提交件的主键、版本、签名或来源任务。 */
+      /** 自由模式下新建下一份空白日检表；固定检查点模式下解锁原 formId 以支持补查后覆盖更新当日快照。 */
       onNewDailyForm() {
         if (!this.canNewDailyForm || this.submitting || this.preSubmitBusy) return
+        if (this.model && this.model.scopeConfigured === true) {
+          this.cancelDraftTimer()
+          this.remoteFormStatus = FORM_STATUS.DRAFT
+          this.model.formStatus = FORM_STATUS.DRAFT
+          delete this.model.clientSubmissionId
+          delete this.model.clientSubmissionContent
+          this.persistDraft(true)
+          if (typeof uni !== 'undefined' && typeof uni.$emit === 'function') {
+            uni.$emit(CHECK_ROWS_REFRESH_EVENT)
+          }
+          this.notify('已解锁今日日检表，补查后可重新提交更新')
+          return
+        }
         this.cancelDraftTimer()
         this.hydrateSeq += 1
         this.linkTaskId = ''
@@ -571,8 +598,14 @@ export function createSafetyPageMixin(defaultRoleKey) {
         try {
           const detail = await getInspectionFormDetail(formId, { silent: true })
           if (seq !== this.hydrateSeq) return false
-          const parsed = parseSafetyForm(this.formKey, detail && detail.contentJson)
+          let parsed = parseSafetyForm(this.formKey, detail && detail.contentJson)
+          if (!parsed && this.formKey === FORM_KEY.DAILY && detail && Array.isArray(detail.scopePoints) && detail.scopePoints.length > 0) {
+            parsed = createSafetyFormModel(FORM_KEY.DAILY)
+          }
           if (!parsed) throw new Error('表单正文无法解析')
+          if (this.formKey === FORM_KEY.DAILY) {
+            applyScopeSnapshotToDailyModel(parsed, detail, { roleKey: this.activeFormRoleKey })
+          }
           if (!options.force && revision !== this.draftRevision && !isFormReadonly(this.remoteFormStatus)) return true
           const keep = {
             formId: this.model.formId,
@@ -580,6 +613,10 @@ export function createSafetyPageMixin(defaultRoleKey) {
             formVersion: this.model.formVersion
           }
           this.model = Object.assign(parsed, keep)
+          if (this.formKey === FORM_KEY.DAILY
+            && (!this.remoteFormStatus || !isFormReadonly(this.remoteFormStatus))) {
+            syncZeroReportPlaceholderRows(this.model)
+          }
           return true
         } catch (error) {
           console.warn('[safety-form-page] 表单内容回显失败:', error)
@@ -594,6 +631,80 @@ export function createSafetyPageMixin(defaultRoleKey) {
 
       onSaveDraft() {
         return this.persistDraft(false)
+      },
+
+      /**
+       * 手动清空当前可编辑表单的内容及本地草稿（带二次确认，只读态直接拦截）。
+       * - 普通新建态：重置模型并预填本周期默认字段，同时删除本地草稿键。
+       * - 已有服务端草稿/驳回件：保留 remoteFormId/Status/Version，并落一份空白本地快照，
+       *   防止关闭再打开时 hydrateRemoteForm 把旧服务端草稿重新覆盖回来。
+       */
+      async onClearForm() {
+        if (
+          !this.formKey
+          || this.formReadonly
+          || this.submitting
+          || this.saving
+          || this.aggregating
+          || this.preSubmitBusy
+          || this.clearing
+        ) {
+          return false
+        }
+
+        this.clearing = true
+        try {
+          const formName = this.formShortName(this.formKey) || '表单'
+          const res = await openDialog(this, {
+            title: `清空${formName}`,
+            content: `确定清空当前${formName}已填写的内容和本地草稿吗？清空后将恢复为空白表。`,
+            mode: 'confirm',
+            tone: 'warning',
+            confirmText: '确认清空',
+            cancelText: '取消'
+          })
+          if (!res || !res.confirm) return false
+          if (this.sessionVersion !== getSessionVersion()) return false
+          if (!this.formKey || this.formReadonly || this.submitting || this.saving || this.aggregating) {
+            return false
+          }
+
+          const target = this.formKey
+          this.cancelDraftTimer()
+          this._draftPending = false
+          this.hydrateSeq += 1
+          this.hydrating = false
+          this.remoteContentPending = false
+          this.pendingDailyCount = 0
+
+          const fresh = createSafetyFormModel(target)
+          prefillPeriod(target, fresh)
+
+          const keepRemoteDraft = Boolean(this.remoteFormId && !isFormReadonly(this.remoteFormStatus))
+          if (keepRemoteDraft) {
+            fresh.formId = this.remoteFormId
+            fresh.formStatus = this.remoteFormStatus
+            fresh.formVersion = this.remoteVersion
+          } else {
+            this.remoteFormId = ''
+            this.remoteFormStatus = ''
+            this.remoteVersion = ''
+          }
+
+          this.model = fresh
+          this.draftRevision += 1
+
+          if (keepRemoteDraft) {
+            this.persistDraft(true, { skipRevisionBump: true })
+          } else {
+            this.clearDraft()
+          }
+
+          uni.showToast({ title: `已清空${formName}内容`, icon: 'none' })
+          return true
+        } finally {
+          this.clearing = false
+        }
       },
 
       /* ---------------- 提交（真提交） ---------------- */
@@ -627,15 +738,14 @@ export function createSafetyPageMixin(defaultRoleKey) {
           return
         }
 
-        // ① 周巡表专属的两道**软闸门**（可确认后继续，不硬拦）：
-        //    报告周期是否就是本周、以及本周日检表是否都已确认。
+        // ① 周巡表专属的两道**软闸门**（固定检查点日检表的未处理点位在下方 validateSafetyForm 中做全覆盖强校验）
         if (!(await this.confirmPeriodAlignment())) return
         if (!(await this.confirmAggregateReady())) return
         if (this.sessionVersion !== getSessionVersion()) return
 
         // ② 客户端校验：报**全部**问题，不让用户逐轮试错
-        if (this.formKey === FORM_KEY.DAILY && isZeroReportHiddenForRole(this.activeFormRoleKey) && this.model.zeroReport) {
-          this.model.zeroReport = false
+        if (this.formKey === FORM_KEY.DAILY) {
+          syncZeroReportPlaceholderRows(this.model)
         }
         const errors = validateSafetyForm(this.formKey, this.model, { roleKey: this.activeFormRoleKey })
         if (errors.length) {
@@ -731,6 +841,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
         this.applyWriteResult(result)
         // ⑤ 提交成功才清草稿 —— 本文件头第 2 条约束到这里才真正落地
         this.clearDraft()
+        if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
         this.showSubmitResult(result)
       },
 
@@ -749,11 +860,17 @@ export function createSafetyPageMixin(defaultRoleKey) {
         try {
           const detail = await getInspectionFormDetail(formId, { silent: true })
           if (seq !== this.hydrateSeq || this.sessionVersion !== getSessionVersion()) return
-          const parsed = parseSafetyForm(this.formKey, detail && detail.contentJson)
+          let parsed = parseSafetyForm(this.formKey, detail && detail.contentJson)
+          if (!parsed && this.formKey === FORM_KEY.DAILY && detail && Array.isArray(detail.scopePoints) && detail.scopePoints.length > 0) {
+            parsed = createSafetyFormModel(FORM_KEY.DAILY)
+          }
           const version = this.readId(detail && detail.version)
           const status = this.readStatus(detail && detail.formStatus)
           if (!parsed || !version || !status || this.readId(detail.formId || detail.id) !== formId) {
             throw new Error('表单详情不完整')
+          }
+          if (this.formKey === FORM_KEY.DAILY) {
+            applyScopeSnapshotToDailyModel(parsed, detail, { roleKey: this.activeFormRoleKey })
           }
           this.remoteFormId = formId
           this.remoteFormStatus = status
@@ -831,6 +948,10 @@ export function createSafetyPageMixin(defaultRoleKey) {
 /** 保存到服务端（草稿）。 */
       async onSaveRemote() {
         if (!this.formKey || this.saving || this.formReadonly) return
+
+        if (this.formKey === FORM_KEY.DAILY) {
+          syncZeroReportPlaceholderRows(this.model)
+        }
 
         if (isSafetyFormBlank(this.model)) {
           this.notify('请先填写表格内容')
@@ -1058,6 +1179,54 @@ export function createSafetyPageMixin(defaultRoleKey) {
         if (!this.safetyForm) return
         const isDaily = this.formKey === 'daily'
 
+        if (isDaily && this.model && this.model.scopeConfigured === true) {
+          this.aggregating = true
+          uni.showLoading({ title: '刷新总进度...', mask: true })
+          try {
+            const today = dayKey()
+            const range = dayRange(today)
+            const scopeRole = normalizeScopeRoleKey(this.activeFormRoleKey)
+            const [scopeData, taskRes] = await Promise.all([
+              getTodayChecklist({ date: today, roleKey: scopeRole }, { silent: true }),
+              fetchCheckRows({ range, roleKey: this.activeFormRoleKey })
+            ])
+            const subSync = scopeRole === 'safety_officer' && typeof fetchSubordinateDailySync === 'function'
+              ? await fetchSubordinateDailySync({
+                  beginTime: range && range.beginTime,
+                  endTime: range && range.endTime,
+                  knownTaskRows: taskRes && taskRes.rows
+                })
+              : null
+            uni.hideLoading()
+            this.aggregating = false
+            if (scopeData && scopeData.scopeConfigured === true) {
+              const hasSub = Boolean(subSync && subSync.error !== true)
+              const applied = applyScopeChecklistToDailyModel(this.model, scopeData, taskRes && taskRes.rows, {
+                roleKey: this.activeFormRoleKey,
+                subordinateRows: hasSub ? subSync.rows : undefined,
+                subordinateZeroCheckpointIds: hasSub ? subSync.zeroReportCheckpointIds : undefined,
+                subordinateZeroCheckpointTimes: hasSub ? subSync.zeroReportCheckpointTimes : undefined
+              })
+              const summary = applied.summary
+              this.persistDraft(true)
+              this.alert({
+                title: '总进度已刷新',
+                content: `共 ${summary.totalCount} 个负责检查点：已安全检查 ${summary.scannedCount} 个（有隐患 ${summary.scannedHazardCount} · 无隐患 ${summary.scannedSafeCount}），已选零报告 ${summary.zeroReportCount} 个，待检查 ${summary.pendingCount} 个。`,
+                tone: 'success'
+              })
+              return
+            }
+          } catch (error) {
+            uni.hideLoading()
+            this.aggregating = false
+            if (!isGridScopeUnsupportedError(error)) {
+              console.error('[safety-form-page] 刷新总进度失败:', error)
+              this.notify('刷新总进度失败，请稍后重试')
+              return
+            }
+          }
+        }
+
         // ① 已有内容 → 先确认（在请求之前，见上）。日检表是追加，提示语必须换掉"覆盖"
         if (!isSafetyFormBlank(this.model)) {
           const ok = await this.confirmAsync({
@@ -1078,7 +1247,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
           if (isDaily) {
             // 日检表没有"后端聚合"这条路：aggregate 接口的语义是指标汇总，
             // 一张按日生成的记录表不需要它，硬回退只会拿到空指标、把表清空。
-            data = await fetchDailySummaryFromSubordinates(range)
+            data = await fetchDailySummaryFromSubordinates({ ...range, enrichLiveTasks: true })
           } else {
             // 周巡表 ← 本周已确认的日检表；月调度表 ← 本月已确认的周巡表。
             // 周巡表优先用表里已填的报告周期（用户可能改了周期），取不到才用当前自然周。
@@ -1130,6 +1299,7 @@ export function createSafetyPageMixin(defaultRoleKey) {
         const changed = merged.added + merged.updated
         if (changed) {
           this.model[key] = merged.rows
+          syncZeroReportPlaceholderRows(this.model)
         }
 
         const formCount = Number(data && data.formCount) || 0

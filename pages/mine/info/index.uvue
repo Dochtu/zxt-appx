@@ -59,10 +59,11 @@
                 v-for="option in sexOptions"
                 :key="option.value"
                 class="profile__choice"
-                :class="draft.sex === option.value ? 'profile__choice--selected' : ''"
+                :style="sexChoiceBoxStyle(option.value)"
                 @click="selectSex(option.value)"
               >
-                <text class="profile__choice-text" :class="draft.sex === option.value ? 'profile__choice-text--selected' : ''">
+                <text v-if="draftSex === option.value" class="profile__choice-check">✓</text>
+                <text class="profile__choice-text" :style="sexChoiceTextStyle(option.value)">
                   {{ option.label }}
                 </text>
               </view>
@@ -82,7 +83,7 @@
         <view v-else>
           <view class="profile__row">
             <text class="profile__label">邮箱</text>
-            <text class="profile__value">{{ profile.email }}</text>
+            <text class="profile__value">{{ profile.email || '未填写' }}</text>
           </view>
           <view class="profile__row profile__row--last">
             <text class="profile__label">性别</text>
@@ -96,6 +97,7 @@
 
 <script setup>
   import { computed, onUnmounted, reactive, ref } from 'vue'
+  import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
   import { getUserProfile, updateUserProfile } from '@/api/system/user'
   import { useUserStore } from '@/store'
   import { DEFAULT_AVATAR, resolveAvatarUrl } from '@/utils/avatar'
@@ -108,19 +110,42 @@
     { value: '0', label: '男' },
     { value: '1', label: '女' }
   ]
+
+  function normalizeSex(raw) {
+    const text = String(raw ?? '').trim()
+    if (text === '0' || text === '男') return '0'
+    if (text === '1' || text === '女') return '1'
+    return ''
+  }
   const profile = ref(null)
   const avatar = ref(DEFAULT_AVATAR)
   const loading = ref(true)
   const loadError = ref('')
   const editing = ref(false)
   const saving = ref(false)
-  const draft = reactive({ email: '', sex: '' })
+  const draft = reactive({ email: '' })
+  const draftSex = ref('')
   const emailError = ref('')
   const saveError = ref('')
   const sexLabel = computed(() => {
     const option = sexOptions.find(item => item.value === profile.value?.sex)
     return option ? option.label : '未填写'
   })
+
+  function sexChoiceBoxStyle(value) {
+    const selected = draftSex.value === value
+    if (selected) {
+      return 'background-color: #1d6df2; border-top-color: #1d6df2; border-right-color: #1d6df2; border-bottom-color: #1d6df2; border-left-color: #1d6df2;'
+    }
+    return 'background-color: #ffffff; border-top-color: #d6dfec; border-right-color: #d6dfec; border-bottom-color: #d6dfec; border-left-color: #d6dfec;'
+  }
+
+  function sexChoiceTextStyle(value) {
+    const selected = draftSex.value === value
+    return selected
+      ? 'color: #ffffff; font-weight: 600;'
+      : 'color: #526079; font-weight: 400;'
+  }
   let active = true
 
   onUnmounted(() => {
@@ -143,9 +168,10 @@
         nickName: String(user.nickName ?? ''),
         phonenumber: String(user.phonenumber ?? ''),
         email: String(user.email ?? ''),
-        sex: String(user.sex ?? '')
+        sex: normalizeSex(user.sex)
       }
-      avatar.value = userStore.avatarPreview || resolveAvatarUrl(user.avatar)
+      const profileAvatar = resolveAvatarUrl(user.avatar)
+      avatar.value = userStore.avatarPreview || (profileAvatar !== DEFAULT_AVATAR ? profileAvatar : resolveAvatarUrl(userStore.avatar))
     } catch (error) {
       loadError.value = error?.message || '请检查网络后重试'
     } finally {
@@ -160,7 +186,7 @@
 
   function startEditing() {
     draft.email = profile.value.email
-    draft.sex = profile.value.sex
+    draftSex.value = profile.value.sex
     clearSaveErrors()
     editing.value = true
   }
@@ -172,7 +198,7 @@
 
   function selectSex(value) {
     if (saving.value) return
-    draft.sex = value
+    draftSex.value = value
     saveError.value = ''
   }
 
@@ -180,7 +206,7 @@
     if (!editing.value || saving.value) return
     clearSaveErrors()
     const email = draft.email.trim()
-    const sex = draft.sex
+    const sex = draftSex.value
     if (email === profile.value.email && sex === profile.value.sex) {
       cancelEditing()
       return
@@ -191,7 +217,13 @@
     }
     saving.value = true
     try {
-      await updateUserProfile(sex ? { email, sex } : { email })
+      const payload = { email }
+      const nickName = String(profile.value.nickName || '').trim()
+      const phonenumber = String(profile.value.phonenumber || '').trim()
+      if (nickName) payload.nickName = nickName
+      if (phonenumber) payload.phonenumber = phonenumber
+      if (sex === '0' || sex === '1') payload.sex = sex
+      await updateUserProfile(payload)
       profile.value = { ...profile.value, email, sex }
       editing.value = false
       if (active) uni.showToast({ title: '资料已保存', icon: 'success' })
@@ -325,29 +357,31 @@
   }
 
   .profile__choice {
-    min-width: 96rpx;
-    min-height: 64rpx;
-    margin-right: 16rpx;
+    display: flex;
+    flex-direction: row;
+    min-width: 136rpx;
+    min-height: 70rpx;
+    padding: 0 24rpx;
+    margin-right: 20rpx;
     justify-content: center;
     align-items: center;
-    border: 1rpx solid #e2e8f2;
-    border-radius: 14rpx;
-    background-color: #f7f9fc;
+    border-width: 2rpx;
+    border-style: solid;
+    border-color: #d6dfec;
+    border-radius: 16rpx;
+    background-color: #ffffff;
   }
 
-  .profile__choice--selected {
-    border-color: #1d6df2;
-    background-color: #eaf2ff;
+  .profile__choice-check {
+    margin-right: 8rpx;
+    color: #ffffff;
+    font-size: 26rpx;
+    font-weight: 700;
   }
 
   .profile__choice-text {
     color: #526079;
     font-size: 28rpx;
-  }
-
-  .profile__choice-text--selected {
-    color: #1d6df2;
-    font-weight: 600;
   }
 
   .profile__actions {

@@ -42,7 +42,14 @@
       <view class="td__info">
         <view v-for="item in infoRows" :key="item.label" class="td__info-row">
           <text class="td__info-label">{{ item.label }}</text>
-          <text class="td__info-value">{{ item.value }}</text>
+          <view v-if="item.phone" class="td__info-phone-wrap">
+            <text class="td__info-value">{{ item.value }}</text>
+            <view class="td__call-chip" @click.stop="callPhone(item.phone)">
+              <text class="td__call-num">{{ item.phone }}</text>
+              <text class="td__call-action">拨打</text>
+            </view>
+          </view>
+          <text v-else class="td__info-value">{{ item.value }}</text>
         </view>
       </view>
     </view>
@@ -111,6 +118,7 @@
 <script setup>
   import { computed } from 'vue'
   import { reportImageError } from '@/utils/image-url'
+  import { dialPhoneNumber } from '@/utils/phone-call'
 
   const props = defineProps({
     task: { type: Object, required: true }
@@ -138,14 +146,18 @@
 
   const infoRows = computed(() => {
     const rows = [
-      { label: '发起人', value: props.task.creator },
-      { label: '待办人', value: props.task.assignee },
-      { label: '检查点', value: props.task.checkpoint },
-      { label: '截止时间', value: props.task.deadline },
-      { label: '发起时间', value: props.task.createTime }
+      { label: '发起人', value: props.task.creator, phone: props.task.creatorPhone || '' },
+      { label: '待办人', value: props.task.assignee, phone: props.task.assigneePhone || '' },
+      { label: '检查点', value: props.task.checkpoint, phone: '' },
+      { label: '截止时间', value: props.task.deadline, phone: '' },
+      { label: '发起时间', value: props.task.createTime, phone: '' }
     ]
     return rows.filter(item => item.value)
   })
+
+  function callPhone(phone) {
+    dialPhoneNumber(phone)
+  }
 
   function previewImage(urls, index) {
     if (!urls || !urls.length) return
@@ -280,6 +292,38 @@
     font-size: 24rpx;
     color: #1f2533;
     line-height: 38rpx;
+  }
+
+  .td__info-phone-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .td__call-chip {
+    margin-top: 8rpx;
+    padding: 6rpx 16rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .td__call-num {
+    font-size: 24rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .td__call-action {
+    margin-left: 12rpx;
+    padding-left: 12rpx;
+    border-left: 2rpx solid #bfd5fb;
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   .td__grid {

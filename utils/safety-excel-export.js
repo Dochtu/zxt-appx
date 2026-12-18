@@ -12,15 +12,21 @@ import {
 import {
   getSafetyForm,
   computeCompleteRate,
+  isRecordBlock,
   isTableRowEmpty,
+  isUnscannedPendingRow,
+  isUnscannedZeroRow,
   hazardLevelCell,
   hazardLevelLabel,
   selectOptionLabel,
   signatureImageOf,
   signatureTextOf,
+  sortDailyCheckRows,
   COMPLETE_RATE_KEYS,
   SAFETY_EXPORT_COLUMNS,
   HAZARD_LEVELS,
+  PENDING_SCOPE_TEXT,
+  ZERO_REPORT_SCOPE_TEXT,
   visibleTableColumns
 } from '@/utils/safety-forms'
 
@@ -241,6 +247,20 @@ function tableRowCells(block, row, index, columnsWidth) {
     //   这两列会被当成隐患等级渲染：走 hazardLevelLabel() 查不到 '0'/'1'/'2' →
     //   hazardLevelLabel 原样透出码值，而 hazardLevelCell 会给出一张错的勾选框。
     if (col.key === 'level') {
+      if (isUnscannedZeroRow(row) && !text(row && row[col.key])) {
+        cells.push({
+          v: ZERO_REPORT_SCOPE_TEXT,
+          s: levelHint ? STYLE.EDIT_CENTER : STYLE.EDIT
+        })
+        return
+      }
+      if (isUnscannedPendingRow(row) && !text(row && row[col.key])) {
+        cells.push({
+          v: PENDING_SCOPE_TEXT,
+          s: levelHint ? STYLE.EDIT_CENTER : STYLE.EDIT
+        })
+        return
+      }
       const raw = row && row[col.key]
       // 勾选框文字是竖排的、宽度固定，因此**不参与横向换行的行数估算**
       //（若按 visualWidth 算，一列 `□ 一般\n□ 较大…` 会被当成超长单行，把行高算爆）。
@@ -258,9 +278,13 @@ function tableRowCells(block, row, index, columnsWidth) {
     }
     // 其余下拉列（处置状态）存的是码值，必须翻成 label 再输出，否则表里会出现 '0'/'1'/'2'。
     // 走下面与文本列**完全相同**的路径：M7-a 之前这两列本来就是文本列，排版结果不变。
-    const value = col.inputType === 'select'
-      ? selectOptionLabel(col, row && row[col.key])
-      : text(row && row[col.key])
+    const value = (col.key === 'status' && isUnscannedZeroRow(row) && !text(row && row[col.key]))
+      ? ZERO_REPORT_SCOPE_TEXT
+      : ((col.key === 'status' && isUnscannedPendingRow(row) && !text(row && row[col.key]))
+        ? PENDING_SCOPE_TEXT
+        : (col.inputType === 'select'
+          ? selectOptionLabel(col, row && row[col.key])
+          : text(row && row[col.key])))
     cells.push({ v: value, s: STYLE.EDIT })
     // 估行数要按"可用宽度"算：列宽再减 2（单元格左右各留一点内边距）。
     // 与上面 textarea / note 的 `totalWidth - 2` 是同一套口径 —— 用整列宽去套会少算一行，
@@ -563,11 +587,12 @@ export function buildSafetySheet(formKey, model, options = {}) {
         break
 
       case 'table': {
-        const list = model[block.key] || []
+        const rawList = model[block.key] || []
+        const list = isRecordBlock(block) ? sortDailyCheckRows(rawList) : rawList
         // 条件列（来源网格员）按当前数据决定是否印出来 —— 与屏幕同一判据
         const printed = { ...block, columns: visibleTableColumns(block, list) }
         rows.push({ height: LAYOUT.tableHead, cells: tableHeaderCells(printed) })
-        const count = emitRowCount(block, model)
+        const count = emitRowCount(block, { [block.key]: list })
         for (let i = 0; i < count; i += 1) {
           const built = tableRowCells(printed, list[i], i, columns)
           rows.push({ height: built.height, cells: built.cells })

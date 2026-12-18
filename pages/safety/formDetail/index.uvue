@@ -38,6 +38,13 @@
           <text class="fd__row-label">提交人</text>
           <text class="fd__row-value">{{ submitLine }}</text>
         </view>
+        <view v-if="submitterPhone" class="fd__row">
+          <text class="fd__row-label">联系电话</text>
+          <view class="fd__phone-chip" @click.stop="callPhone(submitterPhone)">
+            <text class="fd__phone-num">{{ submitterPhone }}</text>
+            <text class="fd__phone-action">拨打</text>
+          </view>
+        </view>
         <view class="fd__row">
           <text class="fd__row-label">提交时间</text>
           <text class="fd__row-value">{{ formatDateTime(detail.submitTime) || UNAVAILABLE }}</text>
@@ -78,6 +85,10 @@
 
         <view v-if="detail.confirmUserName || detail.confirmTime" class="fd__confirm-info">
           <text class="fd__confirm-text">已由 {{ detail.confirmUserName || UNAVAILABLE }} 于 {{ formatDateTime(detail.confirmTime) || UNAVAILABLE }} 签字确认</text>
+          <view v-if="confirmUserPhone" class="fd__phone-chip fd__phone-chip--inline" @click.stop="callPhone(confirmUserPhone)">
+            <text class="fd__phone-num">{{ confirmUserPhone }}</text>
+            <text class="fd__phone-action">拨打</text>
+          </view>
         </view>
 
         <view v-if="detail.confirmSignatureImage" class="fd__confirm-sign">
@@ -104,6 +115,7 @@
             :model="model"
             :readonly="true"
             :editable-rows="false"
+            :role-key="detail.submitRoleKey || ''"
           />
         </view>
 
@@ -172,8 +184,9 @@
 <script setup>
   import { ref, computed } from 'vue'
   import { isImageDataUrl } from '@/utils/signature'
-  import { getSafetyForm } from '@/utils/safety-forms'
+  import { getSafetyForm, createSafetyFormModel } from '@/utils/safety-forms'
   import { parseSafetyForm } from '@/utils/inspection-serialize'
+  import { applyScopeSnapshotToDailyModel } from '@/utils/safety-grid-scope'
   import {
     UNAVAILABLE,
     FORM_STATUS,
@@ -198,6 +211,7 @@
   import { buildTaskDetailUrl } from '@/utils/task-form-linkage'
   import { resolveConfirmEligibility, resolveExpectedConfirmerRoleKey } from '@/utils/inspection-access'
   import { alertDialog, confirmDialog, promptDialog } from '@/utils/app-dialog'
+  import { dialPhoneNumber, pickPhoneField } from '@/utils/phone-call'
   import { useUserStore } from '@/store'
 
   /** 驳回原因长度上限（与后端校验一致，前端提前拦） */
@@ -253,6 +267,25 @@
     if (name && role) return name + ' · ' + role
     return name || role || UNAVAILABLE
   })
+
+  const submitterPhone = computed(() => pickPhoneField(detail.value, [
+    'submitUserPhone',
+    'submitterPhone',
+    'inspectorPhone',
+    'createByPhone',
+    'phone',
+    'phonenumber'
+  ]))
+
+  const confirmUserPhone = computed(() => pickPhoneField(detail.value, [
+    'confirmUserPhone',
+    'reviewerPhone',
+    'auditorPhone'
+  ]))
+
+  function callPhone(phone) {
+    dialPhoneNumber(phone)
+  }
 
   const pendingText = computed(() => {
     if (!statusMeta.value.pending) return ''
@@ -390,7 +423,7 @@
     if (title) uni.setNavigationBarTitle({ title })
   }
 
-  /** 解析 contentJson 并生成可渲染的模型 */
+  /** 解析 contentJson（及日检表冻结的 scopePoints 快照）并生成可渲染的模型 */
   function applyContent(d) {
     const formKey = d && d.formKey
     if (!getSafetyForm(formKey)) {
@@ -399,16 +432,25 @@
       return
     }
     const raw = d && d.contentJson
-    if (raw === undefined || raw === null || String(raw).trim() === '') {
+    const hasScopeSnapshot = formKey === 'daily' && d && Array.isArray(d.scopePoints) && d.scopePoints.length > 0
+    if ((raw === undefined || raw === null || String(raw).trim() === '') && !hasScopeSnapshot) {
       contentState.value = 'empty'
       model.value = null
       return
     }
-    const parsed = parseSafetyForm(formKey, raw)
+    let parsed = (raw !== undefined && raw !== null && String(raw).trim() !== '')
+      ? parseSafetyForm(formKey, raw)
+      : null
+    if (!parsed && hasScopeSnapshot) {
+      parsed = createSafetyFormModel('daily')
+    }
     if (!parsed) {
       contentState.value = 'invalid'
       model.value = null
       return
+    }
+    if (formKey === 'daily') {
+      applyScopeSnapshotToDailyModel(parsed, d)
     }
     model.value = parsed
     contentState.value = 'ok'
@@ -755,6 +797,35 @@
     margin-left: 4rpx;
     font-size: 24rpx;
     color: #1d6df2;
+  }
+
+  .fd__phone-chip {
+    padding: 4rpx 16rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fd__phone-chip--inline {
+    margin-top: 10rpx;
+    align-self: flex-start;
+  }
+
+  .fd__phone-num {
+    font-size: 24rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .fd__phone-action {
+    margin-left: 12rpx;
+    padding-left: 12rpx;
+    border-left: 2rpx solid #bfd5fb;
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   .fd__confirm-info {

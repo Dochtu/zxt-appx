@@ -112,7 +112,7 @@
 <script setup>
   import { markLaunchTiming } from '@/utils/splash-session'
   import { getSessionVersion } from '@/utils/auth'
-  import { ref, computed, watch, onMounted } from 'vue'
+  import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
   import {
     campusDay, campusDeadline, PAGE_SIZE,
     appendUniqueTasks,
@@ -135,7 +135,9 @@
   import { canReviewTaskCard, isFormGateCandidate, resolveLinkageGate } from '@/utils/task-form-linkage'
   import { canViewLedger as roleCanViewLedger } from '@/utils/role'
   import { VERIFY_PASS, applyVerifyResult, getVerifyRemark, submitVerify } from '@/utils/task-verify'
+  import { notifyCheckRowsRefresh } from '@/utils/safety-check-rows'
   import { cacheTaskDetail } from '@/utils/task-detail'
+  import { TASK_READ_STATUS_EVENT, isTaskRead, resetTaskRead } from '@/utils/task-read'
   import { confirmDialog, promptDialog } from '@/utils/app-dialog'
   import { useUserStore } from '@/store'
 
@@ -145,7 +147,10 @@
   const queryDay = ref(campusDay())
   const appendError = ref(false)
   const countUpdatedAt = new Map()
+  /** 每栏 listCount 对应的 statsSeq，避免旧列表 total 覆盖更新后的统计 */
+  const countStatsSeq = new Map()
   let statsSeq = 0
+  let appliedStatsSeq = 0
   let filterContext = ''
 
   const TASK_TAB_LABELS = {
@@ -228,8 +233,7 @@
       key: card.key,
       active: activeStatus.value === card.key,
       label: TASK_TAB_LABELS[card.key] || card.label,
-      value: !stats.value.listAligned && (card.countFrom === 'list' || card.key === 'completed')
-        ? listCountOf(card) : card.value,
+      value: resolveTabValue(card),
       countFrom: card.countFrom,
       status: card.status
     }))
@@ -273,20 +277,34 @@
   })
 
   // ---- 计数覆盖 ----
-  function listCountOf(card) {
-    const key = card.key
+  function listCountOf(card, requireFreshStats = false) {
+    const key = card && card.key
     if (!key) return null
+    if (requireFreshStats && (countStatsSeq.get(key) || 0) < appliedStatsSeq) return null
     const value = countOverrides.value[key]
     return typeof value === 'number' && Number.isFinite(value) ? value : null
   }
 
-  /** 记住某栏列表接口返回的 total，供 countFrom === 'list' 的栏位当计数 */
-  function rememberListCount(card, total) {
+  function resolveTabValue(card) {
+    // 非 listAligned 后端下，unprocessed / pending / completed 以列表接口 total 为唯一真源；
+    // listAligned 后端或其余栏位下，若当前/更新轮次已拿到列表 total，优先展示列表 total，
+    // 保证「当前栏位数字 = 实际列表条数」（不会出现列表已空但 tab 仍显示 1）。
+    const useListOnly = !stats.value.listAligned && (card.countFrom === 'list' || card.key === 'completed')
+    if (useListOnly) return listCountOf(card)
+    const freshListCount = listCountOf(card, true)
+    return freshListCount !== null ? freshListCount : card.value
+  }
+
+  /** 记住某栏列表接口返回的 total，供栏位计数与列表保持一致 */
+  function rememberListCount(card, total, seq = statsSeq) {
     if (!card) return
     if (typeof total !== 'number' || !Number.isFinite(total)) return
     const key = card.key
+    if (!key) return
+    const prevSeq = countStatsSeq.get(key) || 0
     countUpdatedAt.set(key, Date.now())
-    if (!key || countOverrides.value[key] === total) return
+    if (seq >= prevSeq) countStatsSeq.set(key, seq)
+    if (countOverrides.value[key] === total && prevSeq === seq) return
     countOverrides.value = Object.assign({}, countOverrides.value, { [key]: total })
   }
 
@@ -307,7 +325,10 @@
     const version = getSessionVersion()
     const seq = ++statsSeq
     const value = await getTaskStats(undefined, true)
-    if (seq === statsSeq && version === getSessionVersion()) stats.value = value
+    if (seq === statsSeq && version === getSessionVersion()) {
+      appliedStatsSeq = seq
+      stats.value = value
+    }
   }
 
   async function loadTasks(append = false) {
@@ -329,6 +350,7 @@
     const pageNum = append ? currentPage.value + 1 : 1
     const version = getSessionVersion()
     const seq = ++loadSeq
+    const listStatsSeq = statsSeq
     isListLoading.value = true
     loadingStatus = tabKey
 
@@ -347,7 +369,7 @@
 
       listError.value = false
       // 同一次请求拿到的 total 直接当本栏计数（"栏位数字 = 列表条数"在定义上成立）
-      if (!todayOnly.value) rememberListCount(card, page.total)
+      if (!todayOnly.value) rememberListCount(card, page.total, listStatsSeq)
       const merged = append
         ? appendUniqueTasks(tasks.value, page.list)
         : { list: page.list, added: page.list.length }
@@ -387,9 +409,10 @@
   // is ready, and reuse recent results within the same account and date filter.
   async function refreshOverview() {
     const version = getSessionVersion()
-    const firstPage = loadTasks()
+    // 先启动 loadStats 递增 statsSeq，再启动 loadTasks，确保本轮列表 total 绑定到同一 seq
     const statsRequest = loadStats()
     const seq = statsSeq
+    const firstPage = loadTasks()
     await Promise.all([firstPage, statsRequest])
     if (seq !== statsSeq || version !== getSessionVersion() || stats.value.listAligned) return
     const targets = taskTabs.value.filter(tab =>
@@ -401,24 +424,32 @@
       if (seq !== statsSeq || version !== getSessionVersion()) return
       try {
         const page = await fetchTaskPage({ status: tab.key, params: getTaskStatsFilter(), pageSize: 1, source: 'home-count' })
-        if (seq === statsSeq && version === getSessionVersion()) rememberListCount(tab, page.total)
+        if (seq === statsSeq && version === getSessionVersion()) rememberListCount(tab, page.total, seq)
       } catch (error) {
         console.warn('[home-count] 栏位计数暂不可用', tab.key)
       }
     }
   }
 
-  function refresh() {
+  function refresh(options = {}) {
+    const force = Boolean(options && options.force === true)
     syncFilterFromShared()
     queryDay.value = campusDay()
     const context = getSessionVersion() + '|' + JSON.stringify(getTaskStatsFilter()) + '|' + queryDay.value
-    if (refreshing && filterContext === context) return refreshing
+    if (!force && refreshing && filterContext === context) return refreshing
     if (filterContext !== context) {
       filterContext = context
       countOverrides.value = {}
       countUpdatedAt.clear()
+      countStatsSeq.clear()
+      appliedStatsSeq = 0
       stats.value = createUnknownTaskStats()
       tasks.value = []
+      loadSeq++
+      loadingStatus = ''
+    } else if (force) {
+      // 显式刷新（如下拉刷新）：作废 30s 栏位计数缓存与在途去重，保留旧值避免闪烁为 --
+      countUpdatedAt.clear()
       loadSeq++
       loadingStatus = ''
     }
@@ -449,6 +480,8 @@
     loadSeq++
     loadingStatus = ''
     countUpdatedAt.clear()
+    countStatsSeq.clear()
+    appliedStatsSeq = 0
     refreshing = null
     return refresh()
   }
@@ -479,7 +512,7 @@
     return loadTasks()
   }
 
-  /** 切栏：不判重，等价于一次显式刷新 */
+  /** 切栏：不判重，等价于一次显式刷新（同步拉统计，避免他端审核后 tab 数字滞后） */
   function switchStatus(key) {
     if (!key) return
     if (key !== 'unprocessed') todayOnly.value = false
@@ -492,6 +525,7 @@
     tasks.value = []
     loadSeq++
     loadingStatus = ''
+    loadStats()
     return loadTasks()
   }
 
@@ -545,8 +579,13 @@
   function applyVerifyLocally(issueId, result, remark) {
     const target = tasks.value.find(task => taskKeyOf(task) === issueId)
     if (target) {
-      // 同步详情缓存：否则随即点进详情仍会看到「待审核」
-      cacheTaskDetail(applyVerifyResult(target, result, remark))
+      const rawUpdated = applyVerifyResult(target, result, remark)
+      const isPass = result === VERIFY_PASS
+      if (!isPass) {
+        resetTaskRead(rawUpdated)
+      }
+      const updated = Object.assign({}, rawUpdated, { isRead: isPass })
+      cacheTaskDetail(updated)
     }
     // 该条已不再是待审核 → 立即移出当前列表
     tasks.value = tasks.value.filter(task => taskKeyOf(task) !== issueId)
@@ -573,12 +612,14 @@
     try {
       await submitVerify({ issueId, verifyResult: result, remark })
       applyVerifyLocally(issueId, result, remark)
+      if (typeof notifyCheckRowsRefresh === 'function') notifyCheckRowsRefresh()
       uni.showToast({
         title: result === VERIFY_PASS ? '已审核通过' : '已驳回，退回未处理',
         icon: 'success'
       })
       countOverrides.value = {}
       countUpdatedAt.clear()
+      countStatsSeq.clear()
       await refreshOverview()
     } catch (error) {
       uni.showToast({ title: (error && error.message) || '审核提交失败', icon: 'none' })
@@ -588,9 +629,33 @@
     }
   }
 
+  function syncReadTasksInList(payload) {
+    const targetId = payload && payload.taskId ? String(payload.taskId) : ''
+    let changed = false
+    const next = tasks.value.map(item => {
+      if (!item) return item
+      const id = String(taskKeyOf(item))
+      if (targetId && id !== targetId) return item
+      const nextRead = isTaskRead(item)
+      if (Boolean(item.isRead) === nextRead) return item
+      changed = true
+      return Object.assign({}, item, { isRead: nextRead })
+    })
+    if (changed) tasks.value = next
+  }
+
   onMounted(() => {
+    if (typeof uni.$on === 'function') {
+      uni.$on(TASK_READ_STATUS_EVENT, syncReadTasksInList)
+    }
     // 首屏自己拉一次：页面 onShow 里通过 ref 调 refresh()，但首次 onShow 可能早于本组件 mounted
     refresh()
+  })
+
+  onUnmounted(() => {
+    if (typeof uni.$off === 'function') {
+      uni.$off(TASK_READ_STATUS_EVENT, syncReadTasksInList)
+    }
   })
 
   defineExpose({ refresh })
@@ -698,6 +763,7 @@
     font-size: 24rpx;
     color: #5f6b7d;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .hdb__tab-count--on {
@@ -708,6 +774,7 @@
     font-size: 28rpx;
     color: #5f6b7d;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .hdb__tab-label--on {

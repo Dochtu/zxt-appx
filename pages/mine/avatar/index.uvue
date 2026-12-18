@@ -84,6 +84,7 @@
 
 <script setup>
   import { ref, reactive, computed, nextTick } from 'vue'
+  import AppUserAvatar from '@/components/app-user-avatar/app-user-avatar.uvue'
   import { useUserStore } from '@/store'
   import { uploadAvatar } from '@/api/system/user'
   import { isDefaultAvatar, resolveAvatarUrl, ensureLocalImagePath, cropAvatarImage } from '@/utils/avatar'
@@ -148,7 +149,7 @@
   const canvasStyle = computed(() => 'width:' + crop.value.width + 'px;height:' + crop.value.height + 'px;')
 
 
-  function setPreview(src, fallbackToName = false) {
+  function setPreview(src, fallbackToName = false, fallbackSrc = '') {
     const id = ++previewId
     gesture = null
     state.isShowImg = false
@@ -170,6 +171,10 @@
       onError: () => {
         if (!active || id !== previewId) return
         state.isShowImg = false
+        if (fallbackSrc && fallbackSrc !== src) {
+          setPreview(fallbackSrc, fallbackToName)
+          return
+        }
         if (fallbackToName) {
           previews.value = []
           setStatus('', false)
@@ -341,8 +346,11 @@
   })
 
   const store = useUserStore()
-  const currentAvatar = store.avatarPreview || store.avatar
-  if (!isDefaultAvatar(currentAvatar)) setPreview(resolveAvatarUrl(currentAvatar), true)
+  const previewAvatar = !isDefaultAvatar(store.avatarPreview) ? resolveAvatarUrl(store.avatarPreview) : ''
+  const remoteAvatar = !isDefaultAvatar(store.avatar) ? resolveAvatarUrl(store.avatar) : ''
+  const initialAvatar = previewAvatar || remoteAvatar
+  const fallbackAvatar = previewAvatar && remoteAvatar && previewAvatar !== remoteAvatar ? remoteAvatar : ''
+  if (initialAvatar) setPreview(initialAvatar, true, fallbackAvatar)
 </script>
 
 <style lang="scss">

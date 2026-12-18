@@ -1,4 +1,9 @@
-import { isTableRowEmpty } from '@/utils/safety-forms'
+import {
+  isOwnZeroReportPlaceholderRow,
+  isSubstantiveCheckRow,
+  isTableRowEmpty,
+  sortDailyCheckRows
+} from '@/utils/safety-forms'
 
 const text = value => value == null ? '' : String(value).trim()
 
@@ -58,10 +63,36 @@ export function latestDailyRecords(items) {
   }))
 }
 
+const SUMMARY_ROW_COMPARE_KEYS = [
+  'point',
+  'checkDate',
+  'checkTime',
+  'problem',
+  'level',
+  'handle',
+  'handler',
+  'handleTime',
+  'status',
+  'source',
+  'checkpointId',
+  'noHazard',
+  'unscannedZero',
+  'zeroReportPlaceholder'
+]
+
+function sameSummaryRowContent(left, right) {
+  const a = left || {}
+  const b = right || {}
+  return SUMMARY_ROW_COMPARE_KEYS.every(key => text(a[key]) === text(b[key]))
+}
+
 /** 重复点汇总只更新有来源的任务；本人自动行仍由任务接口维护，手工行不按文字合并。 */
 export function mergeDailySummaryRows(existing, incoming, limit) {
   const cap = Number.isFinite(limit) && limit > 0 ? limit : Infinity
-  const rows = (Array.isArray(existing) ? existing : []).slice()
+  const incomingList = Array.isArray(incoming) ? incoming : []
+  const hasIncomingSubstantive = incomingList.some(row => isSubstantiveCheckRow(row))
+  const rows = (Array.isArray(existing) ? existing : [])
+    .filter(row => !(hasIncomingSubstantive && isOwnZeroReportPlaceholderRow(row)))
   const positions = new Map()
   rows.forEach((row, index) => {
     const key = dailyRecordKey(row)
@@ -71,16 +102,19 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
   let updated = 0
   let skipped = 0
   let overflow = 0
-  ;(Array.isArray(incoming) ? incoming : []).forEach(row => {
+  incomingList.forEach(row => {
     const key = dailyRecordKey(row)
     const index = key ? positions.get(key) : undefined
     if (index !== undefined) {
       const previous = rows[index]
-      const newer = instant(row.sourceSubmitTime) > instant(previous.sourceSubmitTime)
-        || (instant(row.sourceSubmitTime) === instant(previous.sourceSubmitTime)
-          && text(row.sourceFormId) > text(previous.sourceFormId))
-      if (!previous.recordId && row.sourceRecordId
-          && newer) {
+      const leftTime = instant(row.sourceSubmitTime)
+      const rightTime = instant(previous.sourceSubmitTime)
+      const newer = leftTime > rightTime
+        || (leftTime === rightTime && text(row.sourceFormId) > text(previous.sourceFormId))
+      const sameSnapshotChanged = leftTime === rightTime
+        && text(row.sourceFormId) === text(previous.sourceFormId)
+        && !sameSummaryRowContent(previous, row)
+      if (!previous.recordId && ((row.sourceRecordId && newer) || sameSnapshotChanged)) {
         rows[index] = row
         updated += 1
       } else skipped += 1
@@ -91,5 +125,5 @@ export function mergeDailySummaryRows(existing, incoming, limit) {
     rows.push(row)
     added += 1
   })
-  return { rows, added, updated, skipped, overflow }
+  return { rows: sortDailyCheckRows(rows), added, updated, skipped, overflow }
 }

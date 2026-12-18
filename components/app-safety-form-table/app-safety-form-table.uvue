@@ -17,7 +17,7 @@
     - 自动行支持「查看」和「删除」，从本表移除后记录到 removedRecordIds，刷新或同步不会重新带回
   -->
   <view class="sf" :class="(formKey === 'weekly' || formKey === 'daily') ? 'sf--uniform' : ''">
-    <view class="sf__head" :class="isDailyForm ? 'sf__head--daily' : ''">
+    <view v-if="!isRecordCollapsed" class="sf__head" :class="isDailyForm ? 'sf__head--daily' : ''">
       <view class="sf__head-main">
         <text class="sf__title">{{ form.name || form.title }}</text>
         <text v-if="form.name" class="sf__subtitle">{{ form.title }}</text>
@@ -82,7 +82,7 @@
     </view>
 
     <view v-for="(block, blockIndex) in form.blocks" :key="'block-' + blockIndex">
-      <view v-if="block.type === 'section'" class="sf-section">
+      <view v-if="block.type === 'section'" class="sf-section" :class="block.tone === 'yellow' ? 'sf-section--yellow' : ''">
         <text class="sf-section__text">{{ block.text }}</text>
       </view>
 
@@ -90,13 +90,127 @@
         <text class="sf-caption__text">{{ block.text }}</text>
       </view>
 
+      <view v-else-if="block.type === 'table' && isCollapsedBlock(block)" class="sf-reccard">
+        <view v-if="isScopeMode">
+          <view class="sf-reccard__head">
+            <view class="sf-reccard__head-main">
+              <text class="sf-reccard__title">负责检查点进度</text>
+              <text class="sf-reccard__desc">已处理 {{ scopeSummary.handledCount }} / 共 {{ scopeSummary.totalCount }} 个检查点</text>
+            </view>
+            <view v-if="showOneKeyFill" class="sf-reccard__sync" :class="fillLoading ? 'sf__fillbtn--busy' : ''" @click="onOneKeyFill">
+              <app-icon name="refresh" :size="24" color="#1d6df2" />
+              <text class="sf-reccard__sync-text">{{ fillLoading ? '刷新中' : '刷新' }}</text>
+            </view>
+          </view>
+
+          <view v-if="checkError" class="sf-reccard__state" @click="loadCheckRows">
+            <text class="sf-recbar__state-text sf-recbar__state-text--error">检查进度未能加载，点击重试</text>
+          </view>
+          <view v-else-if="checkLoading" class="sf-reccard__state">
+            <text class="sf-recbar__state-text">正在同步负责检查点进度...</text>
+          </view>
+
+          <view class="sf-prog">
+            <view class="sf-prog__track">
+              <view
+                class="sf-prog__fill"
+                :class="scopeSummary.pendingCount === 0 && scopeSummary.scannedHazardCount === 0 ? 'sf-prog__fill--done' : ''"
+                :style="'width:' + scopeSummary.progressPercent + '%;'"
+              ></view>
+            </view>
+          </view>
+
+          <view class="sf-reccard__pills">
+            <view class="sf-pill" :class="scopeSummary.pendingCount > 0 ? 'sf-pill--warn' : 'sf-pill--muted'">
+              <text class="sf-pill__text" :class="scopeSummary.pendingCount > 0 ? 'sf-pill__text--warn' : 'sf-pill__text--muted'">待检查 {{ scopeSummary.pendingCount }}</text>
+            </view>
+            <view class="sf-pill" :class="scopeSummary.scannedHazardCount > 0 ? 'sf-pill--danger' : 'sf-pill--muted'">
+              <text class="sf-pill__text" :class="scopeSummary.scannedHazardCount > 0 ? 'sf-pill__text--danger' : 'sf-pill__text--muted'">有隐患 {{ scopeSummary.scannedHazardCount }}</text>
+            </view>
+            <view class="sf-pill sf-pill--success">
+              <text class="sf-pill__text sf-pill__text--success">无隐患 {{ scopeSummary.scannedSafeCount }}</text>
+            </view>
+            <view class="sf-pill sf-pill--info">
+              <text class="sf-pill__text sf-pill__text--info">零报告 {{ scopeSummary.zeroReportCount }}</text>
+            </view>
+            <view v-if="extraScopeRowCount > 0" class="sf-pill sf-pill--muted">
+              <text class="sf-pill__text sf-pill__text--muted">额外检查 +{{ extraScopeRowCount }}</text>
+            </view>
+          </view>
+
+          <view class="sf-reccard__entry" @click="openRecordSheet">
+            <text class="sf-reccard__entry-label">查看检查表格</text>
+            <view class="sf-reccard__entry-right">
+              <text class="sf-reccard__entry-count">共 {{ rowsOf(block).length }} 条</text>
+              <app-icon name="right" :size="24" color="#1d6df2" />
+            </view>
+          </view>
+        </view>
+
+        <view v-else>
+          <view class="sf-reccard__head">
+            <view class="sf-reccard__head-main">
+              <text class="sf-reccard__title">{{ block.title || '检查记录' }}</text>
+              <text class="sf-reccard__desc">{{ recordDesc }}</text>
+            </view>
+            <view v-if="showOneKeyFill" class="sf-reccard__sync" :class="fillLoading ? 'sf__fillbtn--busy' : ''" @click="onOneKeyFill">
+              <app-icon name="refresh" :size="24" color="#1d6df2" />
+              <text class="sf-reccard__sync-text">{{ fillLoading ? '同步中' : '同步' }}</text>
+            </view>
+          </view>
+
+          <view v-if="checkError" class="sf-reccard__state" @click="loadCheckRows">
+            <text class="sf-recbar__state-text sf-recbar__state-text--error">检查记录未能加载，点击重试</text>
+          </view>
+          <view v-else-if="checkLoading" class="sf-reccard__state">
+            <text class="sf-recbar__state-text">正在加载检查记录...</text>
+          </view>
+
+          <view v-if="recordSummary.hasSubstantive" class="sf-reccard__pills">
+            <view class="sf-pill" :class="recordSummary.hazardCount > 0 ? 'sf-pill--danger' : 'sf-pill--muted'">
+              <text class="sf-pill__text" :class="recordSummary.hazardCount > 0 ? 'sf-pill__text--danger' : 'sf-pill__text--muted'">有隐患 {{ recordSummary.hazardCount }} 条</text>
+            </view>
+            <view class="sf-pill sf-pill--success">
+              <text class="sf-pill__text sf-pill__text--success">无隐患 {{ recordSummary.noHazardCount }} 条</text>
+            </view>
+            <view v-if="recordSummary.unfilledCount > 0" class="sf-pill sf-pill--warn">
+              <text class="sf-pill__text sf-pill__text--warn">未填写 {{ recordSummary.unfilledCount }} 条</text>
+            </view>
+          </view>
+          <view v-else-if="recordSummary.zeroReportSelected" class="sf-reccard__pills">
+            <view class="sf-pill sf-pill--zero">
+              <text class="sf-pill__text sf-pill__text--zero">{{ zeroReportDisplayTime ? ('已选零报告 · ' + zeroReportDisplayTime) : '已选零报告 · 表内记为“未填写”' }}</text>
+            </view>
+          </view>
+          <view v-else class="sf-reccard__empty">
+            <text class="sf-reccard__empty-text">暂无检查记录，点下方进入检查表格可新增安全检查</text>
+          </view>
+
+          <view class="sf-reccard__entry" @click="openRecordSheet">
+            <text class="sf-reccard__entry-label">查看检查表格</text>
+            <view class="sf-reccard__entry-right">
+              <text class="sf-reccard__entry-count">共 {{ recordSummary.totalCount }} 条</text>
+              <app-icon name="right" :size="24" color="#1d6df2" />
+            </view>
+          </view>
+        </view>
+      </view>
+
       <view v-else-if="block.type === 'table'" class="sf-table-wrap" :class="isRecordBlock(block) ? 'sf-table-wrap--record' : ''">
         <view v-if="isRecordBlock(block)" class="sf-recbar">
           <view class="sf-recbar__main">
-            <text class="sf-recbar__title">{{ block.title || '检查记录' }}</text>
-            <text class="sf-recbar__desc">{{ recordDesc }}</text>
+            <text class="sf-recbar__title">{{ isScopeMode ? '负责检查点记录' : (block.title || '检查记录') }}</text>
+            <text class="sf-recbar__desc">{{ isScopeMode ? scopeExpandedDesc : recordDesc }}</text>
           </view>
-          <view v-if="canEditRows" class="sf-recbar__btn" @click="goSafetyCheck">
+          <view v-if="isScopeMode && canEditRows" class="sf-recbar__actions">
+            <view class="sf-recbar__btn sf-recbar__btn--zero" @click="openZeroPicker">
+              <text class="sf-recbar__btn-text sf-recbar__btn-text--zero">零报告 ({{ scopeSummary.zeroReportCount }})</text>
+            </view>
+            <view class="sf-recbar__btn" @click="goSafetyCheck">
+              <text class="sf-recbar__btn-text">＋ {{ block.actionLabel || '安全检查' }}</text>
+            </view>
+          </view>
+          <view v-else-if="canEditRows" class="sf-recbar__btn" @click="goSafetyCheck">
             <text class="sf-recbar__btn-text">＋ {{ block.actionLabel || '安全检查' }}</text>
           </view>
         </view>
@@ -120,14 +234,25 @@
                 <text class="sf-table__th-text">序号</text>
               </view>
               <view
-                v-for="col in displayColumns(block)"
+                v-for="col in leadColumns(block)"
                 :key="col.key"
                 class="sf-table__cell sf-table__th"
                 :style="'width:' + columnWidth(col) + 'rpx;'"
               >
                 <text class="sf-table__th-text">{{ col.label }}</text>
               </view>
-              <view v-if="canEditRows" class="sf-table__cell sf-table__th sf-table__cell--op">
+              <view v-if="hasFrontOpColumn(block)" class="sf-table__cell sf-table__th sf-table__cell--op-record">
+                <text class="sf-table__th-text">操作</text>
+              </view>
+              <view
+                v-for="col in trailColumns(block)"
+                :key="col.key"
+                class="sf-table__cell sf-table__th"
+                :style="'width:' + columnWidth(col) + 'rpx;'"
+              >
+                <text class="sf-table__th-text">{{ col.label }}</text>
+              </view>
+              <view v-if="canEditRows && !isRecordBlock(block)" class="sf-table__cell sf-table__th sf-table__cell--op">
                 <text class="sf-table__th-text">操作</text>
               </view>
             </view>
@@ -143,13 +268,13 @@
               </view>
 
               <view
-                v-for="col in displayColumns(block)"
+                v-for="col in leadColumns(block)"
                 :key="col.key"
                 class="sf-table__cell"
                 :style="'width:' + columnWidth(col) + 'rpx;'"
               >
                 <view v-if="readonly || cellLocked(row, col)">
-                  <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + checkStatusTone(row[col.key])">{{ cellText(col, row) || '—' }}</text>
+                  <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + statusBadgeTone(row)">{{ cellText(col, row) || '—' }}</text>
                   <text v-else class="sf-celltext">{{ cellText(col, row) || '—' }}</text>
                 </view>
 
@@ -213,13 +338,96 @@
                 />
               </view>
 
-              <view v-if="canEditRows" class="sf-table__cell sf-table__cell--op">
-                <text v-if="isAutoRow(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
-                <text
-                  class="sf-rowbtn sf-rowbtn--danger"
-                  :class="isAutoRow(row) ? 'sf-rowbtn--gap' : ''"
-                  @click="onRemoveRow(block, rowIndex)"
-                >删除</text>
+              <view v-if="hasFrontOpColumn(block)" class="sf-table__cell sf-table__cell--op-record">
+                <view v-if="isFixedScopeRow(row)" class="sf-opgroup">
+                  <view class="sf-opbtn" @click="onInspectFixedRow(row)">
+                    <text class="sf-opbtn__text">{{ block.actionLabel || '安全检查' }}</text>
+                  </view>
+                  <text v-if="hasSourceTask(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
+                </view>
+                <view v-else class="sf-opgroup">
+                  <text v-if="hasSourceTask(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
+                  <text
+                    class="sf-rowbtn sf-rowbtn--danger"
+                    :class="hasSourceTask(row) ? 'sf-rowbtn--gap' : ''"
+                    @click="onRemoveRow(block, rowIndex)"
+                  >删除</text>
+                </view>
+              </view>
+
+              <view
+                v-for="col in trailColumns(block)"
+                :key="col.key"
+                class="sf-table__cell"
+                :style="'width:' + columnWidth(col) + 'rpx;'"
+              >
+                <view v-if="readonly || cellLocked(row, col)">
+                  <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + statusBadgeTone(row)">{{ cellText(col, row) || '—' }}</text>
+                  <text v-else class="sf-celltext">{{ cellText(col, row) || '—' }}</text>
+                </view>
+
+                <picker
+                  v-else-if="col.inputType === 'select'"
+                  mode="selector"
+                  :disabled="readonly"
+                  :range="col.options"
+                  range-key="label"
+                  :value="selectIndex(col, row[col.key])"
+                  @change="onCellSelect(block.key, rowIndex, col.key, col, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ selectOptionLabel(col, row[col.key]) || '请选择' }}</text>
+                  </view>
+                </picker>
+
+                <picker
+                  v-else-if="col.inputType === 'date'"
+                  mode="date"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  @change="onCellInput(block.key, rowIndex, col.key, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ text(row[col.key]) || '选择日期' }}</text>
+                  </view>
+                </picker>
+
+                <app-time-wheel-picker
+                  v-else-if="col.inputType === 'time'"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  @change="onCellInput(block.key, rowIndex, col.key, $event)"
+                >
+                  <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                    <text class="sf-picker-text">{{ text(row[col.key]) || '选择时间' }}</text>
+                  </view>
+                </app-time-wheel-picker>
+
+                <textarea
+                  v-else-if="col.inputType === 'textarea'"
+                  class="sf-textarea"
+                  :disabled="readonly"
+                  :maxlength="600"
+                  :value="text(row[col.key])"
+                  placeholder="请输入"
+                  placeholder-class="sf-ph"
+                  @input="onCellInput(block.key, rowIndex, col.key, $event)"
+                />
+
+                <input
+                  v-else
+                  class="sf-input sf-input--cell"
+                  :type="col.inputType === 'number' ? 'number' : 'text'"
+                  :disabled="readonly"
+                  :value="text(row[col.key])"
+                  placeholder="请输入"
+                  placeholder-class="sf-ph"
+                  @input="onCellInput(block.key, rowIndex, col.key, $event)"
+                />
+              </view>
+
+              <view v-if="canEditRows && !isRecordBlock(block)" class="sf-table__cell sf-table__cell--op">
+                <text class="sf-rowbtn sf-rowbtn--danger" @click="onRemoveRow(block, rowIndex)">删除</text>
               </view>
             </view>
           </view>
@@ -304,17 +512,32 @@
       </view>
 
       <view
-        v-else-if="block.type === 'check' && !isFieldHidden(block.key)"
+        v-else-if="block.type === 'check' && !isFieldHidden(block.key) && isScopeMode && block.key === 'zeroReport'"
         class="sf-check"
-        :class="model[block.key] ? 'sf-check--selected' : (readonly ? 'sf-check--readonly' : '')"
-        @click="onToggleCheck(block.key)"
+        :class="scopeOuterZeroCardClass"
+        @click="onZeroReportCardTap"
       >
-        <view class="sf-check__indicator" :class="model[block.key] ? 'sf-check__indicator--on' : ''">
-          <text v-if="model[block.key]" class="sf-check__tick">✓</text>
+        <view class="sf-check__indicator" :class="scopeOuterZeroIndicatorClass">
+          <text v-if="isScopeOuterZeroSelected" class="sf-check__tick">✓</text>
         </view>
         <view class="sf-check__copy">
-          <text class="sf-check__label" :class="model[block.key] ? 'sf-check__label--selected' : ''">{{ readonly ? block.label : (block.title || block.label) }}</text>
-          <text v-if="!readonly && block.hint" class="sf-check__hint" :class="model[block.key] ? 'sf-check__hint--selected' : ''">{{ model[block.key] ? '已选择，点击可取消' : block.hint }}</text>
+          <text class="sf-check__label" :class="scopeOuterZeroLabelClass">{{ scopeZeroCardTitle }}</text>
+          <text v-if="scopeZeroCardHint" class="sf-check__hint" :class="scopeOuterZeroHintClass">{{ scopeZeroCardHint }}</text>
+        </view>
+      </view>
+
+      <view
+        v-else-if="block.type === 'check' && !isFieldHidden(block.key)"
+        class="sf-check"
+        :class="checkCardClass(block.key)"
+        @click="onToggleCheck(block.key)"
+      >
+        <view class="sf-check__indicator" :class="checkIndicatorClass(block.key)">
+          <text v-if="isCheckSelected(block.key)" class="sf-check__tick">✓</text>
+        </view>
+        <view class="sf-check__copy">
+          <text class="sf-check__label" :class="checkLabelClass(block.key)">{{ readonly ? block.label : (block.title || block.label) }}</text>
+          <text v-if="checkHintText(block)" class="sf-check__hint" :class="checkHintClass(block.key)">{{ checkHintText(block) }}</text>
         </view>
       </view>
 
@@ -366,6 +589,377 @@
 
       <view v-else-if="block.type === 'spacer'" class="sf-spacer" :style="'height:' + ((block.count || 1) * 12) + 'px;'"></view>
     </view>
+
+    <view v-if="isRecordCollapsed && recordSheetOpen && recordBlock" class="sf-sheet">
+      <view class="sf-sheet__mask" @touchmove.stop.prevent="noop" @click="closeRecordSheet"></view>
+      <view class="sf-sheet__panel" @click.stop>
+        <view class="sf-sheet__head">
+          <view class="sf-sheet__back" @click="closeRecordSheet">
+            <app-icon name="left" :size="26" color="#1f2533" />
+            <text class="sf-sheet__back-text">返回</text>
+          </view>
+          <view class="sf-sheet__head-center">
+            <text class="sf-sheet__title">检查表格（{{ rowsOf(recordBlock).length }}）</text>
+          </view>
+          <view class="sf-sheet__head-actions">
+            <view v-if="canEditRows" class="sf-sheet__addbtn" @click="goSafetyCheckFromRecordSheet">
+              <text class="sf-sheet__addbtn-text">＋ {{ recordBlock.actionLabel || '安全检查' }}</text>
+            </view>
+            <view v-else class="sf-sheet__back-placeholder"></view>
+          </view>
+        </view>
+
+        <view v-if="isScopeMode" class="sf-tbl-toolbar">
+          <scroll-view class="sf-tbl-tabs" direction="horizontal" :show-scrollbar="false">
+            <view class="sf-tbl-tabs__inner" :style="'width:' + scopeTabsWidth">
+              <view
+                v-for="(tab, tabIdx) in scopeTabItems"
+                :key="tab.key"
+                class="sf-scp-tab"
+                :class="[scopeFilter === tab.key ? 'sf-scp-tab--active' : '', tabIdx === scopeTabItems.length - 1 ? 'sf-scp-tab--last' : '']"
+                :style="'width:' + tab.width + 'rpx;'"
+                @click="setScopeFilter(tab.key)"
+              >
+                <text class="sf-scp-tab__text" :class="scopeFilter === tab.key ? 'sf-scp-tab__text--active' : ''">{{ tab.label }}</text>
+              </view>
+            </view>
+          </scroll-view>
+          <view v-if="canEditRows" class="sf-tbl-zerobar">
+            <text class="sf-tbl-zerobar__hint">{{ scopeTableZeroBarHint }}</text>
+            <view class="sf-tbl-zerobtn" @click="openZeroPicker">
+              <text class="sf-tbl-zerobtn__text">{{ scopeSummary.zeroReportCount > 0 ? '调整零报告' : '选择零报告' }}</text>
+            </view>
+          </view>
+        </view>
+
+        <scroll-view class="sf-sheet__body" direction="vertical">
+          <view class="sf-sheet__content">
+            <view v-if="checkError" class="sf-recbar__state" @click="loadCheckRows">
+              <text class="sf-recbar__state-text sf-recbar__state-text--error">检查记录未能加载，点击重试</text>
+            </view>
+            <view v-else-if="checkLoading" class="sf-recbar__state">
+              <text class="sf-recbar__state-text">正在加载检查记录...</text>
+            </view>
+
+            <scroll-view v-if="showTable(recordBlock)" class="sf-table-scroll" direction="horizontal">
+              <view class="sf-table" :style="'width:' + tableWidth(recordBlock)">
+                <view class="sf-table__row sf-table__row--head">
+                  <view class="sf-table__cell sf-table__th sf-table__cell--idx">
+                    <text class="sf-table__th-text">序号</text>
+                  </view>
+                  <view
+                    v-for="col in leadColumns(recordBlock)"
+                    :key="col.key"
+                    class="sf-table__cell sf-table__th"
+                    :style="'width:' + columnWidth(col) + 'rpx;'"
+                  >
+                    <text class="sf-table__th-text">{{ col.label }}</text>
+                  </view>
+                  <view v-if="hasFrontOpColumn(recordBlock)" class="sf-table__cell sf-table__th sf-table__cell--op-record">
+                    <text class="sf-table__th-text">操作</text>
+                  </view>
+                  <view
+                    v-for="col in trailColumns(recordBlock)"
+                    :key="col.key"
+                    class="sf-table__cell sf-table__th"
+                    :style="'width:' + columnWidth(col) + 'rpx;'"
+                  >
+                    <text class="sf-table__th-text">{{ col.label }}</text>
+                  </view>
+                </view>
+
+                <view
+                  v-for="(row, rowIndex) in filteredRecordRows"
+                  :key="rowKeyOf(row, recordBlockIndex, rowIndex)"
+                  class="sf-table__row"
+                  :class="[isAutoRow(row) ? 'sf-table__row--auto' : '', rowIndex % 2 === 1 ? 'sf-table__row--stripe' : '', isFreshRow(row) ? 'sf-table__row--fresh' : '', isUpdatedRow(row) ? 'sf-table__row--updated' : '']"
+                >
+                  <view class="sf-table__cell sf-table__cell--idx">
+                    <text class="sf-table__idx-text">{{ rowIndex + 1 }}</text>
+                  </view>
+
+                  <view
+                    v-for="col in leadColumns(recordBlock)"
+                    :key="col.key"
+                    class="sf-table__cell"
+                    :style="'width:' + columnWidth(col) + 'rpx;'"
+                  >
+                    <view v-if="readonly || cellLocked(row, col)">
+                      <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + statusBadgeTone(row)">{{ cellText(col, row) || '—' }}</text>
+                      <text v-else class="sf-celltext">{{ cellText(col, row) || '—' }}</text>
+                    </view>
+
+                    <picker
+                      v-else-if="col.inputType === 'select'"
+                      mode="selector"
+                      :disabled="readonly"
+                      :range="col.options"
+                      range-key="label"
+                      :value="selectIndex(col, row[col.key])"
+                      @change="onCellSelect(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, col, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ cellText(col, row) || '请选择' }}</text>
+                      </view>
+                    </picker>
+
+                    <picker
+                      v-else-if="col.inputType === 'date'"
+                      mode="date"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      @change="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ text(row[col.key]) || '选择日期' }}</text>
+                      </view>
+                    </picker>
+
+                    <app-time-wheel-picker
+                      v-else-if="col.inputType === 'time'"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      @change="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ text(row[col.key]) || '选择时间' }}</text>
+                      </view>
+                    </app-time-wheel-picker>
+
+                    <textarea
+                      v-else-if="col.inputType === 'textarea'"
+                      class="sf-textarea"
+                      :disabled="readonly"
+                      :maxlength="600"
+                      :value="text(row[col.key])"
+                      placeholder="请输入"
+                      placeholder-class="sf-ph"
+                      @input="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    />
+
+                    <input
+                      v-else
+                      class="sf-input sf-input--cell"
+                      :type="col.inputType === 'number' ? 'number' : 'text'"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      placeholder="请输入"
+                      placeholder-class="sf-ph"
+                      @input="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    />
+                  </view>
+
+                  <view v-if="hasFrontOpColumn(recordBlock)" class="sf-table__cell sf-table__cell--op-record">
+                    <view v-if="isFixedScopeRow(row)" class="sf-opgroup">
+                      <view class="sf-opbtn" @click="onInspectFixedRow(row)">
+                        <text class="sf-opbtn__text">{{ recordBlock.actionLabel || '安全检查' }}</text>
+                      </view>
+                      <text v-if="hasSourceTask(row)" class="sf-rowbtn sf-rowbtn--gap" @click="openSourceTask(row)">查看</text>
+                    </view>
+                    <view v-else class="sf-opgroup">
+                      <text v-if="hasSourceTask(row)" class="sf-rowbtn" @click="openSourceTask(row)">查看</text>
+                      <text
+                        class="sf-rowbtn sf-rowbtn--danger"
+                        :class="hasSourceTask(row) ? 'sf-rowbtn--gap' : ''"
+                        @click="onRemoveTargetRow(recordBlock, row, rowIndex)"
+                      >删除</text>
+                    </view>
+                  </view>
+
+                  <view
+                    v-for="col in trailColumns(recordBlock)"
+                    :key="col.key"
+                    class="sf-table__cell"
+                    :style="'width:' + columnWidth(col) + 'rpx;'"
+                  >
+                    <view v-if="readonly || cellLocked(row, col)">
+                      <text v-if="col.key === 'status'" class="sf-badge" :class="'sf-badge--' + statusBadgeTone(row)">{{ cellText(col, row) || '—' }}</text>
+                      <text v-else class="sf-celltext">{{ cellText(col, row) || '—' }}</text>
+                    </view>
+
+                    <picker
+                      v-else-if="col.inputType === 'select'"
+                      mode="selector"
+                      :disabled="readonly"
+                      :range="col.options"
+                      range-key="label"
+                      :value="selectIndex(col, row[col.key])"
+                      @change="onCellSelect(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, col, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ cellText(col, row) || '请选择' }}</text>
+                      </view>
+                    </picker>
+
+                    <picker
+                      v-else-if="col.inputType === 'date'"
+                      mode="date"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      @change="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ text(row[col.key]) || '选择日期' }}</text>
+                      </view>
+                    </picker>
+
+                    <app-time-wheel-picker
+                      v-else-if="col.inputType === 'time'"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      @change="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    >
+                      <view class="sf-picker sf-picker--cell" :class="text(row[col.key]) ? '' : 'sf-picker--empty'">
+                        <text class="sf-picker-text">{{ text(row[col.key]) || '选择时间' }}</text>
+                      </view>
+                    </app-time-wheel-picker>
+
+                    <textarea
+                      v-else-if="col.inputType === 'textarea'"
+                      class="sf-textarea"
+                      :disabled="readonly"
+                      :maxlength="600"
+                      :value="text(row[col.key])"
+                      placeholder="请输入"
+                      placeholder-class="sf-ph"
+                      @input="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    />
+
+                    <input
+                      v-else
+                      class="sf-input sf-input--cell"
+                      :type="col.inputType === 'number' ? 'number' : 'text'"
+                      :disabled="readonly"
+                      :value="text(row[col.key])"
+                      placeholder="请输入"
+                      placeholder-class="sf-ph"
+                      @input="onCellInput(recordBlock.key, fullRowIndexOf(recordBlock, row, rowIndex), col.key, $event)"
+                    />
+                  </view>
+                </view>
+              </view>
+            </scroll-view>
+
+            <view v-if="showTable(recordBlock) && tableOverflows(recordBlock)" class="sf-table-scrollhint">
+              <text class="sf-table-scrollhint__text">← 左右滑动查看更多检查详情列 →</text>
+            </view>
+
+            <view v-if="showTable(recordBlock) && !filteredRecordRows.length && !checkLoading && !checkError" class="sf-table-empty">
+              <text class="sf-table-empty__text">{{ recordEmptyText }}</text>
+            </view>
+          </view>
+        </scroll-view>
+      </view>
+    </view>
+
+    <view v-if="isScopeMode && zeroPickerOpen" class="sf-sheet sf-sheet--top">
+      <view class="sf-sheet__mask" @touchmove.stop.prevent="noop" @click="closeZeroPicker"></view>
+      <view class="sf-sheet__panel" @click.stop>
+        <view class="sf-sheet__head">
+          <view class="sf-sheet__back" @click="closeZeroPicker">
+            <text class="sf-sheet__back-text">取消</text>
+          </view>
+          <view class="sf-sheet__head-center">
+            <text class="sf-sheet__title">选择零报告检查点</text>
+          </view>
+          <view class="sf-sheet__head-actions">
+            <view class="sf-zp-headbtn" @click="selectAllFilteredZeroPoints">
+              <text class="sf-zp-headbtn__text">全选未检</text>
+            </view>
+            <view class="sf-zp-headbtn sf-zp-headbtn--muted" @click="clearFilteredZeroPoints">
+              <text class="sf-zp-headbtn__text sf-zp-headbtn__text--muted">清空</text>
+            </view>
+          </view>
+        </view>
+
+        <view class="sf-zp-toolbar">
+          <view class="sf-zp-search">
+            <app-icon name="search" :size="26" color="#9aa3b1" />
+            <input
+              class="sf-zp-search__input"
+              :value="zeroKeyword"
+              placeholder="搜索楼宇、房间号、检查点或负责人"
+              placeholder-class="sf-ph"
+              @input="onZeroKeywordInput"
+            />
+            <view v-if="zeroKeyword" class="sf-zp-search__clear" @click="clearZeroKeyword">
+              <text class="sf-zp-search__clear-text">清除</text>
+            </view>
+          </view>
+
+          <scroll-view
+            v-if="zeroOwnerOptions.length > 1"
+            class="sf-zp-owners"
+            direction="horizontal"
+            :show-scrollbar="false"
+          >
+            <view class="sf-zp-owners__inner" :style="'width:' + zeroOwnersWidth">
+              <view
+                v-for="(chip, chipIdx) in zeroOwnerChipItems"
+                :key="chip.domId"
+                class="sf-zp-ownerchip"
+                :class="[zeroOwnerFilter === chip.value ? 'sf-zp-ownerchip--active' : '', chipIdx === zeroOwnerChipItems.length - 1 ? 'sf-zp-ownerchip--last' : '']"
+                :style="'width:' + chip.width + 'rpx;'"
+                @click="setZeroOwnerFilter(chip.value)"
+              >
+                <text class="sf-zp-ownerchip__text" :class="zeroOwnerFilter === chip.value ? 'sf-zp-ownerchip__text--active' : ''">{{ chip.label }}</text>
+              </view>
+            </view>
+          </scroll-view>
+        </view>
+
+        <scroll-view class="sf-sheet__body" direction="vertical">
+          <view class="sf-sheet__content">
+            <view v-if="!filteredZeroPoints.length" class="sf-table-empty">
+              <text class="sf-table-empty__text">没有匹配的检查点</text>
+            </view>
+
+            <view
+              v-for="(pt, ptIdx) in filteredZeroPoints"
+              :key="'zp-' + (pt.checkpointId || ptIdx)"
+              class="sf-zp-item"
+              :class="[pt.scanned ? 'sf-zp-item--locked' : '', (!pt.scanned && isDraftZeroSelected(pt.checkpointId)) ? 'sf-zp-item--selected' : '']"
+              @click="onZeroPointToggle(pt)"
+            >
+              <view
+                class="sf-zp-box"
+                :class="pt.scanned ? 'sf-zp-box--locked' : (isDraftZeroSelected(pt.checkpointId) ? 'sf-zp-box--on' : '')"
+              >
+                <text v-if="pt.scanned" class="sf-zp-box__lock">—</text>
+                <text v-else-if="isDraftZeroSelected(pt.checkpointId)" class="sf-zp-box__tick">✓</text>
+              </view>
+
+              <view class="sf-zp-main">
+                <text class="sf-zp-name">{{ ptIdx + 1 }}. {{ pt.displayName || pt.pointName || '未命名检查点' }}</text>
+                <text class="sf-zp-meta">用途：{{ pt.roomPurpose || '—' }} · 负责人：{{ pt.responsibleName || '—' }}</text>
+                <text v-if="showAssignedGridUser(pt)" class="sf-zp-owner">负责网格员：{{ pt.assignedUserName }}</text>
+                <text v-if="!pt.scanned && pt.zeroReportTime && isDraftZeroSelected(pt.checkpointId)" class="sf-zp-time">零报告时间：{{ formatZeroTimeShort(pt.zeroReportTime) }}</text>
+              </view>
+
+              <view
+                class="sf-scp-badge"
+                :class="pt.hasHazard ? 'sf-scp-badge--hazard' : (pt.scanned ? 'sf-scp-badge--safe' : (isDraftZeroSelected(pt.checkpointId) ? 'sf-scp-badge--zero-on' : 'sf-scp-badge--pending'))"
+              >
+                <text
+                  class="sf-scp-badge__text"
+                  :class="pt.hasHazard ? 'sf-scp-badge__text--hazard' : (pt.scanned ? 'sf-scp-badge__text--safe' : (isDraftZeroSelected(pt.checkpointId) ? 'sf-scp-badge__text--zero-on' : 'sf-scp-badge__text--pending'))"
+                >{{ zeroPickerBadgeText(pt) }}</text>
+              </view>
+            </view>
+          </view>
+        </scroll-view>
+
+        <view class="sf-zp-foot">
+          <view class="sf-zp-foot__info">
+            <text class="sf-zp-foot__count">已选 {{ draftZeroCount }} 个零报告</text>
+            <text class="sf-zp-foot__sub">剩余 {{ draftPendingCount }} 个待检查</text>
+          </view>
+          <view class="sf-zp-foot__btn" @click="confirmZeroPicker">
+            <text class="sf-zp-foot__btn-text">确认（{{ draftZeroCount }}）</text>
+          </view>
+        </view>
+      </view>
+    </view>
   </view>
 </template>
 
@@ -376,22 +970,56 @@
     addTableRow,
     removeTableRow,
     computeFieldMap,
+    currentZeroReportTimestamp,
+    parseZeroReportDateTime,
     selectOptionLabel,
+    hasCompletedDailySafetyCheck,
+    hasDailyFormHazards,
     isRecordBlock,
     isMergedRow,
+    isFixedScopeRow,
+    isTableRowEmpty,
+    isUnscannedPendingRow,
+    isUnscannedZeroRow,
+    isZeroReportPlaceholderRow,
+    isOwnZeroReportPlaceholderRow,
+    isSubstantiveCheckRow,
+    isNoHazardCheckRow,
+    isEffectiveHazardRow,
+    syncZeroReportPlaceholderRows,
+    sortDailyCheckRows,
     normalizeCheckRecordStatus,
     visibleTableColumns,
-    CHECK_RECORD_STATUS
+    CHECK_RECORD_STATUS,
+    NO_HAZARD_TEXT,
+    PENDING_SCOPE_TEXT,
+    ZERO_REPORT_SCOPE_TEXT
   } from '@/utils/safety-forms'
   import {
     CHECK_ROWS_REFRESH_EVENT,
     fetchCheckRows,
     filterExcludedCheckRows,
+    getCheckRowExcludeKey,
+    getCheckRowTaskId,
     mergeCheckRows,
+    reconcileAutoAndSubordinateRows,
     upsertCheckRows,
     isAutoRow,
     checkStatusTone
   } from '@/utils/safety-check-rows'
+  import { fetchSubordinateDailySync } from '@/utils/safety-daily-summary'
+  import { getTodayChecklist, isGridScopeUnsupportedError } from '@/api/gridScope'
+  import {
+    PUBLISH_TASK_CHECKPOINT_PREFILL_KEY,
+    SCOPE_CHECK_MODE,
+    applyScopeChecklistToDailyModel,
+    buildPublishCheckpointPrefill,
+    computeScopeSummary,
+    isSafetyOfficerScopeRole,
+    normalizeScopePointCard,
+    normalizeScopeRoleKey,
+    toggleScopeOuterZeroReport
+  } from '@/utils/safety-grid-scope'
   import { dayKey, dayRange } from '@/utils/safety-form-period'
 
   /** 「安全检查」发布页：本组件只负责跳过去，不复制它的表单 */
@@ -399,6 +1027,7 @@
 
   const IDX_COL_WIDTH = 70
   const OP_COL_WIDTH = 156
+  const RECORD_OP_COL_WIDTH = 184
   /** 列未声明 width 时的兜底宽度：表头与数据行共用，杜绝塌列 */
   const DEFAULT_COL_WIDTH = 180
 
@@ -417,7 +1046,11 @@
     /** 草稿恢复的记录在后台同步缺少对应行时继续保留。 */
     preserveRecords: { type: Boolean, default: false },
     /** 签字块里不渲染的字段 key */
-    hiddenFieldKeys: { type: Array, default: () => [] }
+    hiddenFieldKeys: { type: Array, default: () => [] },
+    /** 记录驱动块是否收起为「摘要卡 + 表格明细弹层」（填写态开启，审阅详情态关闭） */
+    collapseRecords: { type: Boolean, default: false },
+    /** 当前表单所属角色 key（用于向 grid-scope 接口显式声明网格员 / 安全员视角） */
+    roleKey: { type: String, default: '' }
   })
 
   const emit = defineEmits(['change'])
@@ -427,10 +1060,20 @@
   /** 检查记录取数失败——必须显式提示，不能静默当成「今天没有检查」 */
   const checkError = ref(false)
   const fillLoading = ref(false)
+  const recordSheetOpen = ref(false)
+  const scopeFilter = ref('all')
+  const scopeTabScrollId = ref('')
+  const zeroPickerOpen = ref(false)
+  const draftZeroIds = ref([])
+  const zeroKeyword = ref('')
+  const zeroOwnerFilter = ref('')
+  const zeroOwnerScrollId = ref('')
   /** 刚被「一键填充」补进来的行（recordId 列表），用于 2 秒高亮 */
   const freshIds = ref([])
   const updatedIds = ref([])
   let freshTimer = null
+  let checkReloadQueued = false
+  let activeCheckLoadPromise = null
 
   const form = computed(() => {
     return getSafetyForm(props.formKey) || {
@@ -456,23 +1099,631 @@
     return blocks.find(block => isRecordBlock(block)) || null
   })
 
+  const recordBlockIndex = computed(() => {
+    const blocks = form.value.blocks || []
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (isRecordBlock(blocks[i])) return i
+    }
+    return 0
+  })
+
+  const isRecordCollapsed = computed(() => Boolean(props.collapseRecords && recordBlock.value))
+
+  function isCollapsedBlock(block) {
+    return Boolean(props.collapseRecords && isRecordBlock(block))
+  }
+
+  function openRecordSheet() {
+    recordSheetOpen.value = true
+  }
+
+  function closeRecordSheet() {
+    recordSheetOpen.value = false
+  }
+
+  function openScopeSheet() {
+    recordSheetOpen.value = true
+  }
+
+  function closeScopeSheet() {
+    recordSheetOpen.value = false
+  }
+
+  function setScopeFilter(filterKey) {
+    scopeFilter.value = filterKey
+    scopeTabScrollId.value = 'sf-scope-tab-' + filterKey
+  }
+
+  /**
+   * 估算横向滚动胶囊的定宽（rpx）：
+   * uni-app x 原生横向 scroll-view 必须让内部行容器拥有明确超出视口的 width（与下方 .sf-table 同理），
+   * 否则原生 Yoga 会将子容器宽度限制为视口宽（100%），导致右侧标签被裁切且无法左右滑动。
+   */
+  function estimatePillWidthRpx(label, padRpx = 48, minRpx = 140) {
+    const str = String(label == null ? '' : label)
+    let w = padRpx
+    for (let i = 0; i < str.length; i += 1) {
+      w += str.charCodeAt(i) > 0x7f ? 27 : 15
+    }
+    return Math.max(minRpx, Math.ceil(w) + 10)
+  }
+
+  const isScopeMode = computed(() => Boolean(isDailyForm.value && props.model && props.model.scopeConfigured === true))
+
+  const scopePoints = computed(() => {
+    const raw = props.model && props.model.scopePoints
+    if (!Array.isArray(raw)) return []
+    const zeroIds = Array.isArray(props.model && props.model.zeroReportCheckpointIds)
+      ? props.model.zeroReportCheckpointIds
+      : undefined
+    const zeroTime = props.model && props.model.zeroReportTime ? props.model.zeroReportTime : ''
+    const zeroTimeMap = props.model && props.model.zeroReportCheckpointTimes
+      ? props.model.zeroReportCheckpointTimes
+      : undefined
+    return raw.map(pt => (
+      pt && pt.displayName !== undefined && typeof pt.zeroReported === 'boolean' && Array.isArray(pt.issues)
+        ? pt
+        : normalizeScopePointCard(pt, {
+            zeroReportCheckpointIds: zeroIds,
+            zeroReportTime: zeroTime,
+            zeroReportCheckpointTimes: zeroTimeMap
+          })
+    ))
+  })
+
+  const scopeSummary = computed(() => computeScopeSummary(scopePoints.value, props.model && props.model.scopeSummary))
+
+  const extraScopeRowCount = computed(() => {
+    if (!isScopeMode.value) return 0
+    const rb = recordBlock.value
+    const rows = rb ? rowsOf(rb) : []
+    return rows.filter(row => !isFixedScopeRow(row) && !isTableRowEmpty(row)).length
+  })
+
+  const scopeExpandedDesc = computed(() => {
+    const s = scopeSummary.value
+    const parts = [
+      '共 ' + s.totalCount + ' 个检查点',
+      '待检查 ' + s.pendingCount,
+      '隐患 ' + s.scannedHazardCount,
+      '无隐患 ' + s.scannedSafeCount,
+      '零报告 ' + s.zeroReportCount
+    ]
+    if (extraScopeRowCount.value > 0) {
+      parts.push('额外检查 +' + extraScopeRowCount.value)
+    }
+    return parts.join(' · ')
+  })
+
+  const filteredScopePoints = computed(() => {
+    const list = scopePoints.value
+    const f = scopeFilter.value
+    if (f === 'pending') return list.filter(pt => pt.checkMode === SCOPE_CHECK_MODE.PENDING)
+    if (f === 'zero') return list.filter(pt => pt.checkMode === SCOPE_CHECK_MODE.ZERO)
+    if (f === 'hazard') return list.filter(pt => pt.checkMode === SCOPE_CHECK_MODE.HAZARD)
+    if (f === 'safe') return list.filter(pt => pt.checkMode === SCOPE_CHECK_MODE.SAFE)
+    return list
+  })
+
+  function matchesRecordRowFilter(row, filterKey) {
+    if (!filterKey || filterKey === 'all') return true
+    if (filterKey === 'pending') return isUnscannedPendingRow(row)
+    if (filterKey === 'zero') return isUnscannedZeroRow(row)
+    if (filterKey === 'hazard') return isEffectiveHazardRow(row)
+    if (filterKey === 'safe') return isNoHazardCheckRow(row)
+    return true
+  }
+
+  const tableFilterCounts = computed(() => {
+    const rb = recordBlock.value
+    const rows = rb ? rowsOf(rb) : []
+    let pending = 0
+    let hazard = 0
+    let safe = 0
+    let zero = 0
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]
+      if (isUnscannedPendingRow(r)) pending += 1
+      else if (isUnscannedZeroRow(r)) zero += 1
+      else if (isEffectiveHazardRow(r)) hazard += 1
+      else if (isNoHazardCheckRow(r)) safe += 1
+    }
+    return { pending, hazard, safe, zero }
+  })
+
+  const SCOPE_TAB_GAP_RPX = 12
+  const SCOPE_TAB_TRAIL_PAD_RPX = 28
+
+  const scopeTabItems = computed(() => {
+    const rb = recordBlock.value
+    const total = rb ? rowsOf(rb).length : 0
+    const counts = tableFilterCounts.value
+    const defs = [
+      { key: 'all', label: '全部 (' + total + ')' },
+      { key: 'pending', label: '待检查 (' + counts.pending + ')' },
+      { key: 'hazard', label: '有隐患 (' + counts.hazard + ')' },
+      { key: 'safe', label: '无隐患 (' + counts.safe + ')' },
+      { key: 'zero', label: '零报告 (' + counts.zero + ')' }
+    ]
+    return defs.map(item => ({
+      key: item.key,
+      label: item.label,
+      width: estimatePillWidthRpx(item.label, 44, 148)
+    }))
+  })
+
+  const scopeTabsWidth = computed(() => {
+    const items = scopeTabItems.value
+    let total = SCOPE_TAB_TRAIL_PAD_RPX
+    for (let i = 0; i < items.length; i += 1) {
+      total += items[i].width
+      if (i < items.length - 1) total += SCOPE_TAB_GAP_RPX
+    }
+    return total + 'rpx'
+  })
+
+  const filteredRecordRows = computed(() => {
+    const rb = recordBlock.value
+    const all = rb ? rowsOf(rb) : []
+    if (!isScopeMode.value || scopeFilter.value === 'all') return all
+    return all.filter(row => matchesRecordRowFilter(row, scopeFilter.value))
+  })
+
+  const recordEmptyText = computed(() => {
+    if (isScopeMode.value && scopeFilter.value !== 'all') {
+      return '当前筛选条件下暂无记录'
+    }
+    return emptyRowText(recordBlock.value)
+  })
+
+  const hasDailyHazards = computed(() => {
+    if (!isDailyForm.value || !props.model) return false
+    if (isScopeMode.value) {
+      if (scopeSummary.value.scannedHazardCount > 0) return true
+      if (tableFilterCounts.value.hazard > 0) return true
+    }
+    return hasDailyFormHazards(props.model)
+  })
+
+  const hasCompletedSafetyCheck = computed(() => {
+    if (!isDailyForm.value || !props.model) return false
+    if (hasDailyHazards.value) return true
+    if (isScopeMode.value) {
+      if (scopeSummary.value.scannedCount > 0) return true
+      if (tableFilterCounts.value.safe > 0 || extraScopeRowCount.value > 0) return true
+    }
+    return hasCompletedDailySafetyCheck(props.model)
+  })
+
+  function outerZeroBlockedToast() {
+    if (hasDailyHazards.value) {
+      return '当前存在隐患记录，不可点击零报告'
+    }
+    return '已有检查点完成安全检查，不可点击外围零报告'
+  }
+
+  const isScopeOuterZeroSelected = computed(() => {
+    if (!isScopeMode.value || hasCompletedSafetyCheck.value) return false
+    const s = scopeSummary.value
+    if (s.pendingCount > 0) return false
+    return Boolean((props.model && props.model.zeroReport) || s.zeroReportCount > 0)
+  })
+
+  const isScopeOuterZeroDisabled = computed(() => {
+    return Boolean(!props.readonly && isScopeMode.value && hasCompletedSafetyCheck.value)
+  })
+
+  const scopeOuterZeroCardClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check--selected'
+    if (props.readonly) return 'sf-check--readonly'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroIndicatorClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__indicator--on'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__indicator--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroLabelClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__label--selected'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__label--disabled'
+    return ''
+  })
+
+  const scopeOuterZeroHintClass = computed(() => {
+    if (isScopeOuterZeroSelected.value) return 'sf-check__hint--selected'
+    if (isScopeOuterZeroDisabled.value) return 'sf-check__hint--disabled'
+    return ''
+  })
+
+  function formatZeroTimeShort(value) {
+    return parseZeroReportDateTime(value).full
+  }
+
+  const zeroReportDisplayTime = computed(() => {
+    if (!isDailyForm.value || !props.model) return ''
+    const direct = formatZeroTimeShort(props.model.zeroReportTime)
+    if (direct) return direct
+    if (isScopeMode.value) {
+      const pts = scopePoints.value
+      for (let i = 0; i < pts.length; i += 1) {
+        if (pts[i] && pts[i].zeroReported && pts[i].zeroReportTime) {
+          const formatted = formatZeroTimeShort(pts[i].zeroReportTime)
+          if (formatted) return formatted
+        }
+      }
+    }
+    const rb = recordBlock.value
+    const rows = rb ? rowsOf(rb) : []
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]
+      if (isUnscannedZeroRow(r) || isOwnZeroReportPlaceholderRow(r)) {
+        const d = text(r && r.checkDate).trim()
+        const t = text(r && r.checkTime).trim()
+        const combined = formatZeroTimeShort((d + ' ' + t).trim())
+        if (combined) return combined
+      }
+    }
+    return ''
+  })
+
+  const scopeTableZeroBarHint = computed(() => {
+    const s = scopeSummary.value
+    if (s.zeroReportCount > 0) {
+      const timeSuffix = zeroReportDisplayTime.value ? ('（' + zeroReportDisplayTime.value + '）') : ''
+      return '已选 ' + s.zeroReportCount + ' 个零报告' + timeSuffix + ' · 剩余 ' + s.pendingCount + ' 个待检查'
+    }
+    return '待检查 ' + s.pendingCount + ' 个，不现场检查可勾选零报告'
+  })
+
+  const scopeZeroCardTitle = computed(() => {
+    const z = scopeSummary.value.zeroReportCount
+    if (isScopeOuterZeroSelected.value) {
+      return z > 0 ? ('零报告（已自动零报告 ' + z + ' 个检查点）') : '零报告（今日未发现隐患、无异常）'
+    }
+    if (props.readonly) {
+      if (hasDailyHazards.value) return '零报告（今日存在隐患记录）'
+      if (hasCompletedSafetyCheck.value) return '零报告（今日已执行现场安全检查）'
+      return '零报告（本次未启用零报告）'
+    }
+    return '零报告'
+  })
+
+  const scopeZeroCardHint = computed(() => {
+    if (props.readonly) {
+      if (isScopeOuterZeroSelected.value && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value
+      }
+      return ''
+    }
+    const s = scopeSummary.value
+    if (hasDailyHazards.value) {
+      return s.pendingCount > 0
+        ? ('当前存在隐患记录，不可点击外围零报告；剩余 ' + s.pendingCount + ' 个待检查点位请在检查表格内处理')
+        : '当前存在隐患记录，不可点击外围零报告'
+    }
+    if (hasCompletedSafetyCheck.value) {
+      return s.pendingCount > 0
+        ? ('已有检查点完成安全检查，不可点击外围零报告；剩余 ' + s.pendingCount + ' 个待检查点位请在检查表格内处理')
+        : '已有检查点完成安全检查，不可点击外围零报告'
+    }
+    if (isScopeOuterZeroSelected.value) {
+      const timePrefix = zeroReportDisplayTime.value ? ('零报告时间：' + zeroReportDisplayTime.value + ' · ') : ''
+      return s.zeroReportCount > 0
+        ? (timePrefix + '全部检查点已自动设为零报告，点击可取消')
+        : (timePrefix + '已选择零报告，点击可取消')
+    }
+    if (s.zeroReportCount > 0 && s.pendingCount > 0) {
+      return '已选 ' + s.zeroReportCount + ' 个零报告，点击自动将剩余 ' + s.pendingCount + ' 个检查点全部设为零报告'
+    }
+    if (s.pendingCount > 0) {
+      return '今日未发现隐患？点击自动将全部 ' + s.pendingCount + ' 个检查点设为零报告，无需手选'
+    }
+    return '今日未发现隐患？点击选择零报告'
+  })
+
+  function onZeroReportCardTap() {
+    if (props.readonly || !isScopeMode.value) return
+    if (checkLoading.value && !scopePoints.value.length) {
+      uni.showToast({ title: '正在同步检查点进度，请稍候', icon: 'none' })
+      return
+    }
+    if (checkError.value && !scopePoints.value.length) {
+      uni.showToast({ title: '检查点进度加载失败，请先刷新重试', icon: 'none' })
+      return
+    }
+    if (hasCompletedSafetyCheck.value) {
+      uni.showToast({ title: outerZeroBlockedToast(), icon: 'none' })
+      return
+    }
+    const rb = recordBlock.value
+    const blockKey = rb ? rb.key : 'items'
+    const toggled = toggleScopeOuterZeroReport(props.model, {
+      roleKey: props.roleKey,
+      blockKey
+    })
+    if (!toggled.ok) {
+      if (toggled.reason === 'has-hazard') {
+        uni.showToast({ title: '当前存在隐患记录，不可点击零报告', icon: 'none' })
+      } else if (toggled.reason === 'has-safety-check') {
+        uni.showToast({ title: '已有检查点完成安全检查，不可点击外围零报告', icon: 'none' })
+      }
+      return
+    }
+    if (toggled.changed) emitChange()
+    if (toggled.active) {
+      uni.showToast({
+        title: toggled.zeroReportCount > 0
+          ? ('已自动将 ' + toggled.zeroReportCount + ' 个检查点设为零报告')
+          : '已选择零报告',
+        icon: 'none'
+      })
+    } else {
+      uni.showToast({ title: '已取消零报告', icon: 'none' })
+    }
+  }
+
+  function openZeroPicker() {
+    if (props.readonly || !isScopeMode.value) return
+    const points = scopePoints.value
+    const currentIds = Array.isArray(props.model && props.model.zeroReportCheckpointIds)
+      ? props.model.zeroReportCheckpointIds
+      : []
+    const initial = []
+    for (let i = 0; i < points.length; i += 1) {
+      const pt = points[i]
+      if (!pt || pt.scanned) continue
+      const id = text(pt.checkpointId).trim()
+      if (!id) continue
+      if (currentIds.indexOf(id) !== -1 || pt.zeroReported === true) {
+        if (initial.indexOf(id) === -1) initial.push(id)
+      }
+    }
+    draftZeroIds.value = initial
+    zeroKeyword.value = ''
+    zeroOwnerFilter.value = ''
+    zeroPickerOpen.value = true
+  }
+
+  function closeZeroPicker() {
+    zeroPickerOpen.value = false
+  }
+
+  function onZeroKeywordInput(event) {
+    zeroKeyword.value = String(readEventValue(event) || '')
+  }
+
+  function clearZeroKeyword() {
+    zeroKeyword.value = ''
+  }
+
+  function setZeroOwnerFilter(ownerName) {
+    const val = String(ownerName || '')
+    zeroOwnerFilter.value = val
+    const idx = zeroOwnerOptions.value.indexOf(val)
+    zeroOwnerScrollId.value = (!val || idx < 0) ? 'sf-zown-all' : ('sf-zown-' + idx)
+  }
+
+  const zeroOwnerOptions = computed(() => {
+    if (!isScopeMode.value || !isSafetyOfficerScopeRole(props.roleKey)) return []
+    const list = scopePoints.value
+    const owners = []
+    for (let i = 0; i < list.length; i += 1) {
+      const name = text(list[i] && list[i].assignedUserName).trim()
+      if (name && owners.indexOf(name) === -1) owners.push(name)
+    }
+    return owners
+  })
+
+  const zeroOwnerChipItems = computed(() => {
+    const owners = zeroOwnerOptions.value
+    if (owners.length <= 1) return []
+    const items = [{
+      domId: 'sf-zown-all',
+      value: '',
+      label: '全部网格员',
+      width: estimatePillWidthRpx('全部网格员', 44, 156)
+    }]
+    for (let i = 0; i < owners.length; i += 1) {
+      const name = owners[i]
+      items.push({
+        domId: 'sf-zown-' + i,
+        value: name,
+        label: name,
+        width: estimatePillWidthRpx(name, 44, 124)
+      })
+    }
+    return items
+  })
+
+  const zeroOwnersWidth = computed(() => {
+    const items = zeroOwnerChipItems.value
+    let total = SCOPE_TAB_TRAIL_PAD_RPX
+    for (let i = 0; i < items.length; i += 1) {
+      total += items[i].width
+      if (i < items.length - 1) total += SCOPE_TAB_GAP_RPX
+    }
+    return total + 'rpx'
+  })
+
+  const filteredZeroPoints = computed(() => {
+    const list = scopePoints.value
+    const owner = text(zeroOwnerFilter.value).trim()
+    const kw = text(zeroKeyword.value).trim().toLowerCase()
+    if (!owner && !kw) return list
+    return list.filter(pt => {
+      if (!pt) return false
+      if (owner && text(pt.assignedUserName).trim() !== owner) return false
+      if (!kw) return true
+      const haystack = [
+        pt.displayName,
+        pt.pointName,
+        pt.buildingName,
+        pt.roomNum,
+        pt.roomPurpose,
+        pt.responsibleName,
+        pt.assignedUserName
+      ].map(v => text(v).toLowerCase()).join(' ')
+      return haystack.indexOf(kw) !== -1
+    })
+  })
+
+  function isDraftZeroSelected(checkpointId) {
+    const id = text(checkpointId).trim()
+    if (!id) return false
+    return draftZeroIds.value.indexOf(id) !== -1
+  }
+
+  function zeroPickerBadgeText(pt) {
+    if (!pt) return PENDING_SCOPE_TEXT
+    if (pt.hasHazard) return '已检查·有隐患'
+    if (pt.scanned) return '已检查·无隐患'
+    if (isDraftZeroSelected(pt.checkpointId)) return '已选零报告'
+    return PENDING_SCOPE_TEXT
+  }
+
+  function onZeroPointToggle(pt) {
+    if (!pt || props.readonly) return
+    if (pt.scanned) {
+      uni.showToast({ title: '该检查点今日已完成安全检查，不可设为零报告', icon: 'none' })
+      return
+    }
+    const id = text(pt.checkpointId).trim()
+    if (!id) return
+    const next = draftZeroIds.value.slice()
+    const idx = next.indexOf(id)
+    if (idx >= 0) next.splice(idx, 1)
+    else next.push(id)
+    draftZeroIds.value = next
+  }
+
+  function selectAllFilteredZeroPoints() {
+    if (props.readonly) return
+    const candidates = filteredZeroPoints.value
+    const next = draftZeroIds.value.slice()
+    let eligibleCount = 0
+    for (let i = 0; i < candidates.length; i += 1) {
+      const pt = candidates[i]
+      if (!pt || pt.scanned) continue
+      const id = text(pt.checkpointId).trim()
+      if (!id) continue
+      eligibleCount += 1
+      if (next.indexOf(id) === -1) next.push(id)
+    }
+    if (eligibleCount === 0) {
+      uni.showToast({ title: '当前筛选下没有可勾选的待检查点位', icon: 'none' })
+      return
+    }
+    draftZeroIds.value = next
+  }
+
+  function clearFilteredZeroPoints() {
+    if (props.readonly) return
+    const hasFilter = Boolean(text(zeroKeyword.value).trim() || text(zeroOwnerFilter.value).trim())
+    if (!hasFilter) {
+      draftZeroIds.value = []
+      return
+    }
+    const filteredIds = new Set()
+    const candidates = filteredZeroPoints.value
+    for (let i = 0; i < candidates.length; i += 1) {
+      const id = text(candidates[i] && candidates[i].checkpointId).trim()
+      if (id) filteredIds.add(id)
+    }
+    draftZeroIds.value = draftZeroIds.value.filter(id => !filteredIds.has(id))
+  }
+
+  const draftZeroCount = computed(() => draftZeroIds.value.length)
+
+  const draftPendingCount = computed(() => {
+    const list = scopePoints.value
+    let unscannedTotal = 0
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && !list[i].scanned) unscannedTotal += 1
+    }
+    return Math.max(0, unscannedTotal - draftZeroIds.value.length)
+  })
+
+  function confirmZeroPicker() {
+    if (props.readonly || !isScopeMode.value) return
+    const rb = recordBlock.value
+    const blockKey = rb ? rb.key : 'items'
+    const actionTime = draftZeroIds.value.length > 0 ? currentZeroReportTimestamp() : ''
+    const applied = applyScopeChecklistToDailyModel(props.model, props.model.scopePoints, null, {
+      roleKey: props.roleKey,
+      zeroReportCheckpointIds: draftZeroIds.value,
+      zeroReportTime: actionTime,
+      zeroReport: draftZeroIds.value.length > 0 ? undefined : false,
+      blockKey
+    })
+    zeroPickerOpen.value = false
+    if (applied.changed) emitChange()
+    const count = applied.zeroReportCheckpointIds.length
+    uni.showToast({
+      title: count > 0 ? ('已选择 ' + count + ' 个检查点为零报告') : '已清空零报告检查点选择',
+      icon: 'none'
+    })
+  }
+
+  function showAssignedGridUser(pt) {
+    if (!pt || !pt.assignedUserName) return false
+    if (isSafetyOfficerScopeRole(props.roleKey)) return true
+    return false
+  }
+
+  function noop() {}
+
   /** 是否显示「一键填充」：日检表 / 有记录块 / 可编辑，三者缺一不可 */
   const showOneKeyFill = computed(() => isDailyForm.value && !!recordBlock.value && canEditRows.value)
 
   /** 是否「实时」加载检查记录 */
   const checkLive = computed(() => !!recordBlock.value && canEditRows.value)
 
+  /** 首屏检查记录摘要卡的分类统计 */
+  const recordSummary = computed(() => {
+    const rb = recordBlock.value
+    const rows = rb ? rowsOf(rb) : []
+    const substantive = rows.filter(row => isSubstantiveCheckRow(row))
+    const hasSubstantive = substantive.length > 0
+    const hazardCount = substantive.filter(row => isEffectiveHazardRow(row)).length
+    const noHazardCount = substantive.filter(row => isNoHazardCheckRow(row)).length
+    const unfilledCount = substantive.filter(row => isZeroReportPlaceholderRow(row)).length
+    const unprocessedCount = substantive.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.UNPROCESSED).length
+    const reviewingCount = substantive.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.REVIEWING).length
+    const mergedCount = substantive.filter(row => !isAutoRow(row) && isMergedRow(row)).length
+    const zeroReportSelected = Boolean(props.model && props.model.zeroReport)
+    return {
+      totalCount: rows.length,
+      substantiveCount: substantive.length,
+      hasSubstantive,
+      hazardCount,
+      noHazardCount,
+      unfilledCount,
+      unprocessedCount,
+      reviewingCount,
+      mergedCount,
+      zeroReportSelected
+    }
+  })
+
   /** 记录驱动块的说明条文案（数字优先） */
   const recordDesc = computed(() => {
     const rb = recordBlock.value
-    const rows = (rb && props.model[rb.key]) || []
+    const rows = rb ? rowsOf(rb) : []
     if (!rows.length) return '共 0 条'
+    const ownPlaceholders = rows.filter(row => isOwnZeroReportPlaceholderRow(row)).length
     const auto = rows.filter(isAutoRow).length
     const merged = rows.filter(row => !isAutoRow(row) && isMergedRow(row)).length
-    const manual = rows.length - auto - merged
+    const manual = Math.max(0, rows.length - auto - merged - ownPlaceholders)
     const unprocessed = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.UNPROCESSED).length
     const review = rows.filter(row => normalizeCheckRecordStatus(row.status) === CHECK_RECORD_STATUS.REVIEWING).length
     const parts = [(props.readonly ? '共 ' : '今日 ') + rows.length + ' 条']
+    if (ownPlaceholders && ownPlaceholders === rows.length) {
+      parts.push('零报告未填写')
+      return parts.join(' · ')
+    }
     if (unprocessed) parts.push('未处理 ' + unprocessed)
     if (review) parts.push('待审核 ' + review)
     if (!unprocessed && !review && auto) parts.push('已同步')
@@ -491,19 +1742,42 @@
    *   用行号做 key 会让 Vue 认为「还是第 N 行」而逐格更新，整表重绘。
    */
   function rowKeyOf(row, blockIndex, rowIndex) {
+    const scopeKey = row && row.scopeRowKey ? String(row.scopeRowKey).trim() : ''
+    if (scopeKey) return 'r-' + blockIndex + '-' + scopeKey
     const id = row && row.recordId ? String(row.recordId).trim() : ''
-    return id ? 'r-' + blockIndex + '-' + id : 'r-' + blockIndex + '-i' + rowIndex
+    if (id) return 'r-' + blockIndex + '-' + id
+    const sourceId = row && (row.sourceRecordId || row.sourceRowId) ? String(row.sourceRecordId || row.sourceRowId).trim() : ''
+    if (sourceId) return 'r-' + blockIndex + '-s-' + sourceId
+    return 'r-' + blockIndex + '-i' + rowIndex
   }
 
   /** 该单元格是否只能看不能改 */
   function cellLocked(row, col) {
     if (col && col.readonly) return true
+    if (isFixedScopeRow(row) || isUnscannedZeroRow(row) || isUnscannedPendingRow(row)) return true
+    if (isZeroReportPlaceholderRow(row)) return true
+    if (col && col.key === 'level' && isNoHazardCheckRow(row)) return true
     return !!recordBlock.value && isAutoRow(row)
   }
 
-  /** 单元格展示文本（下拉按列自带 options 取 label） */
+  function statusBadgeTone(row) {
+    if (isUnscannedPendingRow(row)) return 'warn'
+    if (isUnscannedZeroRow(row)) return 'zero'
+    return checkStatusTone(row && row.status)
+  }
+
+  /** 单元格展示文本（下拉按列自带 options 取 label；扫码无隐患行的等级列显示「无隐患」，已选零报告点位显示「零报告」，未处理点位状态显示「待检查」） */
   function cellText(col, row) {
     if (!col || !row) return ''
+    if (col.key === 'level' && isNoHazardCheckRow(row) && !text(row[col.key]).trim()) {
+      return NO_HAZARD_TEXT
+    }
+    if ((col.key === 'level' || col.key === 'status') && isUnscannedZeroRow(row) && !text(row[col.key]).trim()) {
+      return ZERO_REPORT_SCOPE_TEXT
+    }
+    if (col.key === 'status' && isUnscannedPendingRow(row) && !text(row[col.key]).trim()) {
+      return PENDING_SCOPE_TEXT
+    }
     return col.inputType === 'select' ? selectOptionLabel(col, row[col.key]) : text(row[col.key])
   }
 
@@ -517,11 +1791,12 @@
     return !!block
   }
 
-  /** 表格当前行数据（模板多处复用，统一走这里，避免 undefined 判断散落） */
+  /** 表格当前行数据（记录驱动块统一输出三段式排序结果，不就地改写只读 prop） */
   function rowsOf(block) {
     if (!block) return []
     const rows = props.model ? props.model[block.key] : null
-    return Array.isArray(rows) ? rows : []
+    if (!Array.isArray(rows)) return []
+    return isRecordBlock(block) ? sortDailyCheckRows(rows) : rows
   }
 
   /** 空表提示：记录块用它自己的 emptyText，其它表给通用文案 */
@@ -533,15 +1808,22 @@
   }
 
   function goSafetyCheck() {
+    try {
+      uni.removeStorageSync(PUBLISH_TASK_CHECKPOINT_PREFILL_KEY)
+    } catch (e) {}
     uni.navigateTo({
       url: SAFETY_CHECK_URL,
       fail: () => uni.showToast({ title: '打开安全检查失败，请重试', icon: 'none' })
     })
   }
 
-  /** 自动行「查看」→ 任务详情（审核入口在那里，不在台账里重复实现） */
-  function openSourceTask(row) {
-    const id = row && String(row.recordId || '').trim()
+  function goSafetyCheckFromRecordSheet() {
+    recordSheetOpen.value = false
+    goSafetyCheck()
+  }
+
+  function openTaskById(issueId) {
+    const id = String(issueId || '').trim()
     if (!id) return
     uni.navigateTo({
       url: '/pages/taskView/index?taskId=' + encodeURIComponent(id),
@@ -549,30 +1831,193 @@
     })
   }
 
+  function onScopePointTap(pt) {
+    if (!pt) return
+    if (!canEditRows.value) {
+      if (pt.issueId) openTaskById(pt.issueId)
+      return
+    }
+    const prefill = buildPublishCheckpointPrefill(pt)
+    try {
+      uni.setStorageSync(PUBLISH_TASK_CHECKPOINT_PREFILL_KEY, prefill)
+    } catch (e) {
+      console.warn('[SafetyFormTable] 写入检查点预填缓存失败:', e)
+    }
+    recordSheetOpen.value = false
+    zeroPickerOpen.value = false
+    uni.navigateTo({
+      url: SAFETY_CHECK_URL,
+      fail: () => uni.showToast({ title: '打开安全检查失败，请重试', icon: 'none' })
+    })
+  }
+
+  function onInspectFixedRow(row) {
+    if (!row || !canEditRows.value) return
+    const cpId = row.checkpointId ? String(row.checkpointId).trim() : ''
+    let matched = null
+    const list = scopePoints.value
+    for (let i = 0; i < list.length; i += 1) {
+      if (cpId && list[i].checkpointId === cpId) {
+        matched = list[i]
+        break
+      }
+    }
+    if (matched) {
+      onScopePointTap(matched)
+      return
+    }
+    if (cpId || text(row.point).trim()) {
+      onScopePointTap({
+        checkpointId: cpId,
+        pointName: text(row.point).trim(),
+        displayName: text(row.point).trim(),
+        responsibleName: text(row.handler).trim()
+      })
+      return
+    }
+    goSafetyCheckFromRecordSheet()
+  }
+
+  function resolveRowTaskId(row) {
+    if (!row || typeof row !== 'object') return ''
+    if (typeof getCheckRowTaskId === 'function') return getCheckRowTaskId(row)
+    return String(row.recordId || row.sourceRecordId || '').trim()
+  }
+
+  function resolveRowExcludeKey(row) {
+    if (!row || typeof row !== 'object') return ''
+    if (typeof getCheckRowExcludeKey === 'function') return getCheckRowExcludeKey(row)
+    return String(row.recordId || row.sourceRecordId || row.sourceRowId || '').trim()
+  }
+
+  function hasSourceTask(row) {
+    return Boolean(resolveRowTaskId(row))
+  }
+
+  /** 自动行 / 下级同步任务行「查看」→ 任务详情（审核入口在那里，不在台账里重复实现） */
+  function openSourceTask(row) {
+    const id = resolveRowTaskId(row)
+    if (!id) return
+    openTaskById(id)
+  }
+
   function emitChange() {
     emit('change', { formKey: props.formKey, model: props.model })
   }
 
-  /** 拉取「已办理」的安全检查任务并合并成表格行 */
+  function isOfficerRole() {
+    if (typeof isSafetyOfficerScopeRole === 'function') {
+      return isSafetyOfficerScopeRole(props.roleKey)
+    }
+    const raw = String(props.roleKey || '').trim().toLowerCase().replace(/^role_/, '')
+    return raw === 'safety_officer' || raw === 'school_safety_officer'
+  }
+
+  function fetchSubordinateSyncSafe(range, knownTaskRows) {
+    if (!isDailyForm.value || !isOfficerRole() || typeof fetchSubordinateDailySync !== 'function') {
+      return Promise.resolve(null)
+    }
+    return fetchSubordinateDailySync({
+      beginTime: range && range.beginTime,
+      endTime: range && range.endTime,
+      knownTaskRows: Array.isArray(knownTaskRows) ? knownTaskRows : []
+    })
+  }
+
+  function fetchTodayScopeSafe() {
+    if (!isDailyForm.value || typeof getTodayChecklist !== 'function') {
+      return Promise.resolve({ unsupported: true, data: null, error: false })
+    }
+    const today = dayKey()
+    const scopeRole = normalizeScopeRoleKey(props.roleKey)
+    return getTodayChecklist({ date: today, roleKey: scopeRole }, { silent: true })
+      .then(data => ({ unsupported: false, data: data || null, error: false }))
+      .catch(err => {
+        if (isGridScopeUnsupportedError(err)) {
+          return { unsupported: true, data: null, error: false }
+        }
+        console.warn('[SafetyFormTable] 获取固定检查点清单失败:', err)
+        return { unsupported: false, data: null, error: true }
+      })
+  }
+
+  function applyScopedChecklistToModel(block, scopeData, taskRows, subSync) {
+    const hasSub = Boolean(subSync && subSync.error !== true)
+    return applyScopeChecklistToDailyModel(props.model, scopeData, taskRows, {
+      roleKey: props.roleKey,
+      blockKey: block.key,
+      subordinateRows: hasSub ? subSync.rows : undefined,
+      subordinateZeroCheckpointIds: hasSub ? subSync.zeroReportCheckpointIds : undefined,
+      subordinateZeroCheckpointTimes: hasSub ? subSync.zeroReportCheckpointTimes : undefined
+    })
+  }
+
+  /** 拉取当日固定检查范围三态进度（或降级自由模式任务记录）及安全员名下网格员已交任务并合并成表格行 */
   function loadCheckRows() {
     const block = recordBlock.value
-    if (!block || checkLoading.value) return Promise.resolve()
+    if (!block) return Promise.resolve()
+    if (checkLoading.value) {
+      checkReloadQueued = true
+      return activeCheckLoadPromise || Promise.resolve()
+    }
 
     checkLoading.value = true
+    checkReloadQueued = false
     checkError.value = false
     const targetModel = props.model
+    const range = dayRange(dayKey())
 
     // ★ 只取「今天」的记录：日检表是按天的台账，不限定时间窗会把历史检查全铺进来
-    return fetchCheckRows({ range: dayRange(dayKey()) }).then(result => {
+    activeCheckLoadPromise = Promise.all([
+      fetchTodayScopeSafe(),
+      fetchCheckRows({ range, roleKey: props.roleKey })
+    ]).then(results => {
+      const scopeRes = results[0]
+      const result = results[1]
+      return fetchSubordinateSyncSafe(range, result && result.rows).then(subSync => [scopeRes, result, subSync])
+    }).then(results => {
       if (!checkLive.value || targetModel !== props.model) return
+      const scopeRes = results[0]
+      const result = results[1]
+      const subSync = results[2]
+      const subRows = subSync && subSync.error !== true ? subSync.rows : undefined
+
+      if (!scopeRes.unsupported && !scopeRes.error && scopeRes.data && scopeRes.data.scopeConfigured === true) {
+        checkError.value = false
+        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows, subSync)
+        if (applied.changed) emitChange()
+        return
+      }
+
+      if (scopeRes.error && props.model && props.model.scopeConfigured === true) {
+        checkError.value = true
+        return
+      }
+
+      let scopeCleared = false
+      if (props.model && props.model.scopeConfigured === true) {
+        props.model.scopeConfigured = false
+        delete props.model.scopePoints
+        delete props.model.scopeSummary
+        scopeCleared = true
+      }
+
       checkError.value = result.error === true
-      const current = props.model[block.key]
+      const current = Array.isArray(props.model[block.key])
+        ? props.model[block.key].filter(row => !isFixedScopeRow(row))
+        : props.model[block.key]
       const merged = mergeCheckRows(current, result.rows, {
         preserveMissing: props.preserveRecords || checkError.value,
-        excludedIds: props.model && props.model.removedRecordIds
+        excludedIds: props.model && props.model.removedRecordIds,
+        subordinateRows: subRows
       })
-      if (!Array.isArray(current) || merged.changed) {
+      let changed = scopeCleared
+      if (!Array.isArray(props.model[block.key]) || merged.changed || scopeCleared) {
         props.model[block.key] = merged.rows
+        changed = true
+      }
+      const synced = syncZeroReportPlaceholderRows(props.model)
+      if (changed || synced.changed) {
         emitChange()
       }
     }).catch(error => {
@@ -581,8 +2026,12 @@
       checkError.value = true
     }).then(() => {
       checkLoading.value = false
-      if (targetModel !== props.model && checkLive.value) return loadCheckRows()
+      activeCheckLoadPromise = null
+      const needFollowUp = checkReloadQueued || targetModel !== props.model
+      checkReloadQueued = false
+      if (needFollowUp && checkLive.value) return loadCheckRows()
     })
+    return activeCheckLoadPromise
   }
 
   function onOneKeyFill() {
@@ -592,16 +2041,54 @@
     if (!block) return Promise.resolve()
 
     fillLoading.value = true
+    const range = dayRange(dayKey())
 
-    return fetchCheckRows({ range: dayRange(dayKey()) }).then(result => {
+    return Promise.all([
+      fetchTodayScopeSafe(),
+      fetchCheckRows({ range, roleKey: props.roleKey })
+    ]).then(results => {
+      const scopeRes = results[0]
+      const result = results[1]
+      return fetchSubordinateSyncSafe(range, result && result.rows).then(subSync => [scopeRes, result, subSync])
+    }).then(results => {
+      const scopeRes = results[0]
+      const result = results[1]
+      const subSync = results[2]
+      const subRows = subSync && subSync.error !== true ? subSync.rows : undefined
+
+      if (!scopeRes.unsupported && !scopeRes.error && scopeRes.data && scopeRes.data.scopeConfigured === true) {
+        const applied = applyScopedChecklistToModel(block, scopeRes.data, result.rows, subSync)
+        checkError.value = false
+        if (applied.changed) emitChange()
+        const s = applied.summary
+        uni.showToast({
+          title: '已刷新：已检查 ' + s.scannedCount + '，零报告 ' + s.zeroReportCount + '，待检查 ' + s.pendingCount,
+          icon: 'none'
+        })
+        return
+      }
+
+      if (scopeRes.error && props.model && props.model.scopeConfigured === true) {
+        checkError.value = true
+        uni.showToast({ title: '未能刷新固定检查点进度，请稍后重试', icon: 'none' })
+        return
+      }
+
       const incoming = Array.isArray(result.rows) ? result.rows : []
       const excludedIds = props.model && props.model.removedRecordIds
-      const activeIncoming = filterExcludedCheckRows(incoming, excludedIds)
+      const combinedIncoming = typeof reconcileAutoAndSubordinateRows === 'function'
+        ? reconcileAutoAndSubordinateRows(incoming, subRows)
+        : incoming.concat(Array.isArray(subRows) ? subRows : [])
+      const activeIncoming = filterExcludedCheckRows(combinedIncoming, excludedIds)
       const current = Array.isArray(props.model[block.key]) ? props.model[block.key] : []
-      const merged = upsertCheckRows(current, incoming, { excludedIds })
+      const merged = upsertCheckRows(current, incoming, {
+        excludedIds,
+        subordinateRows: subRows
+      })
 
       if (merged.added > 0 || merged.updated > 0) {
         props.model[block.key] = merged.rows
+        syncZeroReportPlaceholderRows(props.model)
         flashRows(merged.addedRows, merged.updatedRows)
         // ★ 必须落草稿：填充结果是用户的操作成果，不落盘则切页后凭空消失
         emitChange()
@@ -648,16 +2135,16 @@
     return matchFlashId(row, updatedIds.value)
   }
 
-  /** 行是否命中给定的 recordId 集合（两侧都归一成 trim 后的字符串） */
+  /** 行是否命中给定的记录标识集合（兼容本人自动行 recordId 与下级同步行 sourceRecordId / sourceRowId） */
   function matchFlashId(row, ids) {
     if (!row || !ids.length) return false
-    const key = String(row.recordId || '').trim()
+    const key = resolveRowExcludeKey(row)
     return !!key && ids.indexOf(key) > -1
   }
 
   function flashRows(addedRows, updatedRows) {
     const toIds = (rows) => (Array.isArray(rows) ? rows : [])
-      .map(row => String(row && row.recordId ? row.recordId : '').trim())
+      .map(row => resolveRowExcludeKey(row))
       .filter(Boolean)
     clearFreshRows()
     const fresh = toIds(addedRows)
@@ -750,6 +2237,20 @@
     return computeDisplayColumns(block)
   }
 
+  function hasFrontOpColumn(block) {
+    return Boolean(canEditRows.value && isRecordBlock(block))
+  }
+
+  function leadColumns(block) {
+    const cols = displayColumns(block)
+    return isRecordBlock(block) ? cols.slice(0, 2) : cols
+  }
+
+  function trailColumns(block) {
+    const cols = displayColumns(block)
+    return isRecordBlock(block) ? cols.slice(2) : []
+  }
+
   /** 列宽（rpx）——表头与数据行共用这一个入口 */
   function columnWidth(col) {
     const width = Number(col && col.width)
@@ -759,7 +2260,8 @@
   function computeTableWidthRpx(block) {
     // 用 displayColumns 而不是 block.columns：条件列没出现时不能把它的宽度也算进去
     const cols = displayColumns(block).reduce((sum, col) => sum + columnWidth(col), 0)
-    return IDX_COL_WIDTH + cols + (canEditRows.value ? OP_COL_WIDTH : 0)
+    const opWidth = canEditRows.value ? (isRecordBlock(block) ? RECORD_OP_COL_WIDTH : OP_COL_WIDTH) : 0
+    return IDX_COL_WIDTH + cols + opWidth
   }
 
   const blockWidthRpxMap = computed(() => {
@@ -818,12 +2320,37 @@
     emitChange()
   }
 
+  function resolveRawRowIndex(blockKey, rowIndex) {
+    const rawRows = props.model ? props.model[blockKey] : null
+    if (!Array.isArray(rawRows)) return -1
+    const blocks = form.value.blocks || []
+    let targetBlock = null
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (blocks[i] && blocks[i].key === blockKey) {
+        targetBlock = blocks[i]
+        break
+      }
+    }
+    if (!targetBlock || !isRecordBlock(targetBlock)) {
+      return (rowIndex >= 0 && rowIndex < rawRows.length) ? rowIndex : -1
+    }
+    const displayed = rowsOf(targetBlock)
+    const targetRow = displayed[rowIndex]
+    if (!targetRow) return -1
+    const idx = rawRows.indexOf(targetRow)
+    return idx >= 0 ? idx : rowIndex
+  }
+
   function onCellInput(blockKey, rowIndex, colKey, event) {
     if (props.readonly) return
+    const actualIndex = resolveRawRowIndex(blockKey, rowIndex)
     const rows = props.model[blockKey]
-    const row = rows && rows[rowIndex]
-    if (!row) return
+    const row = actualIndex >= 0 && rows ? rows[actualIndex] : null
+    if (!row || isZeroReportPlaceholderRow(row)) return
     row[colKey] = readEventValue(event)
+    if (isDailyForm.value) {
+      syncZeroReportPlaceholderRows(props.model)
+    }
     emitChange()
   }
 
@@ -831,16 +2358,81 @@
     if (props.readonly) return
     const index = Number(readEventValue(event))
     const option = (col.options || [])[index]
+    const actualIndex = resolveRawRowIndex(blockKey, rowIndex)
     const rows = props.model[blockKey]
-    const row = rows && rows[rowIndex]
-    if (!row || !option) return
+    const row = actualIndex >= 0 && rows ? rows[actualIndex] : null
+    if (!row || !option || isZeroReportPlaceholderRow(row)) return
     row[colKey] = option.key
+    if (isDailyForm.value) {
+      syncZeroReportPlaceholderRows(props.model)
+    }
     emitChange()
+  }
+
+  function isCheckDisabled(key) {
+    return Boolean(!props.readonly && isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value)
+  }
+
+  function isCheckSelected(key) {
+    if (isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value) return false
+    return Boolean(props.model && props.model[key])
+  }
+
+  function checkCardClass(key) {
+    if (isCheckSelected(key)) return 'sf-check--selected'
+    if (props.readonly) return 'sf-check--readonly'
+    if (isCheckDisabled(key)) return 'sf-check--disabled'
+    return ''
+  }
+
+  function checkIndicatorClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__indicator--on'
+    if (isCheckDisabled(key)) return 'sf-check__indicator--disabled'
+    return ''
+  }
+
+  function checkLabelClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__label--selected'
+    if (isCheckDisabled(key)) return 'sf-check__label--disabled'
+    return ''
+  }
+
+  function checkHintClass(key) {
+    if (isCheckSelected(key)) return 'sf-check__hint--selected'
+    if (isCheckDisabled(key)) return 'sf-check__hint--disabled'
+    return ''
+  }
+
+  function checkHintText(block) {
+    if (!block) return ''
+    if (props.readonly) {
+      if (isDailyForm.value && block.key === 'zeroReport' && isCheckSelected(block.key) && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value
+      }
+      return ''
+    }
+    if (isCheckDisabled(block.key)) return outerZeroBlockedToast()
+    if (isCheckSelected(block.key)) {
+      if (isDailyForm.value && block.key === 'zeroReport' && zeroReportDisplayTime.value) {
+        return '零报告时间：' + zeroReportDisplayTime.value + ' · 已选择，点击可取消'
+      }
+      return '已选择，点击可取消'
+    }
+    return block.hint || ''
   }
 
   function onToggleCheck(key) {
     if (props.readonly || isFieldHidden(key)) return
-    props.model[key] = !props.model[key]
+    if (isDailyForm.value && key === 'zeroReport' && hasCompletedSafetyCheck.value) {
+      uni.showToast({ title: outerZeroBlockedToast(), icon: 'none' })
+      return
+    }
+    const nextVal = !props.model[key]
+    props.model[key] = nextVal
+    if (isDailyForm.value && key === 'zeroReport') {
+      props.model.zeroReportTime = nextVal ? currentZeroReportTimestamp() : ''
+      syncZeroReportPlaceholderRows(props.model)
+    }
     emitChange()
   }
 
@@ -855,8 +2447,8 @@
   }
 
   function recordRemovedAutoRow(row) {
-    if (!props.model || !isAutoRow(row)) return
-    const id = String(row.recordId || '').trim()
+    if (!props.model) return
+    const id = resolveRowExcludeKey(row)
     if (!id) return
     const current = Array.isArray(props.model.removedRecordIds) ? props.model.removedRecordIds.slice() : []
     if (current.indexOf(id) === -1) {
@@ -865,18 +2457,41 @@
     }
   }
 
+  function fullRowIndexOf(block, row, fallbackIndex) {
+    const all = rowsOf(block)
+    const idx = all.indexOf(row)
+    return idx >= 0 ? idx : fallbackIndex
+  }
+
+  function onRemoveTargetRow(block, row, fallbackIndex) {
+    onRemoveRow(block, fullRowIndexOf(block, row, fallbackIndex))
+  }
+
   function onRemoveRow(block, rowIndex) {
-    if (!canEditRows.value) return
+    if (!canEditRows.value || !block) return
     const rows = rowsOf(block)
     const targetRow = rows[rowIndex]
+    if (isFixedScopeRow(targetRow)) {
+      uni.showToast({ title: '固定检查点由后台分配，不可移除', icon: 'none' })
+      return
+    }
+    const actualIndex = resolveRawRowIndex(block.key, rowIndex)
+    if (actualIndex < 0) return
+    const removingOwnPlaceholder = isRecordBlock(block) && isOwnZeroReportPlaceholderRow(targetRow)
     // 第 4 参是表块本身：记录驱动块的行数下限是 0
-    const result = removeTableRow(props.model, block.key, rowIndex, block)
+    const result = removeTableRow(props.model, block.key, actualIndex, block)
     if (!result.removed) {
       uni.showToast({ title: result.reason === 'last-row' ? '至少保留一行' : '无法删除该行', icon: 'none' })
       return
     }
-    if (isRecordBlock(block) && isAutoRow(targetRow)) {
-      recordRemovedAutoRow(targetRow)
+    if (removingOwnPlaceholder) {
+      props.model.zeroReport = false
+      syncZeroReportPlaceholderRows(props.model)
+    } else if (isRecordBlock(block)) {
+      if (resolveRowExcludeKey(targetRow)) {
+        recordRemovedAutoRow(targetRow)
+      }
+      syncZeroReportPlaceholderRows(props.model)
     }
     emitChange()
   }
@@ -890,8 +2505,17 @@
 
   /** 角色切换 → 换表 → 记录块跟着换，必须按新表重新取数 */
   watch(() => props.formKey, () => {
-    // 换表时清掉上一张表的高亮：那些 recordId 属于旧表
+    // 换表时清掉上一张表的高亮与弹层：那些 recordId 属于旧表
     clearFreshRows()
+    recordSheetOpen.value = false
+    zeroPickerOpen.value = false
+    scopeFilter.value = 'all'
+    if (checkLive.value) loadCheckRows()
+  })
+
+  watch(() => props.roleKey, () => {
+    zeroPickerOpen.value = false
+    scopeFilter.value = 'all'
     if (checkLive.value) loadCheckRows()
   })
 
@@ -916,7 +2540,16 @@
     clearFreshRows()
   })
 
-  defineExpose({ loadCheckRows })
+  defineExpose({
+    loadCheckRows,
+    openRecordSheet,
+    closeRecordSheet,
+    openScopeSheet,
+    closeScopeSheet,
+    onZeroReportCardTap,
+    openZeroPicker,
+    closeZeroPicker
+  })
 </script>
 
 <style lang="scss">
@@ -1080,6 +2713,10 @@
     background-color: #eef4fe;
   }
 
+  .sf-section--yellow {
+    background-color: #fef08a;
+  }
+
   .sf-section__text {
     font-size: 28rpx;
     color: #1f2533;
@@ -1130,6 +2767,13 @@
     line-height: 32rpx;
   }
 
+  .sf-recbar__actions {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
   .sf-recbar__btn {
     flex-shrink: 0;
     height: 72rpx;
@@ -1139,10 +2783,20 @@
     justify-content: center;
   }
 
+  .sf-recbar__btn--zero {
+    margin-right: 12rpx;
+    border-color: #bbf7d0;
+    background-color: #f0fdf4;
+  }
+
   .sf-recbar__btn-text {
     font-size: 24rpx;
     color: #1d6df2;
     font-weight: 500;
+  }
+
+  .sf-recbar__btn-text--zero {
+    color: #15803d;
   }
 
   .sf-recbar__state {
@@ -1276,6 +2930,36 @@
     justify-content: center;
   }
 
+  .sf-table__cell--op-record {
+    width: 184rpx;
+    justify-content: center;
+  }
+
+  .sf-opgroup {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-opbtn {
+    height: 54rpx;
+    padding: 0 18rpx;
+    border-radius: 999rpx;
+    background-color: #eef4fe;
+    border: 1rpx solid #c9daf8;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-opbtn__text {
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
   /* ★ 字号必须显式写：ucss 不把 `.sf-table__cell` 的 23rpx 继承给 <text>，
      漏写就会回落到 App 默认 16px（≈32rpx），比表头 22rpx 大一大截，
      「2026-11-03」这类值会被折成两行、整张表看起来像是放大了 */
@@ -1325,6 +3009,11 @@
   .sf-badge--success {
     background-color: #eaf7ee;
     color: #41c76d;
+  }
+
+  .sf-badge--zero {
+    background-color: #eef4fe;
+    color: #1d6df2;
   }
 
   .sf-rowbtn {
@@ -1452,6 +3141,11 @@
     background-color: #f7f8fa;
   }
 
+  .sf-check--disabled {
+    border-color: #dfe4ec;
+    background-color: #f5f7fa;
+  }
+
   .sf-check__indicator {
     width: 40rpx;
     height: 40rpx;
@@ -1469,6 +3163,11 @@
   .sf-check__indicator--on {
     background-color: #ffffff;
     border-color: #ffffff;
+  }
+
+  .sf-check__indicator--disabled {
+    border-color: #cbd5e1;
+    background-color: #eef1f6;
   }
 
   .sf-check__tick {
@@ -1492,6 +3191,10 @@
     color: #ffffff;
   }
 
+  .sf-check__label--disabled {
+    color: #8a94a6;
+  }
+
   .sf-check__hint {
     margin-top: 8rpx;
     font-size: 22rpx;
@@ -1501,6 +3204,18 @@
 
   .sf-check__hint--selected {
     color: #ffffff;
+  }
+
+  .sf-check__hint--disabled {
+    color: #9aa3b1;
+  }
+
+  .sf-check__arrow {
+    margin-left: 12rpx;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
   }
 
   .sf-signs {
@@ -1584,5 +3299,971 @@
     padding: 24rpx;
     border-radius: 24rpx;
     background-color: #ffffff;
+  }
+
+  /* ===== 日检表检查记录摘要卡（收起态） ===== */
+  .sf-reccard {
+    padding: 24rpx;
+    border-radius: 24rpx;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-reccard__head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-reccard__head-main {
+    flex: 1;
+    margin-right: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-reccard__title {
+    font-size: 30rpx;
+    line-height: 42rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-reccard__desc {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #7c8798;
+  }
+
+  .sf-reccard__state {
+    margin-top: 12rpx;
+  }
+
+  .sf-reccard__pills {
+    margin-top: 18rpx;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .sf-pill {
+    margin-right: 12rpx;
+    margin-bottom: 8rpx;
+    padding: 8rpx 18rpx;
+    border-radius: 999rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-pill--danger {
+    background-color: #fdeceb;
+  }
+
+  .sf-pill--muted {
+    background-color: #f2f4f7;
+  }
+
+  .sf-pill--success {
+    background-color: #eaf7ee;
+  }
+
+  .sf-pill--warn {
+    background-color: #fdf6ec;
+  }
+
+  .sf-pill--zero {
+    background-color: #eaf7ee;
+  }
+
+  .sf-pill--info {
+    background-color: #eef4fe;
+  }
+
+  .sf-pill__text {
+    font-size: 23rpx;
+    line-height: 32rpx;
+    font-weight: 500;
+  }
+
+  .sf-pill__text--danger {
+    color: #d93b33;
+  }
+
+  .sf-pill__text--muted {
+    color: #5f6b7d;
+  }
+
+  .sf-pill__text--success {
+    color: #15803d;
+  }
+
+  .sf-pill__text--warn {
+    color: #a86a1f;
+  }
+
+  .sf-pill__text--zero {
+    color: #15803d;
+  }
+
+  .sf-pill__text--info {
+    color: #1d6df2;
+  }
+
+  .sf-prog {
+    margin-top: 18rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-prog__track {
+    width: 100%;
+    height: 14rpx;
+    border-radius: 999rpx;
+    background-color: #eef1f6;
+    overflow: hidden;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .sf-prog__fill {
+    height: 14rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+  }
+
+  .sf-prog__fill--done {
+    background-color: #16a34a;
+  }
+
+  .sf-rowtag-fixed {
+    font-size: 21rpx;
+    color: #98a2b3;
+  }
+
+  .sf-scp-tabs {
+    flex-shrink: 0;
+    padding: 16rpx 24rpx 12rpx;
+    border-bottom: 1rpx solid #eef1f6;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-scp-tab {
+    height: 60rpx;
+    padding: 0 16rpx;
+    margin-right: 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-scp-tab--last {
+    margin-right: 0;
+  }
+
+  .sf-scp-tab--active {
+    background-color: #eef4fe;
+    border: 1rpx solid #c9daf8;
+  }
+
+  .sf-scp-tab__text {
+    font-size: 23rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .sf-scp-tab__text--active {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .sf-scp-card {
+    margin-bottom: 18rpx;
+    padding: 20rpx 22rpx;
+    border-radius: 18rpx;
+    background-color: #f8fafc;
+    border: 1rpx solid #e6ebf2;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-scp-card--hazard {
+    background-color: #fffafa;
+    border-color: #f8c9c6;
+  }
+
+  .sf-scp-card--safe {
+    background-color: #f7fcf9;
+    border-color: #c5ebd1;
+  }
+
+  .sf-scp-card__top {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+
+  .sf-scp-card__name {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 27rpx;
+    line-height: 38rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-scp-badge {
+    flex-shrink: 0;
+    padding: 6rpx 16rpx;
+    border-radius: 999rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-scp-badge--hazard {
+    background-color: #fdeceb;
+  }
+
+  .sf-scp-badge--safe {
+    background-color: #eaf7ee;
+  }
+
+  .sf-scp-badge--zero {
+    background-color: #eef1f6;
+  }
+
+  .sf-scp-badge--zero-on {
+    background-color: #eef4fe;
+  }
+
+  .sf-scp-badge--pending {
+    background-color: #fdf0e8;
+  }
+
+  .sf-scp-badge__text {
+    font-size: 22rpx;
+    line-height: 30rpx;
+    font-weight: 600;
+  }
+
+  .sf-scp-badge__text--hazard {
+    color: #d93b33;
+  }
+
+  .sf-scp-badge__text--safe {
+    color: #15803d;
+  }
+
+  .sf-scp-badge__text--zero {
+    color: #5f6b7d;
+  }
+
+  .sf-scp-badge__text--zero-on {
+    color: #1d6df2;
+  }
+
+  .sf-scp-badge__text--pending {
+    color: #f2762c;
+  }
+
+  .sf-scp-card__meta {
+    margin-top: 10rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-scp-card__meta-text {
+    font-size: 23rpx;
+    line-height: 34rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-scp-card__owner {
+    margin-top: 4rpx;
+    font-size: 23rpx;
+    line-height: 34rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .sf-scp-card__result {
+    margin-top: 12rpx;
+    padding: 12rpx 16rpx;
+    border-radius: 12rpx;
+    background-color: #f1f4f9;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-scp-card__result--hazard {
+    background-color: #fdeceb;
+  }
+
+  .sf-scp-card__result--safe {
+    background-color: #eaf7ee;
+  }
+
+  .sf-scp-card__result-text {
+    font-size: 23rpx;
+    line-height: 34rpx;
+    color: #667085;
+  }
+
+  .sf-scp-card__result-text--hazard {
+    color: #b42318;
+    font-weight: 500;
+  }
+
+  .sf-scp-card__result-text--safe {
+    color: #15803d;
+  }
+
+  .sf-scp-card__time {
+    margin-top: 4rpx;
+    font-size: 21rpx;
+    line-height: 30rpx;
+    color: #98a2b3;
+  }
+
+  .sf-scp-card__foot {
+    margin-top: 14rpx;
+    padding-top: 12rpx;
+    border-top: 1rpx solid #e8ecf3;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-scp-card__spacer {
+    flex: 1;
+  }
+
+  .sf-scp-card__link {
+    padding: 4rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-scp-card__link-text {
+    font-size: 23rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .sf-scp-card__go {
+    padding: 4rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-scp-card__go-text {
+    font-size: 24rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .sf-reccard__guide {
+    margin-top: 18rpx;
+    padding: 16rpx 20rpx;
+    border-radius: 14rpx;
+    background-color: #f7f9fc;
+  }
+
+  .sf-reccard__guide-text {
+    font-size: 23rpx;
+    line-height: 34rpx;
+    color: #7c8798;
+  }
+
+  .sf-reccard__actions {
+    margin-top: 20rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-reccard__btn {
+    flex: 1;
+    height: 76rpx;
+    border-radius: 14rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-reccard__btn--primary {
+    margin-right: 16rpx;
+    background-color: #eef4fe;
+    border: 1rpx solid #c9daf8;
+  }
+
+  .sf-reccard__btn--ghost {
+    background-color: #f7f9fc;
+    border: 1rpx solid #dfe6f0;
+  }
+
+  .sf-reccard__btn--full {
+    margin-right: 0;
+  }
+
+  .sf-reccard__btn-text {
+    font-size: 25rpx;
+    font-weight: 500;
+  }
+
+  .sf-reccard__btn-text--primary {
+    color: #1d6df2;
+  }
+
+  .sf-reccard__btn-text--ghost {
+    color: #1f2533;
+  }
+
+  .sf-reccard__sync {
+    height: 56rpx;
+    padding: 0 20rpx;
+    border-radius: 999rpx;
+    background-color: #f0f5ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .sf-reccard__sync-text {
+    margin-left: 8rpx;
+    font-size: 23rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .sf-reccard__empty {
+    margin-top: 16rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-reccard__empty-text {
+    font-size: 23rpx;
+    line-height: 34rpx;
+    color: #8a94a6;
+  }
+
+  .sf-reccard__entry {
+    margin-top: 20rpx;
+    height: 76rpx;
+    padding: 0 24rpx;
+    border-radius: 16rpx;
+    background-color: #f4f7fd;
+    border: 1rpx solid #dce7fb;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-reccard__entry-label {
+    font-size: 26rpx;
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .sf-reccard__entry-right {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-reccard__entry-count {
+    margin-right: 8rpx;
+    font-size: 24rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  /* ===== 检查记录明细底部弹层 ===== */
+  .sf-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 960;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .sf-sheet__mask {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    background-color: rgba(17, 24, 39, 0.45);
+  }
+
+  .sf-sheet__panel {
+    position: relative;
+    width: 100%;
+    height: 82%;
+    background-color: #ffffff;
+    border-top-left-radius: 24rpx;
+    border-top-right-radius: 24rpx;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .sf-sheet__head {
+    flex-shrink: 0;
+    padding: 20rpx 24rpx;
+    border-bottom: 1rpx solid #eef1f6;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-sheet__back {
+    height: 60rpx;
+    padding: 0 18rpx 0 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .sf-sheet__back-text {
+    margin-left: 6rpx;
+    font-size: 25rpx;
+    color: #1f2533;
+    font-weight: 500;
+  }
+
+  .sf-sheet__back-placeholder {
+    width: 112rpx;
+    height: 60rpx;
+  }
+
+  .sf-sheet__head-center {
+    flex: 1;
+    margin: 0 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-sheet__title {
+    font-size: 30rpx;
+    line-height: 42rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-sheet__head-actions {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-sheet__addbtn {
+    height: 60rpx;
+    padding: 0 22rpx;
+    border-radius: 999rpx;
+    background-color: #1d6df2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-sheet__addbtn-text {
+    font-size: 24rpx;
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .sf-viewbar {
+    flex-shrink: 0;
+    margin: 16rpx 24rpx 4rpx;
+    padding: 6rpx;
+    border-radius: 16rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-viewbar__item {
+    flex: 1;
+    height: 60rpx;
+    margin-right: 6rpx;
+    border-radius: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-viewbar__item--last {
+    margin-right: 0;
+  }
+
+  .sf-viewbar__item--active {
+    background-color: #ffffff;
+  }
+
+  .sf-viewbar__text {
+    font-size: 24rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+  }
+
+  .sf-viewbar__text--active {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .sf-sheet--top {
+    z-index: 980;
+  }
+
+  .sf-tbl-toolbar {
+    flex-shrink: 0;
+    padding: 16rpx 24rpx 14rpx;
+    border-bottom: 1rpx solid #eef1f6;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-tbl-tabs {
+    width: 100%;
+  }
+
+  .sf-tbl-tabs__inner {
+    padding: 4rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-tbl-zerobar {
+    margin-top: 12rpx;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-tbl-zerobar__hint {
+    flex: 1;
+    margin-right: 16rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #667085;
+  }
+
+  .sf-tbl-zerobtn {
+    flex-shrink: 0;
+    height: 54rpx;
+    padding: 0 22rpx;
+    border-radius: 999rpx;
+    background-color: #f0fdf4;
+    border: 1rpx solid #86efac;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-tbl-zerobtn__text {
+    font-size: 23rpx;
+    color: #15803d;
+    font-weight: 600;
+  }
+
+  .sf-zp-headbtn {
+    height: 56rpx;
+    padding: 0 18rpx;
+    margin-left: 10rpx;
+    border-radius: 999rpx;
+    background-color: #eef4fe;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-zp-headbtn--muted {
+    background-color: #f2f4f7;
+  }
+
+  .sf-zp-headbtn__text {
+    font-size: 23rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .sf-zp-headbtn__text--muted {
+    color: #5f6b7d;
+  }
+
+  .sf-zp-toolbar {
+    flex-shrink: 0;
+    padding: 16rpx 24rpx 12rpx;
+    border-bottom: 1rpx solid #eef1f6;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-zp-search {
+    height: 72rpx;
+    padding: 0 20rpx;
+    border-radius: 16rpx;
+    background-color: #f5f7fa;
+    border: 1rpx solid #e6ebf2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-zp-search__input {
+    flex: 1;
+    height: 72rpx;
+    margin-left: 12rpx;
+    font-size: 25rpx;
+    color: #1f2533;
+  }
+
+  .sf-zp-search__clear {
+    padding: 8rpx 12rpx;
+    flex-shrink: 0;
+  }
+
+  .sf-zp-search__clear-text {
+    font-size: 23rpx;
+    color: #7c8798;
+  }
+
+  .sf-zp-owners {
+    width: 100%;
+    margin-top: 14rpx;
+  }
+
+  .sf-zp-owners__inner {
+    padding: 4rpx 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-zp-ownerchip {
+    height: 56rpx;
+    padding: 0 16rpx;
+    margin-right: 12rpx;
+    border-radius: 999rpx;
+    background-color: #f2f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .sf-zp-ownerchip--last {
+    margin-right: 0;
+  }
+
+  .sf-zp-ownerchip--active {
+    background-color: #eef4fe;
+    border: 1rpx solid #c9daf8;
+  }
+
+  .sf-zp-ownerchip__text {
+    font-size: 23rpx;
+    color: #5f6b7d;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .sf-zp-ownerchip__text--active {
+    color: #1d6df2;
+    font-weight: 600;
+  }
+
+  .sf-zp-item {
+    margin-bottom: 16rpx;
+    padding: 20rpx 22rpx;
+    border-radius: 18rpx;
+    background-color: #f8fafc;
+    border: 1rpx solid #e6ebf2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sf-zp-item--selected {
+    background-color: #f0fdf4;
+    border-color: #86efac;
+  }
+
+  .sf-zp-item--locked {
+    opacity: 0.68;
+    background-color: #f3f5f8;
+  }
+
+  .sf-zp-box {
+    width: 42rpx;
+    height: 42rpx;
+    margin-right: 18rpx;
+    border-radius: 10rpx;
+    border: 2rpx solid #cbd5e1;
+    background-color: #ffffff;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-zp-box--on {
+    border-color: #16a34a;
+    background-color: #16a34a;
+  }
+
+  .sf-zp-box--locked {
+    border-color: #dfe4ec;
+    background-color: #eef1f6;
+  }
+
+  .sf-zp-box__tick {
+    font-size: 24rpx;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .sf-zp-box__lock {
+    font-size: 22rpx;
+    color: #9aa3b1;
+  }
+
+  .sf-zp-main {
+    flex: 1;
+    margin-right: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-zp-name {
+    font-size: 27rpx;
+    line-height: 38rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-zp-meta {
+    margin-top: 6rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #5f6b7d;
+  }
+
+  .sf-zp-owner {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #1d6df2;
+    font-weight: 500;
+  }
+
+  .sf-zp-time {
+    margin-top: 4rpx;
+    font-size: 21rpx;
+    line-height: 30rpx;
+    color: #15803d;
+  }
+
+  .sf-zp-foot {
+    flex-shrink: 0;
+    padding: 18rpx 24rpx 28rpx;
+    border-top: 1rpx solid #eef1f6;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sf-zp-foot__info {
+    flex: 1;
+    margin-right: 16rpx;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sf-zp-foot__count {
+    font-size: 27rpx;
+    line-height: 38rpx;
+    color: #1f2533;
+    font-weight: 600;
+  }
+
+  .sf-zp-foot__sub {
+    margin-top: 4rpx;
+    font-size: 22rpx;
+    line-height: 32rpx;
+    color: #7c8798;
+  }
+
+  .sf-zp-foot__btn {
+    height: 80rpx;
+    padding: 0 36rpx;
+    border-radius: 16rpx;
+    background-color: #15803d;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sf-zp-foot__btn-text {
+    font-size: 27rpx;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .sf-sheet__body {
+    flex: 1;
+    height: 0;
+  }
+
+  .sf-sheet__content {
+    padding: 20rpx 24rpx 48rpx;
+    display: flex;
+    flex-direction: column;
   }
 </style>

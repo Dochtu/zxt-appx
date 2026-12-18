@@ -114,6 +114,7 @@
   import { campusDeadline } from '@/utils/task-list'
   import { computed, ref } from 'vue'
   import { cacheTaskDetail } from '@/utils/task-detail'
+  import { markTaskRead } from '@/utils/task-read'
   import { reportImageError } from '@/utils/image-url'
   import { VERIFY_LABEL, VERIFY_PASS, VERIFY_REJECT } from '@/utils/task-verify'
 
@@ -217,16 +218,23 @@
       uni.showToast({ title: '任务ID不存在', icon: 'none' })
       return
     }
+    if (markTaskRead(item)) {
+      item.isRead = true
+    }
     const extraQuery = String(props.detailQuery || '').replace(/^[?&]/, '')
     const query = ['issueId=' + encodeURIComponent(taskId), extraQuery].filter(Boolean).join('&')
     uni.navigateTo({ url: '/pages/taskView/index?' + query })
   }
 
   function goToAction(item) {
+    const marked = item ? markTaskRead(item) : false
+    if (item && marked) {
+      item.isRead = true
+    }
     const actionPath = String(props.actionUrl || '').split('?')[0]
     const taskId = actionPath === '/pages/taskView/index'
       ? (item && (item.issueId || item.taskId))
-      : cacheTaskDetail(item)
+      : cacheTaskDetail(item && marked ? Object.assign({}, item, { isRead: true }) : item)
     if (taskId) {
       uni.navigateTo({ url: getActionUrl(taskId) })
     } else {

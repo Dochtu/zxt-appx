@@ -55,7 +55,7 @@
         </view>
 
         <scroll-view direction="horizontal" :show-scrollbar="false" class="dr__chips-scroll">
-          <view class="dr__chips">
+          <view class="dr__chips" :style="'width:' + submitterChipsWidth">
             <view
               class="dr__sub-chip"
               :class="!effectiveSelectedKey ? 'dr__sub-chip--on' : ''"
@@ -103,6 +103,10 @@
                 <text v-if="group.count === 0" class="dr__chip">未提交</text>
               </view>
               <text class="dr__group-sub">{{ groupSubTextOf(group) }}</text>
+            </view>
+
+            <view v-if="group.phone" class="dr__call-btn" @click.stop="callSubmitter(group.phone)">
+              <text class="dr__call-btn-text">拨打</text>
             </view>
 
             <view class="dr__group-count">
@@ -171,6 +175,7 @@
   import { dayKey, weekKey, monthKey } from '@/utils/safety-form-period'
   import { fetchSubordinateForms, readFormId } from '@/utils/safety-daily-summary'
   import { groupFormsBySubmitter, appendUniqueForms } from '@/utils/subordinate-form-groups'
+  import { dialPhoneNumber } from '@/utils/phone-call'
   import { useUserStore } from '@/store'
 
   const DEFAULT_DAYS = {
@@ -256,7 +261,33 @@
     }
   })
 
+  function measureTextRpx(str, cjkRpx, asciiRpx) {
+    const s = String(str == null ? '' : str)
+    let total = 0
+    for (let i = 0; i < s.length; i += 1) {
+      total += s.charCodeAt(i) > 0x7f ? cjkRpx : asciiRpx
+    }
+    return total
+  }
+
+  function estimateSubChipWidthRpx(nameText, badgeText) {
+    const nameW = measureTextRpx(nameText, 26, 15)
+    const badgeW = 28 + measureTextRpx(badgeText, 22, 13)
+    return Math.max(120, Math.ceil(nameW + badgeW + 36 + 12))
+  }
+
   const submitterGroups = computed(() => groupFormsBySubmitter(list.value, roster.value))
+
+  const submitterChipsWidth = computed(() => {
+    const groups = submitterGroups.value
+    let total = estimateSubChipWidthRpx('全部', String(list.value.length)) + 12 + 24
+    for (let i = 0; i < groups.length; i += 1) {
+      const g = groups[i]
+      const badge = g && g.count > 0 ? String(g.count) : '未交'
+      total += estimateSubChipWidthRpx(g ? g.displayName : '', badge) + 12
+    }
+    return total + 'rpx'
+  })
 
   const effectiveSelectedKey = computed(() => {
     const target = selectedSubmitterKey.value
@@ -404,6 +435,7 @@
   function groupSubTextOf(group) {
     const parts = []
     if (group.deptName) parts.push(group.deptName)
+    if (group.phone) parts.push(group.phone)
     if (group.count === 0) {
       parts.push('所选时间段内暂未提交' + activeTableName.value)
     } else if (group.latestTime) {
@@ -451,6 +483,10 @@
     const next = Object.assign({}, openGroups.value)
     next[key] = true
     openGroups.value = next
+  }
+
+  function callSubmitter(phone) {
+    dialPhoneNumber(phone)
   }
 
   function switchForm(key) {
@@ -737,6 +773,7 @@
   .dr__sub-chip-name {
     font-size: 24rpx;
     color: #364152;
+    white-space: nowrap;
   }
 
   .dr__sub-chip-name--on {
@@ -755,6 +792,7 @@
     background-color: #ffffff;
     font-size: 20rpx;
     color: #1d6df2;
+    white-space: nowrap;
   }
 
   .dr__sub-chip-num--on {
@@ -870,6 +908,20 @@
     display: flex;
     flex-direction: row;
     align-items: flex-end;
+  }
+
+  .dr__call-btn {
+    flex-shrink: 0;
+    margin-right: 12rpx;
+    padding: 6rpx 18rpx;
+    border-radius: 999rpx;
+    background-color: #eaf1fe;
+  }
+
+  .dr__call-btn-text {
+    font-size: 22rpx;
+    color: #1d6df2;
+    font-weight: 600;
   }
 
   .dr__group-count-num {
